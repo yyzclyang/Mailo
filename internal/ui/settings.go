@@ -1,0 +1,706 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"mailo/internal/mail"
+	"mailo/internal/netx"
+	"mailo/internal/sample"
+	"mailo/internal/store"
+)
+
+// SettingsUIState holds form state for the Settings -> Network and Settings -> Accounts tabs.
+type SettingsUIState struct {
+	Tab string // "accounts" | "network"
+
+	// Global proxy form
+	GlobalName        string
+	GlobalURL         string
+	GlobalUser        string
+	GlobalPass        string
+	GlobalPassTouched bool
+	GlobalAllowImg    bool
+	GlobalStatus      string
+
+	// Add account form
+	AddOpen       bool
+	AddProvider   string // "qq" | "163" | "gmail" | "outlook"
+	AddEmail      string
+	AddPassword   string
+	AddMode       string // "direct" | "global" | "custom" | "system"
+	AddCustomName string
+	AddCustomURL  string
+	AddCustomUser string
+	AddCustomPass string
+	AddTesting    bool
+	AddTestGen    uint64
+	AddCancel     context.CancelFunc
+	AddError      string
+	AddSuccess    string
+
+	// Rename inline state
+	RenameAccountID string
+	RenameDraft     string
+
+	// Confirm delete modal
+	ConfirmDeleteID    string
+	ConfirmDeleteEmail string
+}
+
+func newSettingsUIState() SettingsUIState {
+	return SettingsUIState{
+		Tab:         "accounts",
+		AddProvider: "qq",
+		AddMode:     string(netx.ModeDirect),
+	}
+}
+
+func (a *PrototypeApp) loadNetworkFormFromDB() {
+	if a.db == nil {
+		return
+	}
+	gp, err := a.db.GetGlobalProxy()
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if gp == nil {
+		a.settings.GlobalName = ""
+		a.settings.GlobalURL = ""
+		a.settings.GlobalUser = ""
+		a.settings.GlobalPass = ""
+		a.settings.GlobalPassTouched = false
+		a.settings.GlobalAllowImg = false
+		return
+	}
+	a.settings.GlobalName = gp.Name
+	a.settings.GlobalURL = gp.URL
+	a.settings.GlobalUser = gp.Username
+	a.settings.GlobalPass = ""
+	a.settings.GlobalPassTouched = false
+	a.settings.GlobalAllowImg = gp.AllowRemoteImages
+}
+
+// ReloadAccountsFromDB refreshes the sidebar accounts from SQLite when DB is attached.
+func (a *PrototypeApp) ReloadAccountsFromDB() {
+	if a.db == nil {
+		return
+	}
+	recs, err := a.db.ListAccounts()
+	if err != nil {
+		return
+	}
+
+	a.mu.Lock()
+	if len(recs) == 0 && a.useSampleFallback {
+		a.mu.Unlock()
+		return
+	}
+
+	prevByID := make(map[string]*sample.Account, len(a.state.Accounts))
+	for _, acc := range a.state.Accounts {
+		prevByID[acc.ID] = acc
+	}
+
+	accounts := make([]*sample.Account, 0, len(recs))
+	for _, rec := range recs {
+		acc := &sample.Account{
+			ID:          rec.ID,
+			Provider:    rec.Provider,
+			Email:       rec.Email,
+			DisplayName: rec.DisplayName,
+			NetworkMode: networkModeLabel(rec.NetworkMode),
+			Enabled:     rec.Enabled,
+			NotifyBadge: rec.NotifyBadge,
+			Expanded:    false,
+			Folders: []*sample.Folder{
+				{Name: "INBOX", DisplayName: "收件箱"},
+			},
+		}
+		if prev, ok := prevByID[rec.ID]; ok {
+			acc.Expanded = prev.Expanded
+			acc.Folders = prev.Folders
+			acc.ConnError = prev.ConnError
+		}
+		accounts = append(accounts, acc)
+	}
+	a.state.Accounts = accounts
+
+	// Ensure selected account remains valid.
+	if a.state.CurrentAccount() == nil {
+		if len(accounts) > 0 {
+			a.state.SelectedAccountID = accounts[0].ID
+			a.state.SelectedFolder = "INBOX"
+		} else {
+			a.state.SelectedAccountID = ""
+			a.state.SelectedFolder = ""
+		}
+		a.state.clearSelectionAndPending()
+		a.listSelected = -1
+	}
+	a.mu.Unlock()
+
+	a.refreshTray()
+	a.invalidate()
+}
+
+func (a *PrototypeApp) cancelAddTestLocked() {
+	if a.settings.AddCancel != nil {
+		a.settings.AddCancel()
+		a.settings.AddCancel = nil
+	}
+	a.settings.AddTesting = false
+	a.settings.AddTestGen++
+}
+
+func (a *PrototypeApp) startAddAccountTestAndSave() {
+	if a.db == nil {
+		a.setToast("当前为纯内存原型模式，未挂载数据库")
+		return
+	}
+
+	a.mu.Lock()
+	a.cancelAddTestLocked()
+
+	provider := a.settings.AddProvider
+	email := strings.TrimSpace(a.settings.AddEmail)
+	password := a.settings.AddPassword
+	mode := netx.NetworkMode(a.settings.AddMode)
+	customName := strings.TrimSpace(a.settings.AddCustomName)
+	customURL := strings.TrimSpace(a.settings.AddCustomURL)
+	customUser := strings.TrimSpace(a.settings.AddCustomUser)
+	customPass := a.settings.AddCustomPass
+
+	a.settings.AddError = ""
+	a.settings.AddSuccess = ""
+
+	if email == "" || password == "" {
+		a.settings.AddError = "请填写邮箱地址和授权码"
+		a.mu.Unlock()
+		return
+	}
+
+	// Duplicate check before dialing network.
+	if existingID, dup, err := a.db.FindDuplicateAccount(provider, email); err == nil && dup {
+		a.settings.AddError = "该邮箱账户已添加，已定位到现有账户"
+		a.state.SelectAccount(existingID)
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+
+	var policy netx.Policy
+	policy.Mode = mode
+	switch mode {
+	case netx.ModeGlobal:
+		cfg, err := a.db.LoadProxyConfig(store.GlobalProxyID, a.secrets)
+		if err != nil {
+			a.settings.AddError = "读取全局代理配置失败：" + err.Error()
+			a.mu.Unlock()
+			return
+		}
+		if cfg == nil {
+			a.settings.AddError = "尚未配置全局代理，请先在「网络」中配置或改选其他模式"
+			a.mu.Unlock()
+			return
+		}
+		policy.Proxy = cfg
+
+	case netx.ModeCustom:
+		if customName == "" {
+			customName = "自定义代理"
+		}
+		scheme, host, port, err := netx.ParseProxyURL(customURL)
+		if err != nil {
+			a.settings.AddError = err.Error()
+			a.mu.Unlock()
+			return
+		}
+		policy.Proxy = &netx.ProxyConfig{
+			Name:     customName,
+			RawURL:   customURL,
+			Scheme:   scheme,
+			Host:     host,
+			Port:     port,
+			Username: customUser,
+			Password: customPass,
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	a.settings.AddTesting = true
+	a.settings.AddCancel = cancel
+	gen := a.settings.AddTestGen
+	a.mu.Unlock()
+
+	go func() {
+		defer cancel()
+		_, err := mail.TestPasswordLogin(ctx, a.dialer, policy, provider, email, password, nil)
+
+		a.mu.Lock()
+		if a.settings.AddTestGen != gen {
+			// Canceled or superseded: discard late result and never persist orphan credentials.
+			a.mu.Unlock()
+			return
+		}
+		a.settings.AddTesting = false
+		a.settings.AddCancel = nil
+		if err != nil {
+			a.settings.AddError = err.Error()
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
+		// Persist custom proxy if needed, then persist account & Keychain credential.
+		customProxyID := ""
+		if mode == netx.ModeCustom {
+			cp, _, pErr := a.db.SaveProxy(store.ProxyRecord{
+				Scope:    "custom",
+				Name:     customName,
+				URL:      customURL,
+				Username: customUser,
+			}, customPass, true, a.secrets)
+			if pErr != nil {
+				a.settings.AddError = "保存自定义代理失败：" + pErr.Error()
+				a.mu.Unlock()
+				a.invalidate()
+				return
+			}
+			customProxyID = cp.ID
+		}
+
+		accRec, dupID, saveErr := a.db.AddAccount(store.AccountRecord{
+			Provider:      provider,
+			Email:         email,
+			Enabled:       true,
+			NotifyBadge:   true,
+			NetworkMode:   mode,
+			CustomProxyID: customProxyID,
+		}, password, a.secrets)
+		if saveErr != nil {
+			if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
+				a.settings.AddError = "该邮箱账户已存在，已定位到现有账户"
+				a.state.SelectAccount(dupID)
+			} else {
+				a.settings.AddError = "保存账户失败：" + saveErr.Error()
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
+		a.useSampleFallback = false
+		a.settings.AddOpen = false
+		a.settings.AddEmail = ""
+		a.settings.AddPassword = ""
+		a.settings.AddCustomPass = ""
+		a.settings.AddSuccess = fmt.Sprintf("已添加账户 %s", accRec.Email)
+		a.mu.Unlock()
+
+		a.ReloadAccountsFromDB()
+		a.mu.Lock()
+		a.state.SelectAccount(accRec.ID)
+		a.mu.Unlock()
+		a.setToast("账户已添加：" + accRec.Email)
+	}()
+}
+
+func (a *PrototypeApp) settingsModalView(c *ui.Context, p Palette) {
+	ui.Modal(c, &a.state.SettingsOpen, func() {
+		ui.Column(c).Width(540).Gap(12).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, "设置").FontSize(17).Bold().TextColor(p.Text).Grow(1)
+				if ui.Button(c, "账户").Clicked() {
+					a.settings.Tab = "accounts"
+				}
+				if ui.Button(c, "网络").Clicked() {
+					a.settings.Tab = "network"
+					a.loadNetworkFormFromDB()
+				}
+			})
+			ui.Divider(c)
+
+			if a.settings.Tab == "network" {
+				a.settingsNetworkTab(c, p)
+			} else {
+				a.settingsAccountsTab(c, p)
+			}
+
+			ui.Divider(c)
+			ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+				if ui.PrimaryButton(c, "完成").Clicked() {
+					a.mu.Lock()
+					a.cancelAddTestLocked()
+					a.state.SettingsOpen = false
+					a.mu.Unlock()
+				}
+			})
+		})
+	})
+}
+
+func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
+	ui.Column(c).Gap(10).Children(func() {
+		ui.Text(c, "全局代理").FontSize(14).Bold().TextColor(p.Text)
+		ui.Text(c, "支持 socks5://host:port 或 http://host:port，代理密码仅保存在 macOS 钥匙串。").
+			FontSize(12).TextColor(p.TextMuted)
+
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "名称").Width(64).FontSize(12).TextColor(p.TextMuted)
+			ui.TextInput(c.Key("gp-name"), &a.settings.GlobalName).Grow(1).Placeholder("本地代理")
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "链接").Width(64).FontSize(12).TextColor(p.TextMuted)
+			ui.TextInput(c.Key("gp-url"), &a.settings.GlobalURL).Grow(1).Placeholder("socks5://127.0.0.1:1080")
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "账户").Width(64).FontSize(12).TextColor(p.TextMuted)
+			ui.TextInput(c.Key("gp-user"), &a.settings.GlobalUser).Grow(1).Placeholder("可选")
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "密码").Width(64).FontSize(12).TextColor(p.TextMuted)
+			if ui.TextInput(c.Key("gp-pass"), &a.settings.GlobalPass).Grow(1).Placeholder("可选（留空保持不变）").Changed() {
+				a.settings.GlobalPassTouched = true
+			}
+		})
+
+		ui.Checkbox(c.Key("gp-allow-img"), &a.settings.GlobalAllowImg, "允许通过此代理加载远程图片")
+		ui.Text(c, "代理负责阻止对本机和内网的访问，请仅信任具备此能力的代理。更换代理地址后将重置此授权。").
+			FontSize(11).TextColor(p.TextMuted)
+
+		if a.settings.GlobalStatus != "" {
+			ui.Text(c, a.settings.GlobalStatus).FontSize(12).TextColor(p.Accent)
+		}
+
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if a.db != nil && ui.Button(c, "清除全局代理").Clicked() {
+				if err := a.db.DeleteGlobalProxy(a.secrets); err != nil {
+					a.settings.GlobalStatus = "清除失败：" + err.Error()
+				} else {
+					a.loadNetworkFormFromDB()
+					a.settings.GlobalStatus = "已清除全局代理"
+				}
+			}
+			if a.db != nil && ui.PrimaryButton(c, "保存全局代理").Clicked() {
+				rec, urlChanged, err := a.db.SaveProxy(store.ProxyRecord{
+					ID:                store.GlobalProxyID,
+					Scope:             "global",
+					Name:              a.settings.GlobalName,
+					URL:               a.settings.GlobalURL,
+					Username:          a.settings.GlobalUser,
+					AllowRemoteImages: a.settings.GlobalAllowImg,
+				}, a.settings.GlobalPass, a.settings.GlobalPassTouched, a.secrets)
+				if err != nil {
+					a.settings.GlobalStatus = "保存失败：" + err.Error()
+				} else {
+					a.settings.GlobalAllowImg = rec.AllowRemoteImages
+					a.settings.GlobalPass = ""
+					a.settings.GlobalPassTouched = false
+					if urlChanged {
+						a.settings.GlobalStatus = "已保存全局代理（地址变更，已重置远程图片许可）"
+					} else {
+						a.settings.GlobalStatus = "已保存全局代理"
+					}
+				}
+			}
+		})
+	})
+}
+
+func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
+	ui.Column(c).Gap(10).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "邮箱账户").FontSize(14).Bold().TextColor(p.Text).Grow(1)
+			if a.db != nil {
+				addLbl := "＋ 添加邮箱"
+				if a.settings.AddOpen {
+					addLbl = "收起添加表单"
+				}
+				if ui.Button(c, addLbl).Clicked() {
+					a.mu.Lock()
+					a.cancelAddTestLocked()
+					a.settings.AddOpen = !a.settings.AddOpen
+					a.settings.AddError = ""
+					a.mu.Unlock()
+				}
+			}
+		})
+
+		if a.settings.AddOpen {
+			a.addAccountFormView(c, p)
+		}
+
+		if a.settings.ConfirmDeleteID != "" {
+			ui.Column(c).Padding(10).Radius(8).Background(p.BannerBg).Gap(8).Children(func() {
+				ui.Textf(c, "确认移除账户 %s？", a.settings.ConfirmDeleteEmail).FontSize(13).Bold().TextColor(p.Danger)
+				ui.Text(c, "将清除本地缓存及该账户专属凭据，不删除服务器邮件，并保留共享全局代理。").
+					FontSize(12).TextColor(p.TextMuted)
+				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+					if ui.Button(c, "取消").Clicked() {
+						a.settings.ConfirmDeleteID = ""
+						a.settings.ConfirmDeleteEmail = ""
+					}
+					if ui.PrimaryButton(c, "确认移除").Clicked() {
+						id := a.settings.ConfirmDeleteID
+						a.settings.ConfirmDeleteID = ""
+						a.settings.ConfirmDeleteEmail = ""
+						a.deleteAccount(id)
+					}
+				})
+			})
+		}
+
+		a.mu.Lock()
+		accounts := append([]*sample.Account(nil), a.state.Accounts...)
+		a.mu.Unlock()
+
+		ui.Scroll(c.Key("settings-acc-list")).Height(260).Children(func() {
+			ui.Column(c).Gap(8).Children(func() {
+				for idx, acc := range accounts {
+					accCopy := acc
+					i := idx
+					ui.Column(c.Key("set-"+accCopy.ID)).Padding(10).Radius(8).Background(p.Sidebar).Gap(6).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, accCopy.Label()).FontSize(13).Bold().TextColor(p.Text).Grow(1).NoWrap().Ellipsis("…")
+							if accCopy.DisplayName != "" {
+								ui.Text(c, accCopy.Email).FontSize(11).TextColor(p.TextMuted)
+							}
+							if ui.Button(c, "重命名").Clicked() {
+								a.settings.RenameAccountID = accCopy.ID
+								a.settings.RenameDraft = accCopy.DisplayName
+							}
+							if ui.Button(c, "上移").Disabled(i == 0).Clicked() {
+								a.reorderAccount(i, i-1)
+							}
+							if ui.Button(c, "下移").Disabled(i == len(accounts)-1).Clicked() {
+								a.reorderAccount(i, i+2)
+							}
+							if a.db != nil && !a.useSampleFallback && ui.Button(c, "移除").Clicked() {
+								a.settings.ConfirmDeleteID = accCopy.ID
+								a.settings.ConfirmDeleteEmail = accCopy.Email
+							}
+						})
+
+						if a.settings.RenameAccountID == accCopy.ID {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.TextInput(c.Key("ren-"+accCopy.ID), &a.settings.RenameDraft).
+									Grow(1).Placeholder("留空恢复完整邮箱地址")
+								if ui.PrimaryButton(c, "保存").Clicked() {
+									a.renameAccount(accCopy.ID, a.settings.RenameDraft)
+									a.settings.RenameAccountID = ""
+								}
+								if ui.Button(c, "取消").Clicked() {
+									a.settings.RenameAccountID = ""
+								}
+							})
+						}
+
+						ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
+							enabled := accCopy.Enabled
+							if ui.Checkbox(c.Key("en-"+accCopy.ID), &enabled, "启用账户").Changed() {
+								a.setAccountEnabled(accCopy.ID, enabled)
+							}
+							notify := accCopy.NotifyBadge
+							if ui.Checkbox(c.Key("nt-"+accCopy.ID), &notify, "菜单栏未读提醒").Changed() {
+								a.setAccountNotify(accCopy.ID, notify)
+							}
+							ui.Textf(c, "网络：%s", accCopy.NetworkMode).FontSize(11).TextColor(p.TextMuted)
+						})
+					})
+				}
+			})
+		})
+	})
+}
+
+func (a *PrototypeApp) addAccountFormView(c *ui.Context, p Palette) {
+	ui.Column(c).Padding(10).Radius(8).Background(p.Sidebar).Gap(8).Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "服务商").Width(64).FontSize(12).TextColor(p.TextMuted)
+			for _, item := range []struct{ id, label string }{
+				{"qq", "QQ 邮箱"},
+				{"163", "163 邮箱"},
+			} {
+				it := item
+				btn := ui.Button(c.Key("prov-"+it.id), it.label)
+				if a.settings.AddProvider == it.id {
+					btn.Background(p.Selected)
+				}
+				if btn.Clicked() {
+					a.settings.AddProvider = it.id
+					if spec, err := mail.ProviderByID(it.id); err == nil {
+						a.settings.AddMode = string(spec.DefaultMode)
+					}
+				}
+			}
+		})
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "网络模式").Width(64).FontSize(12).TextColor(p.TextMuted)
+			for _, item := range []struct {
+				mode  netx.NetworkMode
+				label string
+			}{
+				{netx.ModeDirect, "直连"},
+				{netx.ModeGlobal, "全局代理"},
+				{netx.ModeCustom, "自定义代理"},
+				{netx.ModeSystem, "跟随系统"},
+			} {
+				it := item
+				btn := ui.Button(c.Key("mode-"+string(it.mode)), it.label)
+				if a.settings.AddMode == string(it.mode) {
+					btn.Background(p.Selected)
+				}
+				if btn.Clicked() {
+					a.settings.AddMode = string(it.mode)
+				}
+			}
+		})
+
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "邮箱地址").Width(64).FontSize(12).TextColor(p.TextMuted)
+			ui.TextInput(c.Key("add-email"), &a.settings.AddEmail).Grow(1).Placeholder("example@qq.com")
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "授权码").Width(64).FontSize(12).TextColor(p.TextMuted)
+			ui.TextInput(c.Key("add-pass"), &a.settings.AddPassword).Grow(1).Placeholder("网页邮箱生成的 IMAP 授权码")
+		})
+
+		if a.settings.AddMode == string(netx.ModeCustom) {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "代理链接").Width(64).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("add-curl"), &a.settings.AddCustomURL).Grow(1).Placeholder("socks5://127.0.0.1:1080")
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "代理认证").Width(64).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("add-cuser"), &a.settings.AddCustomUser).Grow(1).Placeholder("账户（可选）")
+				ui.TextInput(c.Key("add-cpass"), &a.settings.AddCustomPass).Grow(1).Placeholder("密码（可选）")
+			})
+		}
+
+		if a.settings.AddError != "" {
+			ui.Text(c, a.settings.AddError).FontSize(12).TextColor(p.Danger)
+		}
+		if a.settings.AddSuccess != "" {
+			ui.Text(c, a.settings.AddSuccess).FontSize(12).TextColor(p.Accent)
+		}
+
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if a.settings.AddTesting {
+				if ui.Button(c, "取消测试").Clicked() {
+					a.mu.Lock()
+					a.cancelAddTestLocked()
+					a.settings.AddError = "已取消连接测试"
+					a.mu.Unlock()
+				}
+			} else {
+				if ui.PrimaryButton(c, "验证并添加").Clicked() {
+					a.startAddAccountTestAndSave()
+				}
+			}
+		})
+	})
+}
+
+func (a *PrototypeApp) renameAccount(id, name string) {
+	if a.db != nil && !a.useSampleFallback {
+		_ = a.db.RenameAccount(id, name)
+	}
+	a.mu.Lock()
+	for _, acc := range a.state.Accounts {
+		if acc.ID == id {
+			acc.DisplayName = strings.TrimSpace(name)
+			break
+		}
+	}
+	a.mu.Unlock()
+	a.refreshTray()
+	a.invalidate()
+}
+
+func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
+	if a.db != nil && !a.useSampleFallback {
+		_ = a.db.SetAccountEnabled(id, enabled)
+	}
+	a.mu.Lock()
+	for _, acc := range a.state.Accounts {
+		if acc.ID == id {
+			acc.Enabled = enabled
+			if !enabled {
+				a.cancelDwellLocked()
+			}
+			break
+		}
+	}
+	a.mu.Unlock()
+	a.refreshTray()
+	a.invalidate()
+}
+
+func (a *PrototypeApp) setAccountNotify(id string, notify bool) {
+	if a.db != nil && !a.useSampleFallback {
+		_ = a.db.SetAccountNotifyBadge(id, notify)
+	}
+	a.mu.Lock()
+	for _, acc := range a.state.Accounts {
+		if acc.ID == id {
+			acc.NotifyBadge = notify
+			break
+		}
+	}
+	a.mu.Unlock()
+	a.refreshTray()
+	a.invalidate()
+}
+
+func (a *PrototypeApp) reorderAccount(fromIdx, toIdx int) {
+	a.mu.Lock()
+	moved := a.state.ReorderAccount(fromIdx, toIdx)
+	var ids []string
+	if moved {
+		for _, acc := range a.state.Accounts {
+			ids = append(ids, acc.ID)
+		}
+	}
+	a.mu.Unlock()
+	if moved && a.db != nil && !a.useSampleFallback {
+		_ = a.db.SaveAccountOrder(ids)
+	}
+	a.refreshTray()
+	a.invalidate()
+}
+
+func (a *PrototypeApp) deleteAccount(id string) {
+	a.mu.Lock()
+	a.cancelDwellLocked()
+	a.cancelAddTestLocked()
+	a.mu.Unlock()
+
+	if a.db != nil && !a.useSampleFallback {
+		_ = a.db.DeleteAccount(id, a.secrets)
+	}
+	a.ReloadAccountsFromDB()
+	a.setToast("已移除账户并清理专属凭据")
+}
+
+func networkModeLabel(m netx.NetworkMode) string {
+	switch m {
+	case netx.ModeDirect:
+		return "直连"
+	case netx.ModeGlobal:
+		return "全局代理"
+	case netx.ModeCustom:
+		return "自定义代理"
+	case netx.ModeSystem:
+		return "跟随系统"
+	default:
+		return string(m)
+	}
+}

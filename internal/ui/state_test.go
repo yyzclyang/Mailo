@@ -139,11 +139,19 @@ func TestPrototypeViewRendersCleanly(t *testing.T) {
 		t.Fatalf("expected non-nil render with selected email and pending banner")
 	}
 
-	// Render with sidebar collapsed + settings modal open.
+	// Render with sidebar collapsed + settings modal open (both tabs).
 	app.state.Prefs.SidebarCollapsed = true
 	app.state.SettingsOpen = true
-	img3 := mygoui.Render(app.view, 800, 600, 1)
+	app.settings.Tab = "accounts"
+	app.settings.AddOpen = true
+	img3 := mygoui.Render(app.view, 900, 680, 1)
 	if img3 == nil {
-		t.Fatalf("expected non-nil render with collapsed sidebar and settings modal")
+		t.Fatalf("expected non-nil render with accounts settings modal")
+	}
+
+	app.settings.Tab = "network"
+	img4 := mygoui.Render(app.view, 900, 680, 1)
+	if img4 == nil {
+		t.Fatalf("expected non-nil render with network settings modal")
 	}
 }

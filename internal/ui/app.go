@@ -10,24 +10,31 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"mailo/internal/netx"
+	"mailo/internal/platform/macos"
 	"mailo/internal/render"
 	"mailo/internal/sample"
 	"mailo/internal/store"
 	"mailo/internal/webview"
 )
 
-// PrototypeApp manages the Milestone 1 native window, menu bar tray, application menu,
-// isolated WebView reader, and layout persistence.
+// PrototypeApp manages the Mailo native window, menu bar tray, application menu,
+// isolated WebView reader, settings, and layout persistence.
 type PrototypeApp struct {
-	mu           sync.Mutex
-	state        *State
-	prefsStore   *store.PrefsStore
-	win          *mygo.Window
-	tray         *mygo.Tray
-	reader       *webview.Reader
-	quitting     bool
-	darkMode     bool
-	windowActive bool
+	mu                sync.Mutex
+	state             *State
+	prefsStore        *store.PrefsStore
+	db                *store.DB
+	secrets           macos.SecretStore
+	dialer            *netx.Dialer
+	useSampleFallback bool
+	settings          SettingsUIState
+	win               *mygo.Window
+	tray              *mygo.Tray
+	reader            *webview.Reader
+	quitting          bool
+	darkMode          bool
+	windowActive      bool
 
 	// Pane widths & collapse (bound to ui.Split).
 	sidebarWidth float32
@@ -49,18 +56,36 @@ type PrototypeApp struct {
 	pendingToast string
 }
 
-// NewPrototypeApp builds a PrototypeApp backed by prefsStore.
+// NewPrototypeApp builds a PrototypeApp backed by prefsStore (without account DB, for prototype tests).
 func NewPrototypeApp(prefsStore *store.PrefsStore) *PrototypeApp {
+	return NewApp(prefsStore, nil, macos.NewMemorySecretStore(), netx.NewDialer())
+}
+
+// NewApp builds the Mailo application wired to SQLite, Keychain, and the unified network dialer.
+func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStore, dialer *netx.Dialer) *PrototypeApp {
 	prefs, _ := prefsStore.Load()
 	st := NewPrototypeState(prefs)
-	return &PrototypeApp{
-		state:        st,
-		prefsStore:   prefsStore,
-		sidebarWidth: float32(prefs.SidebarWidth),
-		listWidth:    float32(prefs.ListWidth),
-		listSelected: -1,
-		windowActive: true,
+	app := &PrototypeApp{
+		state:             st,
+		prefsStore:        prefsStore,
+		db:                db,
+		secrets:           secrets,
+		dialer:            dialer,
+		useSampleFallback: true,
+		settings:          newSettingsUIState(),
+		sidebarWidth:      float32(prefs.SidebarWidth),
+		listWidth:         float32(prefs.ListWidth),
+		listSelected:      -1,
+		windowActive:      true,
 	}
+	if db != nil {
+		if recs, err := db.ListAccounts(); err == nil && len(recs) > 0 {
+			app.useSampleFallback = false
+			app.ReloadAccountsFromDB()
+		}
+		app.loadNetworkFormFromDB()
+	}
+	return app
 }
 
 // Setup configures MyGo application hooks before App.Run().
@@ -891,8 +916,12 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 		})
 
 		ui.Divider(c)
-		if ui.Button(c, "＋ 添加账户（里程碑 2 接入）").Clicked() {
-			a.openSettings()
+		if ui.Button(c, "＋ 添加账户").Clicked() {
+			a.mu.Lock()
+			a.settings.Tab = "accounts"
+			a.settings.AddOpen = true
+			a.state.SettingsOpen = true
+			a.mu.Unlock()
 		}
 	})
 }
@@ -1143,69 +1172,6 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 
 		ui.Scroll(c.Key("plain-body")).Focusable().TrackScroll(&a.plainScroll).Grow(1).Padding(18, 24).Children(func() {
 			ui.Text(c, plainText).FontSize(14).TextColor(p.Text).Selectable()
-		})
-	})
-}
-
-func (a *PrototypeApp) settingsModalView(c *ui.Context, p Palette) {
-	ui.Modal(c, &a.state.SettingsOpen, func() {
-		ui.Column(c).Width(460).Gap(14).Children(func() {
-			ui.Text(c, "设置 · 桌面原型验证").FontSize(17).Bold().TextColor(p.Text)
-			ui.Text(c, "用于验收账户暂停、菜单栏提醒开关与账户排序。真实账户与代理配置将在里程碑 2 接入。").
-				FontSize(12).TextColor(p.TextMuted)
-
-			ui.Divider(c)
-
-			a.mu.Lock()
-			accounts := append([]*sample.Account(nil), a.state.Accounts...)
-			a.mu.Unlock()
-
-			for idx, acc := range accounts {
-				accCopy := acc
-				i := idx
-				ui.Column(c.Key("set-"+accCopy.ID)).Padding(10).Radius(8).Background(p.Sidebar).Gap(8).Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, accCopy.Email).FontSize(13).Bold().TextColor(p.Text).Grow(1)
-						if ui.Button(c, "上移").Disabled(i == 0).Clicked() {
-							a.mu.Lock()
-							a.state.ReorderAccount(i, i-1)
-							a.mu.Unlock()
-							a.refreshTray()
-						}
-						if ui.Button(c, "下移").Disabled(i == len(accounts)-1).Clicked() {
-							a.mu.Lock()
-							a.state.ReorderAccount(i, i+2)
-							a.mu.Unlock()
-							a.refreshTray()
-						}
-					})
-					ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
-						enabled := accCopy.Enabled
-						if ui.Checkbox(c.Key("en-"+accCopy.ID), &enabled, "启用账户").Changed() {
-							a.mu.Lock()
-							accCopy.Enabled = enabled
-							if !enabled {
-								a.cancelDwellLocked()
-							}
-							a.mu.Unlock()
-							a.refreshTray()
-						}
-						notify := accCopy.NotifyBadge
-						if ui.Checkbox(c.Key("nt-"+accCopy.ID), &notify, "菜单栏未读提醒").Changed() {
-							a.mu.Lock()
-							accCopy.NotifyBadge = notify
-							a.mu.Unlock()
-							a.refreshTray()
-						}
-					})
-				})
-			}
-
-			ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
-				if ui.PrimaryButton(c, "完成").Clicked() {
-					a.state.SettingsOpen = false
-				}
-			})
 		})
 	})
 }

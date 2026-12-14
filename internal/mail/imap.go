@@ -1,0 +1,304 @@
+package mail
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+	"mailo/internal/netx"
+)
+
+// ProviderSpec describes connection defaults for each supported email provider (design 0003).
+type ProviderSpec struct {
+	ID             string
+	DisplayName    string
+	IMAPHost       string
+	IMAPPort       int
+	DefaultMode    netx.NetworkMode
+	AuthLabel      string
+	RequiresIMAPID bool
+}
+
+var Providers = map[string]ProviderSpec{
+	"qq": {
+		ID:          "qq",
+		DisplayName: "QQ 邮箱",
+		IMAPHost:    "imap.qq.com",
+		IMAPPort:    993,
+		DefaultMode: netx.ModeDirect,
+		AuthLabel:   "邮箱授权码",
+	},
+	"163": {
+		ID:             "163",
+		DisplayName:    "163 邮箱",
+		IMAPHost:       "imap.163.com",
+		IMAPPort:       993,
+		DefaultMode:    netx.ModeDirect,
+		AuthLabel:      "邮箱授权码",
+		RequiresIMAPID: true,
+	},
+	"gmail": {
+		ID:          "gmail",
+		DisplayName: "Gmail",
+		IMAPHost:    "imap.gmail.com",
+		IMAPPort:    993,
+		DefaultMode: netx.ModeGlobal,
+		AuthLabel:   "应用专用密码",
+	},
+	"outlook": {
+		ID:          "outlook",
+		DisplayName: "Outlook / Hotmail",
+		IMAPHost:    "outlook.office365.com",
+		IMAPPort:    993,
+		DefaultMode: netx.ModeGlobal,
+		AuthLabel:   "微软 OAuth 2.0",
+	},
+}
+
+// ProviderByID returns the ProviderSpec for provider.
+func ProviderByID(provider string) (ProviderSpec, error) {
+	spec, ok := Providers[strings.ToLower(strings.TrimSpace(provider))]
+	if !ok {
+		return ProviderSpec{}, fmt.Errorf("不支持的邮箱服务商: %q", provider)
+	}
+	return spec, nil
+}
+
+// ConnectOptions configures an IMAP dial and optional test overrides.
+type ConnectOptions struct {
+	HostOverride string      // optional override for local integration tests
+	PortOverride int         // optional override for local integration tests
+	TLSConfig    *tls.Config // optional custom TLS config (e.g. test CA root)
+	ClientOpts   *imapclient.Options
+}
+
+// Session wraps an imapclient.Client and its underlying connection wrapper.
+type Session struct {
+	Client *imapclient.Client
+	conn   *imapIDFixConn
+}
+
+// Close closes the underlying IMAP client and connection.
+func (s *Session) Close() error {
+	if s == nil || s.Client == nil {
+		return nil
+	}
+	return s.Client.Close()
+}
+
+// SendIMAPID sends RFC 2971 IMAP ID required by NetEase 163 before SELECT INBOX,
+// working around go-imap/v2 beta.10's ExpectNIL() bug when servers reply with `* ID (...)`.
+func (s *Session) SendIMAPID() error {
+	if s.conn != nil {
+		s.conn.rewriteID.Store(true)
+		defer s.conn.rewriteID.Store(false)
+	}
+	_, err := s.Client.ID(&imap.IDData{
+		Name:    "Mailo",
+		Version: "0.1.0",
+		Vendor:  "Mailo",
+	}).Wait()
+	return err
+}
+
+// DialIMAP establishes a TLS-verified IMAP session through dialer strictly following policy.
+func DialIMAP(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, spec ProviderSpec, opts *ConnectOptions) (*Session, error) {
+	host := spec.IMAPHost
+	port := spec.IMAPPort
+	var tlsCfg *tls.Config
+	var clientOpts *imapclient.Options
+	if opts != nil {
+		if opts.HostOverride != "" {
+			host = opts.HostOverride
+		}
+		if opts.PortOverride > 0 {
+			port = opts.PortOverride
+		}
+		tlsCfg = opts.TLSConfig
+		clientOpts = opts.ClientOpts
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	tlsConn, err := dialer.DialTLSContext(ctx, policy, addr, tlsCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	wrapped := newIMAPIDFixConn(tlsConn)
+	// Ensure context cancellation tears down the underlying TCP/TLS socket promptly.
+	stopCancel := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
+	client := imapclient.New(wrapped, clientOpts)
+	if err := client.WaitGreeting(); err != nil {
+		stopCancel()
+		_ = client.Close()
+		return nil, &netx.StageError{
+			Stage:   netx.StageTLS,
+			Message: fmt.Sprintf("IMAP 服务欢迎握手失败: %v", err),
+			Err:     err,
+		}
+	}
+	stopCancel()
+	return &Session{Client: client, conn: wrapped}, nil
+}
+
+// imapIDFixConn works around a decoder bug in go-imap/v2@v2.0.0-beta.10 where
+// readID calls ExpectNIL() before ExpectList(), failing when servers reply `* ID (...)`.
+// Checking rewriteID AFTER Conn.Read returns handles the already-blocked reader goroutine.
+type imapIDFixConn struct {
+	net.Conn
+	rewriteID atomic.Bool
+}
+
+func newIMAPIDFixConn(c net.Conn) *imapIDFixConn {
+	return &imapIDFixConn{Conn: c}
+}
+
+func (c *imapIDFixConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.rewriteID.Load() {
+		n = rewriteUntaggedIDLine(p[:n])
+	}
+	return n, err
+}
+
+func rewriteUntaggedIDLine(buf []byte) int {
+	for _, prefix := range [][]byte{[]byte("* ID ("), []byte("* id (")} {
+		idx := bytes.Index(buf, prefix)
+		if idx < 0 {
+			continue
+		}
+		if idx > 0 && buf[idx-1] != '\n' {
+			continue
+		}
+		endRel := bytes.IndexByte(buf[idx:], '\n')
+		if endRel < 0 {
+			continue
+		}
+		lineEnd := idx + endRel + 1
+		repl := []byte("* ID NIL\r\n")
+		if len(repl) <= lineEnd-idx {
+			copy(buf[idx:], repl)
+			tailLen := copy(buf[idx+len(repl):], buf[lineEnd:])
+			return idx + len(repl) + tailLen
+		}
+	}
+	return len(buf)
+}
+
+// TestLoginResult summarizes a successful staged IMAP connection test.
+type TestLoginResult struct {
+	NumMessages uint32
+	UIDValidity uint32
+	SentIMAPID  bool
+}
+
+// TestPasswordLogin performs a full staged connection verification (design 0003):
+// 1) proxy connect -> 2) TLS handshake & cert/SNI check -> 3) LOGIN (+ 163 IMAP ID) -> 4) SELECT INBOX.
+// Closes the connection cleanly before returning and scrubs all secrets from errors.
+func TestPasswordLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, provider, email, password string, opts *ConnectOptions) (*TestLoginResult, error) {
+	spec, err := ProviderByID(provider)
+	if err != nil {
+		return nil, &netx.StageError{Stage: netx.StageConfig, Message: err.Error(), Err: err}
+	}
+	email = strings.TrimSpace(email)
+	if email == "" || password == "" {
+		return nil, &netx.StageError{Stage: netx.StageConfig, Message: "邮箱地址和凭据不能为空"}
+	}
+
+	proxyPw := ""
+	if policy.Proxy != nil {
+		proxyPw = policy.Proxy.Password
+	}
+
+	sess, err := DialIMAP(ctx, dialer, policy, spec, opts)
+	if err != nil {
+		return nil, scrubStageError(err, password, proxyPw)
+	}
+	defer func() {
+		_ = sess.Close()
+	}()
+	client := sess.Client
+
+	stopCancel := context.AfterFunc(ctx, func() { _ = sess.Close() })
+	defer stopCancel()
+
+	if err := client.Login(email, password).Wait(); err != nil {
+		if ctx.Err() != nil {
+			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "连接测试已取消", Err: ctx.Err()}
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageAuth,
+			Message: netx.ScrubSecrets(friendlyAuthError(spec, err), password, proxyPw),
+			Err:     err,
+		}
+	}
+
+	sentID := false
+	if spec.RequiresIMAPID || client.Caps().Has(imap.CapID) {
+		if err := sess.SendIMAPID(); err == nil {
+			sentID = true
+		} else if spec.RequiresIMAPID {
+			// NetEase 163 strictly requires ID before SELECT INBOX.
+			return nil, &netx.StageError{
+				Stage:   netx.StageMailbox,
+				Message: netx.ScrubSecrets(fmt.Sprintf("163 客户端身份声明（IMAP ID）失败: %v", err), password, proxyPw),
+				Err:     err,
+			}
+		}
+	}
+
+	mbox, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, &netx.StageError{Stage: netx.StageMailbox, Message: "连接测试已取消", Err: ctx.Err()}
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageMailbox,
+			Message: netx.ScrubSecrets(fmt.Sprintf("无法访问收件箱（INBOX）: %v", err), password, proxyPw),
+			Err:     err,
+		}
+	}
+
+	_ = client.Logout().Wait()
+	return &TestLoginResult{
+		NumMessages: mbox.NumMessages,
+		UIDValidity: mbox.UIDValidity,
+		SentIMAPID:  sentID,
+	}, nil
+}
+
+func friendlyAuthError(spec ProviderSpec, err error) string {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if spec.ID == "gmail" && (strings.Contains(lower, "application-specific password") || strings.Contains(lower, "web login required")) {
+		return "Gmail 账户策略限制登录：请确认已开启两步验证并填入应用专用密码，勿使用普通登录密码"
+	}
+	if spec.ID == "163" && strings.Contains(lower, "unsafe login") {
+		return "163 邮箱拒绝访问：请确认已开启 IMAP 服务、使用授权码登录并通过客户端身份声明"
+	}
+	return fmt.Sprintf("邮箱登录失败，请检查邮箱地址与%s（%s）", spec.AuthLabel, msg)
+}
+
+func scrubStageError(err error, secrets ...string) error {
+	var se *netx.StageError
+	if errors.As(err, &se) {
+		return &netx.StageError{
+			Stage:   se.Stage,
+			Message: netx.ScrubSecrets(se.Message, secrets...),
+			Err:     se.Err,
+		}
+	}
+	return &netx.StageError{
+		Stage:   netx.StageProxy,
+		Message: netx.ScrubSecrets(err.Error(), secrets...),
+		Err:     err,
+	}
+}

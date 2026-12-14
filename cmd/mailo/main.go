@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/egoist/mygo"
+	"mailo/internal/netx"
 	"mailo/internal/platform/macos"
 	"mailo/internal/store"
 	"mailo/internal/ui"
@@ -26,8 +27,17 @@ func main() {
 	}
 	defer single.Close()
 
+	db, err := store.OpenDB(cfgDir)
+	if err != nil {
+		log.Fatalf("open sqlite db: %v", err)
+	}
+	defer db.Close()
+
 	prefsStore := store.NewPrefsStore(cfgDir)
-	app := ui.NewPrototypeApp(prefsStore)
+	secrets := macos.NewKeychainStore("")
+	dialer := netx.NewDialer()
+
+	app := ui.NewApp(prefsStore, db, secrets, dialer)
 	if err := app.Setup(); err != nil {
 		log.Fatalf("setup app: %v", err)
 	}

@@ -1,0 +1,149 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+// DB wraps the Mailo SQLite database and versioned schema migrations.
+type DB struct {
+	sql  *sql.DB
+	path string
+}
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "accounts_and_proxies",
+		sql: `
+CREATE TABLE IF NOT EXISTS proxies (
+	id TEXT PRIMARY KEY,
+	scope TEXT NOT NULL CHECK(scope IN ('global', 'custom')),
+	name TEXT NOT NULL,
+	url TEXT NOT NULL,
+	username TEXT NOT NULL DEFAULT '',
+	allow_remote_images INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+	id TEXT PRIMARY KEY,
+	provider TEXT NOT NULL CHECK(provider IN ('gmail', 'outlook', 'qq', '163')),
+	email TEXT NOT NULL,
+	normalized_email TEXT NOT NULL,
+	display_name TEXT NOT NULL DEFAULT '',
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	notify_badge INTEGER NOT NULL DEFAULT 1,
+	network_mode TEXT NOT NULL CHECK(network_mode IN ('direct', 'global', 'custom', 'system')),
+	custom_proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE(provider, normalized_email)
+);
+`,
+	},
+}
+
+// OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,
+// foreign keys enabled, and applies all pending schema migrations.
+func OpenDB(dir string) (*DB, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create db dir: %w", err)
+	}
+	dbPath := filepath.Join(dir, "mailo.db")
+
+	// Pre-create with 0600 permissions if missing so sensitive mail metadata never has wide perms.
+	if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create db file: %w", err)
+		}
+		_ = f.Close()
+	}
+
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	raw, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	raw.SetMaxOpenConns(1)
+
+	db := &DB{sql: raw, path: dbPath}
+	if err := db.migrate(); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	_ = os.Chmod(dbPath, 0o600)
+	return db, nil
+}
+
+// Close closes the underlying SQLite connection.
+func (d *DB) Close() error {
+	if d == nil || d.sql == nil {
+		return nil
+	}
+	return d.sql.Close()
+}
+
+// Path returns the SQLite database file path.
+func (d *DB) Path() string {
+	if d == nil {
+		return ""
+	}
+	return d.path
+}
+
+// SQL exposes the underlying *sql.DB for internal store queries.
+func (d *DB) SQL() *sql.DB {
+	return d.sql
+}
+
+func (d *DB) migrate() error {
+	if _, err := d.sql.Exec(`
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at INTEGER NOT NULL DEFAULT (unixepoch())
+		);
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	for _, m := range migrations {
+		var exists int
+		err := d.sql.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
+		if err != nil {
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if exists > 0 {
+			continue
+		}
+		tx, err := d.sql.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.version, m.name); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}

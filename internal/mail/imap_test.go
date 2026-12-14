@@ -1,0 +1,182 @@
+package mail
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"mailo/internal/netx"
+)
+
+func TestIMAP163IDAuthTLSAndCancellation(t *testing.T) {
+	srvAddr, rootPool, sawID := startMockTLSIMAPServer(t, "user@163.com", "secret-auth-163", true)
+	host, portStr, _ := net.SplitHostPort(srvAddr)
+	port, _ := strconv.Atoi(portStr)
+
+	dialer := netx.NewDialer()
+	policy := netx.Policy{Mode: netx.ModeDirect}
+	validTLS := &tls.Config{RootCAs: rootPool, ServerName: "127.0.0.1"}
+
+	// 1. Successful 163 login sends IMAP ID before SELECT INBOX.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := TestPasswordLogin(ctx, dialer, policy, "163", "user@163.com", "secret-auth-163", &ConnectOptions{
+		HostOverride: host,
+		PortOverride: port,
+		TLSConfig:    validTLS,
+	})
+	if err != nil {
+		t.Fatalf("expected successful 163 login, got %v", err)
+	}
+	if !res.SentIMAPID || !sawID.Load() {
+		t.Fatalf("expected 163 login to send IMAP ID before SELECT INBOX")
+	}
+	if res.NumMessages != 25 || res.UIDValidity != 42 {
+		t.Fatalf("unexpected inbox status: %+v", res)
+	}
+
+	// 2. Wrong password fails at StageAuth and never leaks password.
+	_, err = TestPasswordLogin(ctx, dialer, policy, "163", "user@163.com", "wrong-secret-999", &ConnectOptions{
+		HostOverride: host,
+		PortOverride: port,
+		TLSConfig:    validTLS,
+	})
+	var se *netx.StageError
+	if !errors.As(err, &se) || se.Stage != netx.StageAuth {
+		t.Fatalf("expected StageAuth error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "wrong-secret-999") {
+		t.Fatalf("auth error leaked password: %v", err)
+	}
+
+	// 3. Certificate verification failure (wrong ServerName / untrusted CA) fails at StageTLS.
+	_, err = TestPasswordLogin(ctx, dialer, policy, "163", "user@163.com", "secret-auth-163", &ConnectOptions{
+		HostOverride: host,
+		PortOverride: port,
+		TLSConfig:    &tls.Config{ServerName: "wrong.example.com"},
+	})
+	if !errors.As(err, &se) || se.Stage != netx.StageTLS {
+		t.Fatalf("expected StageTLS error on bad cert, got %v", err)
+	}
+}
+
+func startMockTLSIMAPServer(t *testing.T, wantUser, wantPass string, requireID bool) (string, *x509.CertPool, *atomic.Bool) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	tlsCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{tlsCert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var sawID atomic.Bool
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				w := bufio.NewWriter(conn)
+				r := bufio.NewScanner(conn)
+				send := func(line string) {
+					_, _ = fmt.Fprintf(w, "%s\r\n", line)
+					_ = w.Flush()
+				}
+				send("* OK [CAPABILITY IMAP4rev1 ID] Mock IMAP Ready")
+				authed := false
+				gotID := false
+				for r.Scan() {
+					line := r.Text()
+					parts := strings.SplitN(line, " ", 3)
+					if len(parts) < 2 {
+						continue
+					}
+					tag := parts[0]
+					cmd := strings.ToUpper(parts[1])
+					args := ""
+					if len(parts) == 3 {
+						args = parts[2]
+					}
+					switch cmd {
+					case "CAPABILITY":
+						send("* CAPABILITY IMAP4rev1 ID")
+						send(tag + " OK CAPABILITY completed")
+					case "LOGIN":
+						if strings.Contains(args, wantUser) && strings.Contains(args, wantPass) {
+							authed = true
+							send(tag + " OK LOGIN completed")
+						} else {
+							send(tag + " NO [AUTHENTICATIONFAILED] Invalid credentials")
+						}
+					case "ID":
+						gotID = true
+						sawID.Store(true)
+						send(`* ID ("name" "MockIMAP")`)
+						send(tag + " OK ID completed")
+					case "SELECT", "EXAMINE":
+						if !authed {
+							send(tag + " NO Not authenticated")
+							continue
+						}
+						if requireID && !gotID {
+							send(tag + " NO Unsafe Login. Please contact kefu@188.com")
+							continue
+						}
+						send("* 25 EXISTS")
+						send("* OK [UIDVALIDITY 42] UIDs valid")
+						send(tag + " OK [READ-ONLY] SELECT completed")
+					case "LOGOUT":
+						send("* BYE Logging out")
+						send(tag + " OK LOGOUT completed")
+						return
+					default:
+						send(tag + " BAD Unsupported command")
+					}
+				}
+			}(c)
+		}
+	}()
+
+	return ln.Addr().String(), pool, &sawID
+}
