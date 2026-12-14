@@ -93,10 +93,12 @@ func (s *Scheduler) Reconcile() error {
 
 	// Stop workers for paused or removed accounts.
 	var stopping []*accountWorker
+	var stoppingIDs []string
 	for id, w := range s.workers {
 		if _, ok := enabled[id]; !ok {
 			w.cancel()
 			stopping = append(stopping, w)
+			stoppingIDs = append(stoppingIDs, id)
 			delete(s.workers, id)
 		}
 	}
@@ -117,6 +119,9 @@ func (s *Scheduler) Reconcile() error {
 	}
 	s.mu.Unlock()
 
+	for _, id := range stoppingIDs {
+		s.engine.CancelAccount(id)
+	}
 	for _, w := range stopping {
 		<-w.done
 	}
@@ -168,7 +173,8 @@ func (s *Scheduler) NotifyWakeOrNetworkRecovery() {
 	s.RefreshAllEnabled()
 }
 
-// RestartAccount restarts a running worker cleanly (e.g. after proxy config changes).
+// RestartAccount restarts a running worker cleanly (e.g. after proxy config changes),
+// immediately tearing down any active sockets and tasks for accountID.
 func (s *Scheduler) RestartAccount(accountID string) {
 	s.mu.Lock()
 	w, ok := s.workers[accountID]
@@ -177,13 +183,15 @@ func (s *Scheduler) RestartAccount(accountID string) {
 		delete(s.workers, accountID)
 	}
 	s.mu.Unlock()
+	s.engine.CancelAccount(accountID)
 	if ok {
 		<-w.done
 	}
 	_ = s.Reconcile()
 }
 
-// StopAccount cancels and waits for an account's worker immediately (on pause or remove).
+// StopAccount cancels and waits for an account's worker immediately (on pause or remove),
+// also tearing down any in-flight tasks or open IMAP sessions for accountID.
 func (s *Scheduler) StopAccount(accountID string) {
 	s.mu.Lock()
 	w, ok := s.workers[accountID]
@@ -192,6 +200,7 @@ func (s *Scheduler) StopAccount(accountID string) {
 		delete(s.workers, accountID)
 	}
 	s.mu.Unlock()
+	s.engine.CancelAccount(accountID)
 	if ok {
 		<-w.done
 	}
@@ -236,6 +245,7 @@ func (s *Scheduler) Stop() {
 	}
 	s.mu.Unlock()
 
+	s.engine.CancelAllAccounts()
 	for _, w := range ws {
 		<-w.done
 	}

@@ -596,7 +596,7 @@ func (a *PrototypeApp) triggerToggleRead() {
 			for _, rec := range recs {
 				if rec.ID == key.AccountID {
 					go func(r store.AccountRecord) {
-						ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						ctx, cancel := context.WithTimeout(a.accountContext(r.ID), 15*time.Second)
 						defer cancel()
 						_ = a.syncEngine.SetSeen(ctx, r, store.MessageIdentity{
 							AccountID:   key.AccountID,

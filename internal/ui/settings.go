@@ -52,6 +52,17 @@ type SettingsUIState struct {
 	RenameAccountID string
 	RenameDraft     string
 
+	// Existing-account network mode editor state
+	NetEditAccountID         string
+	NetEditMode              string
+	NetEditCustomName        string
+	NetEditCustomURL         string
+	NetEditCustomUser        string
+	NetEditCustomPass        string
+	NetEditCustomPassTouched bool
+	NetEditAllowImg          bool
+	NetEditError             string
+
 	// Confirm delete modal
 	ConfirmDeleteID    string
 	ConfirmDeleteEmail string
@@ -243,6 +254,33 @@ func (a *PrototypeApp) startMicrosoftDeviceAuth() {
 		a.invalidate()
 
 		tok, err := mail.PollDeviceCodeToken(ctx, a.dialer, policy, cfg, ch)
+		if err != nil {
+			a.mu.Lock()
+			if a.settings.AddTestGen == gen {
+				a.settings.AddTesting = false
+				a.settings.AddCancel = nil
+				a.settings.AddDeviceCode = nil
+				a.settings.AddError = err.Error()
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
+		// Verify IMAP XOAUTH2 + SELECT INBOX before persisting the account or refresh token.
+		if _, err := mail.TestOAuthLogin(ctx, a.dialer, policy, "outlook", email, tok.AccessToken, nil); err != nil {
+			a.mu.Lock()
+			if a.settings.AddTestGen == gen {
+				a.settings.AddTesting = false
+				a.settings.AddCancel = nil
+				a.settings.AddDeviceCode = nil
+				a.settings.AddError = err.Error()
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
 		a.mu.Lock()
 		if a.settings.AddTestGen != gen {
 			a.mu.Unlock()
@@ -251,12 +289,6 @@ func (a *PrototypeApp) startMicrosoftDeviceAuth() {
 		a.settings.AddTesting = false
 		a.settings.AddCancel = nil
 		a.settings.AddDeviceCode = nil
-		if err != nil {
-			a.settings.AddError = err.Error()
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
 
 		// Persist custom proxy if needed, save account, store refresh token in Keychain & access token in memory.
 		customProxyID := ""
@@ -286,6 +318,7 @@ func (a *PrototypeApp) startMicrosoftDeviceAuth() {
 			NotifyBadge:   true,
 			NetworkMode:   mode,
 			CustomProxyID: customProxyID,
+			OAuthClientID: cfg.EffectiveClientID(),
 		}, "", a.secrets)
 		if saveErr != nil {
 			if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
@@ -299,9 +332,15 @@ func (a *PrototypeApp) startMicrosoftDeviceAuth() {
 			return
 		}
 
-		if a.oauthMgr != nil {
-			a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, cfg)
-			_ = a.oauthMgr.SetInitialTokens(accRec.ID, *tok)
+		if a.oauthMgr == nil {
+			a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, mail.MicrosoftOAuthConfig{})
+		}
+		if tokErr := a.oauthMgr.SetInitialTokens(accRec.ID, *tok); tokErr != nil {
+			_ = a.db.DeleteAccount(accRec.ID, a.secrets)
+			a.settings.AddError = "保存微软刷新令牌失败：" + tokErr.Error()
+			a.mu.Unlock()
+			a.invalidate()
+			return
 		}
 		a.useSampleFallback = false
 		a.settings.AddOpen = false
@@ -310,6 +349,9 @@ func (a *PrototypeApp) startMicrosoftDeviceAuth() {
 		a.mu.Unlock()
 
 		a.ReloadAccountsFromDB()
+		a.mu.Lock()
+		a.state.SelectAccount(accRec.ID)
+		a.mu.Unlock()
 		if a.scheduler != nil {
 			_ = a.scheduler.Reconcile()
 		}
@@ -938,7 +980,8 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 					a.settings.GlobalStatus = "清除失败：" + err.Error()
 				} else {
 					a.loadNetworkFormFromDB()
-					a.settings.GlobalStatus = "已清除全局代理"
+					a.cancelAndRestartGlobalProxyAccounts()
+					a.settings.GlobalStatus = "已清除全局代理，并已断开使用全局代理的活跃连接"
 				}
 			}
 			ui.Spacer(c)
@@ -957,13 +1000,11 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 					a.settings.GlobalAllowImg = rec.AllowRemoteImages
 					a.settings.GlobalPass = ""
 					a.settings.GlobalPassTouched = false
+					a.cancelAndRestartGlobalProxyAccounts()
 					if urlChanged {
-						a.mu.Lock()
-						a.cancelRemoteImageFetchLocked()
-						a.mu.Unlock()
-						a.settings.GlobalStatus = "已保存全局代理（地址变更，已重置代理密码与远程图片许可）"
+						a.settings.GlobalStatus = "已保存全局代理（地址变更，已重置代理密码与远程图片许可，并重连受影响账户）"
 					} else {
-						a.settings.GlobalStatus = "已保存全局代理"
+						a.settings.GlobalStatus = "已保存全局代理（已通知受影响账户重建连接）"
 					}
 				}
 			}
@@ -1022,9 +1063,14 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 								ui.Text(c, accCopy.Email).FontSize(11).TextColor(p.TextMuted).SingleLine().MinWidth(0)
 							}
 						})
-						ui.Row(c).Padding(2, 7).Radius(5).Background(p.Content).Border(1, p.Divider).Shrink(0).Children(func() {
-							ui.Text(c, accCopy.NetworkMode).FontSize(10.5).TextColor(p.TextMuted)
-						})
+						if pillButton(c, "net-btn-"+accCopy.ID, accCopy.NetworkMode, "secondary", a.db == nil || a.useSampleFallback, p) {
+							if a.settings.NetEditAccountID == accCopy.ID {
+								a.settings.NetEditAccountID = ""
+								a.settings.NetEditError = ""
+							} else {
+								a.openAccountNetworkEditor(accCopy.ID)
+							}
+						}
 						if iconChip(c, "ren-btn-"+accCopy.ID, svgEdit, "重命名", false, false, p) {
 							a.settings.RenameAccountID = accCopy.ID
 							a.settings.RenameDraft = accCopy.DisplayName
@@ -1052,6 +1098,50 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 							if pillButton(c, "ren-cancel-"+accCopy.ID, "取消", "ghost", false, p) {
 								a.settings.RenameAccountID = ""
 							}
+						})
+					}
+
+					if a.settings.NetEditAccountID == accCopy.ID {
+						ui.Column(c.Key("netedit-"+accCopy.ID)).Padding(10).Radius(8).Background(p.Content).Border(1, p.Divider).Gap(8).Children(func() {
+							ui.Text(c, "网络接入模式").FontSize(12).Bold().TextColor(p.Text)
+							if picked, ok := segmentedControl(c, "netedit-mode-"+accCopy.ID, []segOption{
+								{id: string(netx.ModeDirect), label: "直连"},
+								{id: string(netx.ModeGlobal), label: "全局代理"},
+								{id: string(netx.ModeCustom), label: "自定义代理"},
+								{id: string(netx.ModeSystem), label: "跟随系统"},
+							}, a.settings.NetEditMode, p); ok {
+								a.settings.NetEditMode = picked
+								a.settings.NetEditError = ""
+							}
+							if a.settings.NetEditMode == string(netx.ModeCustom) {
+								ui.Column(c).Gap(6).Children(func() {
+									ui.TextInput(c.Key("ne-name-"+accCopy.ID), &a.settings.NetEditCustomName).Placeholder("代理名称（如：专属代理）")
+									ui.TextInput(c.Key("ne-url-"+accCopy.ID), &a.settings.NetEditCustomURL).Placeholder("socks5://127.0.0.1:1080 或 http://127.0.0.1:7890")
+									ui.Row(c).Gap(6).Children(func() {
+										ui.TextInput(c.Key("ne-user-"+accCopy.ID), &a.settings.NetEditCustomUser).Grow(1).Placeholder("用户名（可选）")
+										prevPass := a.settings.NetEditCustomPass
+										ui.TextInput(c.Key("ne-pass-"+accCopy.ID), &a.settings.NetEditCustomPass).Grow(1).Placeholder("密码（留空保持；改地址时自动清空）")
+										if a.settings.NetEditCustomPass != prevPass {
+											a.settings.NetEditCustomPassTouched = true
+										}
+									})
+									if toggleSwitch(c, "ne-img-"+accCopy.ID, "允许通过此代理加载远程图片", a.settings.NetEditAllowImg, p) {
+										a.settings.NetEditAllowImg = !a.settings.NetEditAllowImg
+									}
+								})
+							}
+							if a.settings.NetEditError != "" {
+								ui.Text(c, a.settings.NetEditError).FontSize(11.5).TextColor(p.Danger)
+							}
+							ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+								if pillButton(c, "ne-cancel-"+accCopy.ID, "取消", "ghost", false, p) {
+									a.settings.NetEditAccountID = ""
+									a.settings.NetEditError = ""
+								}
+								if pillButton(c, "ne-save-"+accCopy.ID, "保存网络设置", "primary", false, p) {
+									a.saveAccountNetworkEdit(accCopy.ID)
+								}
+							})
 						})
 					}
 
@@ -1103,15 +1193,18 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 		}
 	}
 	a.mu.Unlock()
-	if a.scheduler != nil && !a.useSampleFallback {
-		if !enabled {
-			if a.oauthMgr != nil {
-				a.oauthMgr.ClearMemoryToken(id)
-			}
-			go a.scheduler.StopAccount(id)
-		} else {
-			go func() { _ = a.scheduler.Reconcile() }()
+	if !enabled {
+		if a.syncEngine != nil && !a.useSampleFallback {
+			a.syncEngine.CancelAccount(id)
 		}
+		if a.oauthMgr != nil {
+			a.oauthMgr.ClearMemoryToken(id)
+		}
+		if a.scheduler != nil && !a.useSampleFallback {
+			go a.scheduler.StopAccount(id)
+		}
+	} else if a.scheduler != nil && !a.useSampleFallback {
+		go func() { _ = a.scheduler.Reconcile() }()
 	}
 	a.refreshTray()
 	a.invalidate()
@@ -1151,12 +1244,127 @@ func (a *PrototypeApp) reorderAccount(fromIdx, toIdx int) {
 	a.invalidate()
 }
 
+func (a *PrototypeApp) openAccountNetworkEditor(accountID string) {
+	if a.db == nil || a.useSampleFallback {
+		return
+	}
+	rec, err := a.db.GetAccount(accountID)
+	if err != nil || rec == nil {
+		return
+	}
+	a.settings.NetEditAccountID = accountID
+	a.settings.NetEditMode = string(rec.NetworkMode)
+	a.settings.NetEditCustomName = ""
+	a.settings.NetEditCustomURL = ""
+	a.settings.NetEditCustomUser = ""
+	a.settings.NetEditCustomPass = ""
+	a.settings.NetEditCustomPassTouched = false
+	a.settings.NetEditAllowImg = false
+	a.settings.NetEditError = ""
+	if rec.CustomProxyID != "" {
+		if cp, err := a.db.GetProxy(rec.CustomProxyID); err == nil && cp != nil {
+			a.settings.NetEditCustomName = cp.Name
+			a.settings.NetEditCustomURL = cp.URL
+			a.settings.NetEditCustomUser = cp.Username
+			a.settings.NetEditAllowImg = cp.AllowRemoteImages
+		}
+	}
+}
+
+func (a *PrototypeApp) saveAccountNetworkEdit(accountID string) {
+	if a.db == nil || a.useSampleFallback {
+		return
+	}
+	mode := netx.NetworkMode(a.settings.NetEditMode)
+	var customProxy *store.ProxyRecord
+	if mode == netx.ModeCustom {
+		customProxy = &store.ProxyRecord{
+			Scope:             "custom",
+			Name:              strings.TrimSpace(a.settings.NetEditCustomName),
+			URL:               strings.TrimSpace(a.settings.NetEditCustomURL),
+			Username:          strings.TrimSpace(a.settings.NetEditCustomUser),
+			AllowRemoteImages: a.settings.NetEditAllowImg,
+		}
+	}
+	updated, urlChanged, err := a.db.UpdateAccountNetwork(
+		accountID,
+		mode,
+		customProxy,
+		a.settings.NetEditCustomPass,
+		a.settings.NetEditCustomPassTouched,
+		a.secrets,
+	)
+	if err != nil {
+		a.settings.NetEditError = err.Error()
+		return
+	}
+
+	a.mu.Lock()
+	if a.state.SelectedAccountID == accountID {
+		a.cancelRemoteImageFetchLocked()
+	}
+	for _, acc := range a.state.Accounts {
+		if acc.ID == accountID && updated != nil {
+			acc.NetworkMode = networkModeLabel(updated.NetworkMode)
+			acc.ConnError = ""
+			break
+		}
+	}
+	a.settings.NetEditAccountID = ""
+	a.settings.NetEditCustomPass = ""
+	a.settings.NetEditCustomPassTouched = false
+	a.settings.NetEditError = ""
+	a.mu.Unlock()
+
+	if a.syncEngine != nil {
+		a.syncEngine.CancelAccount(accountID)
+	}
+	if a.scheduler != nil {
+		go a.scheduler.RestartAccount(accountID)
+	}
+	if urlChanged {
+		a.setToast("已更新账户网络设置（代理地址变更，已重置密码与远程图片许可并重连）")
+	} else {
+		a.setToast("已更新账户网络设置并重建连接")
+	}
+	a.invalidate()
+}
+
+func (a *PrototypeApp) cancelAndRestartGlobalProxyAccounts() {
+	a.mu.Lock()
+	a.cancelRemoteImageFetchLocked()
+	a.mu.Unlock()
+	if a.db == nil || a.useSampleFallback {
+		return
+	}
+	recs, err := a.db.ListAccounts()
+	if err != nil {
+		return
+	}
+	for _, r := range recs {
+		if r.NetworkMode != netx.ModeGlobal {
+			continue
+		}
+		if a.syncEngine != nil {
+			a.syncEngine.CancelAccount(r.ID)
+		}
+		if a.scheduler != nil && r.Enabled {
+			accID := r.ID
+			go a.scheduler.RestartAccount(accID)
+		}
+	}
+}
+
 func (a *PrototypeApp) deleteAccount(id string) {
 	a.mu.Lock()
 	a.cancelDwellLocked()
 	a.cancelAddTestLocked()
+	a.cancelRemoteImageFetchLocked()
 	a.mu.Unlock()
 
+	if a.syncEngine != nil && !a.useSampleFallback {
+		a.syncEngine.CancelAccount(id)
+	}
 	if a.scheduler != nil && !a.useSampleFallback {
 		a.scheduler.StopAccount(id)
 	}

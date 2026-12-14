@@ -135,3 +135,52 @@ func TestMicrosoftDeviceCodeCoalescedRefreshAndInvalidGrantIsolation(t *testing.
 		t.Fatalf("expected ErrReauthRequired on invalid_grant, got %v", err)
 	}
 }
+
+func TestOAuthTokenManagerPerAccountClientID(t *testing.T) {
+	var seenClientID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		seenClientID = r.FormValue("client_id")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "tok-for-" + seenClientID,
+			"refresh_token": "rot-" + seenClientID,
+			"expires_in":    3600,
+		})
+	}))
+	defer srv.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	_ = secrets.Set(macos.AccountRefreshTokenKey("acc-1"), "ref-1")
+	_ = secrets.Set(macos.AccountRefreshTokenKey("acc-2"), "ref-2")
+
+	// Empty default ClientID simulates app restart without MAILO_MS_CLIENT_ID env var.
+	mgr := NewOAuthTokenManager(netx.NewDialer(), secrets, MicrosoftOAuthConfig{
+		TokenURL: srv.URL,
+	})
+	policy := netx.Policy{Mode: netx.ModeDirect}
+
+	tok1, err := mgr.AccessTokenForClient(context.Background(), "acc-1", policy, "client-A")
+	if err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skip("sandbox blocks local TCP connect")
+		}
+		t.Fatalf("AccessTokenForClient acc-1: %v", err)
+	}
+	if tok1 != "tok-for-client-A" {
+		t.Fatalf("unexpected tok1: %q", tok1)
+	}
+
+	tok2, err := mgr.AccessTokenForClient(context.Background(), "acc-2", policy, "client-B")
+	if err != nil {
+		t.Fatalf("AccessTokenForClient acc-2: %v", err)
+	}
+	if tok2 != "tok-for-client-B" {
+		t.Fatalf("unexpected tok2: %q", tok2)
+	}
+
+	// acc-1's cached token must still be intact (never clobbered by adding acc-2).
+	tok1Again, err := mgr.AccessTokenForClient(context.Background(), "acc-1", policy, "client-A")
+	if err != nil || tok1Again != "tok-for-client-A" {
+		t.Fatalf("expected acc-1 cached token preserved, got %q err=%v", tok1Again, err)
+	}
+}

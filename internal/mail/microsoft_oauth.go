@@ -298,9 +298,15 @@ func (m *OAuthTokenManager) ClearMemoryToken(accountID string) {
 	m.mu.Unlock()
 }
 
-// AccessToken returns a valid short-lived access token for accountID, coalescing concurrent
-// refresh requests so at most ONE refresh HTTP call executes per account at a time.
+// AccessToken returns a valid short-lived access token for accountID using the manager's default client ID.
 func (m *OAuthTokenManager) AccessToken(ctx context.Context, accountID string, policy netx.Policy) (string, error) {
+	return m.AccessTokenForClient(ctx, accountID, policy, "")
+}
+
+// AccessTokenForClient returns a valid short-lived access token for accountID, coalescing concurrent
+// refresh requests so at most ONE refresh HTTP call executes per account at a time.
+// When clientID is non-empty it takes precedence over the manager's default config/env client ID.
+func (m *OAuthTokenManager) AccessTokenForClient(ctx context.Context, accountID string, policy netx.Policy, clientID string) (string, error) {
 	m.mu.Lock()
 	if cur, ok := m.cached[accountID]; ok && cur.AccessToken != "" && time.Until(cur.ExpiresAt) > 60*time.Second {
 		m.mu.Unlock()
@@ -320,7 +326,7 @@ func (m *OAuthTokenManager) AccessToken(ctx context.Context, accountID string, p
 	m.inflight[accountID] = call
 	m.mu.Unlock()
 
-	tok, err := m.doRefresh(ctx, accountID, policy)
+	tok, err := m.doRefresh(ctx, accountID, policy, clientID)
 
 	m.mu.Lock()
 	call.token, call.err = tok, err
@@ -331,8 +337,11 @@ func (m *OAuthTokenManager) AccessToken(ctx context.Context, accountID string, p
 	return tok, err
 }
 
-func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, policy netx.Policy) (string, error) {
-	clientID := m.cfg.EffectiveClientID()
+func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, policy netx.Policy, overrideClientID string) (string, error) {
+	clientID := strings.TrimSpace(overrideClientID)
+	if clientID == "" {
+		clientID = m.cfg.EffectiveClientID()
+	}
 	if clientID == "" {
 		return "", &netx.StageError{Stage: netx.StageConfig, Message: "缺少微软公共客户端 ID"}
 	}
@@ -376,7 +385,9 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 	}
 
 	if tr.RefreshToken != "" {
-		_ = m.secrets.Set(macos.AccountRefreshTokenKey(accountID), tr.RefreshToken)
+		if err := m.secrets.Set(macos.AccountRefreshTokenKey(accountID), tr.RefreshToken); err != nil {
+			return "", &netx.StageError{Stage: netx.StageAuth, Message: fmt.Sprintf("保存刷新后的微软令牌失败: %v", err), Err: err}
+		}
 	}
 	exp := tr.ExpiresIn
 	if exp <= 0 {

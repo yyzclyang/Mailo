@@ -33,6 +33,11 @@ type FolderSyncResult struct {
 	HasMore            bool
 }
 
+type accountCancelEntry struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // Engine executes IMAP folder listing, pagination, body/attachment loading, and
 // bidirectional \Seen flag synchronization for real accounts.
 type Engine struct {
@@ -45,17 +50,21 @@ type Engine struct {
 	// Optional OAuth bearer token provider (wired in Milestone 5 for Outlook/Hotmail).
 	OAuthTokenFunc func(ctx context.Context, acc store.AccountRecord) (string, error)
 
-	accMu sync.Mutex
-	locks map[string]*sync.Mutex // per-account serialization for flag ops
+	accMu    sync.Mutex
+	locks    map[string]*sync.Mutex              // per-account serialization for flag ops
+	accCtxs  map[string]accountCancelEntry       // per-account cancellable root contexts
+	sessions map[string]map[*mail.Session]struct{} // active IMAP sessions per account
 }
 
 // NewEngine creates a sync Engine backed by db, secrets, and dialer.
 func NewEngine(db *store.DB, secrets macos.SecretStore, dialer *netx.Dialer) *Engine {
 	return &Engine{
-		db:      db,
-		secrets: secrets,
-		dialer:  dialer,
-		locks:   make(map[string]*sync.Mutex),
+		db:       db,
+		secrets:  secrets,
+		dialer:   dialer,
+		locks:    make(map[string]*sync.Mutex),
+		accCtxs:  make(map[string]accountCancelEntry),
+		sessions: make(map[string]map[*mail.Session]struct{}),
 	}
 }
 
@@ -68,6 +77,93 @@ func (e *Engine) accountLock(accountID string) *sync.Mutex {
 		e.locks[accountID] = m
 	}
 	return m
+}
+
+// AccountContext returns the current cancellable root context for accountID.
+// Calling CancelAccount(accountID) cancels this context and closes all active sessions for the account.
+func (e *Engine) AccountContext(accountID string) context.Context {
+	e.accMu.Lock()
+	defer e.accMu.Unlock()
+	if entry, ok := e.accCtxs[accountID]; ok {
+		return entry.ctx
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.accCtxs[accountID] = accountCancelEntry{ctx: ctx, cancel: cancel}
+	return ctx
+}
+
+// CancelAccount immediately cancels all in-flight tasks derived from AccountContext(accountID)
+// and force-closes every active IMAP session belonging to accountID.
+func (e *Engine) CancelAccount(accountID string) {
+	e.accMu.Lock()
+	var cancel context.CancelFunc
+	if entry, ok := e.accCtxs[accountID]; ok {
+		cancel = entry.cancel
+		delete(e.accCtxs, accountID)
+	}
+	var active []*mail.Session
+	if set, ok := e.sessions[accountID]; ok {
+		active = make([]*mail.Session, 0, len(set))
+		for s := range set {
+			active = append(active, s)
+		}
+		delete(e.sessions, accountID)
+	}
+	e.accMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for _, s := range active {
+		_ = s.Close()
+	}
+}
+
+// CancelAllAccounts cancels all per-account contexts and closes all active sessions.
+func (e *Engine) CancelAllAccounts() {
+	e.accMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(e.accCtxs))
+	for id, entry := range e.accCtxs {
+		cancels = append(cancels, entry.cancel)
+		delete(e.accCtxs, id)
+	}
+	var active []*mail.Session
+	for id, set := range e.sessions {
+		for s := range set {
+			active = append(active, s)
+		}
+		delete(e.sessions, id)
+	}
+	e.accMu.Unlock()
+
+	for _, c := range cancels {
+		c()
+	}
+	for _, s := range active {
+		_ = s.Close()
+	}
+}
+
+func (e *Engine) registerSession(accountID string, sess *mail.Session) {
+	e.accMu.Lock()
+	set := e.sessions[accountID]
+	if set == nil {
+		set = make(map[*mail.Session]struct{})
+		e.sessions[accountID] = set
+	}
+	set[sess] = struct{}{}
+	e.accMu.Unlock()
+
+	sess.AddCleanup(func() {
+		e.accMu.Lock()
+		if cur, ok := e.sessions[accountID]; ok {
+			delete(cur, sess)
+			if len(cur) == 0 {
+				delete(e.sessions, accountID)
+			}
+		}
+		e.accMu.Unlock()
+	})
 }
 
 // OpenSession dials and authenticates an IMAP session strictly following acc's network policy.
@@ -92,9 +188,11 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 	if err != nil {
 		return nil, err
 	}
-
-	stopCancel := context.AfterFunc(ctx, func() { _ = sess.Close() })
-	defer stopCancel()
+	e.registerSession(acc.ID, sess)
+	if err := ctx.Err(); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
 
 	if acc.Provider == "outlook" && e.OAuthTokenFunc != nil {
 		token, err := e.OAuthTokenFunc(ctx, acc)

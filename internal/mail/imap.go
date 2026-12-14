@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/emersion/go-imap/v2"
@@ -108,18 +109,66 @@ type ConnectOptions struct {
 	ClientOpts   *imapclient.Options
 }
 
-// Session wraps an imapclient.Client and its underlying connection wrapper.
+// Session wraps an imapclient.Client, its underlying connection wrapper, and lifetime cancel/cleanup hooks.
 type Session struct {
 	Client *imapclient.Client
 	conn   *imapIDFixConn
+
+	mu       sync.Mutex
+	closed   bool
+	cleanups []func()
 }
 
-// Close closes the underlying IMAP client and connection.
+// AddCleanup registers a callback invoked once when Close runs (or immediately if already closed).
+func (s *Session) AddCleanup(fn func()) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		fn()
+		return
+	}
+	s.cleanups = append(s.cleanups, fn)
+	s.mu.Unlock()
+}
+
+// BindContext ensures canceling ctx tears down the underlying socket for the entire lifetime of s.
+// The AfterFunc registration is released automatically when s.Close() is called.
+func (s *Session) BindContext(ctx context.Context) {
+	if s == nil || ctx == nil {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	s.AddCleanup(func() { stop() })
+}
+
+// Close closes the underlying IMAP client/connection and releases all registered cleanup hooks.
 func (s *Session) Close() error {
-	if s == nil || s.Client == nil {
+	if s == nil {
 		return nil
 	}
-	return s.Client.Close()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	cleanups := s.cleanups
+	s.cleanups = nil
+	s.mu.Unlock()
+
+	for _, fn := range cleanups {
+		fn()
+	}
+	if s.Client != nil {
+		return s.Client.Close()
+	}
+	if s.conn != nil {
+		return s.conn.Close()
+	}
+	return nil
 }
 
 // SendIMAPID sends RFC 2971 IMAP ID required by NetEase 163 before SELECT INBOX,
@@ -183,20 +232,19 @@ func DialIMAP(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, spec
 	}
 
 	wrapped := newIMAPIDFixConn(tlsConn)
-	// Ensure context cancellation tears down the underlying TCP/TLS socket promptly.
-	stopCancel := context.AfterFunc(ctx, func() { _ = tlsConn.Close() })
 	client := imapclient.New(wrapped, clientOpts)
+	sess := &Session{Client: client, conn: wrapped}
+	// Keep context cancellation bound for the entire session lifetime (released on sess.Close).
+	sess.BindContext(ctx)
 	if err := client.WaitGreeting(); err != nil {
-		stopCancel()
-		_ = client.Close()
+		_ = sess.Close()
 		return nil, &netx.StageError{
 			Stage:   netx.StageTLS,
 			Message: fmt.Sprintf("IMAP 服务欢迎握手失败: %v", err),
 			Err:     err,
 		}
 	}
-	stopCancel()
-	return &Session{Client: client, conn: wrapped}, nil
+	return sess, nil
 }
 
 // imapIDFixConn works around a decoder bug in go-imap/v2@v2.0.0-beta.10 where
@@ -322,6 +370,62 @@ func TestPasswordLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Pol
 		NumMessages: mbox.NumMessages,
 		UIDValidity: mbox.UIDValidity,
 		SentIMAPID:  sentID,
+	}, nil
+}
+
+// TestOAuthLogin performs a full staged IMAP XOAUTH2 verification:
+// 1) proxy connect -> 2) TLS handshake -> 3) AUTHENTICATE XOAUTH2 -> 4) SELECT INBOX.
+func TestOAuthLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, provider, email, accessToken string, opts *ConnectOptions) (*TestLoginResult, error) {
+	spec, err := ProviderByID(provider)
+	if err != nil {
+		return nil, &netx.StageError{Stage: netx.StageConfig, Message: err.Error(), Err: err}
+	}
+	email = strings.TrimSpace(email)
+	if email == "" || accessToken == "" {
+		return nil, &netx.StageError{Stage: netx.StageConfig, Message: "邮箱地址或 OAuth 访问令牌不能为空"}
+	}
+
+	proxyPw := ""
+	if policy.Proxy != nil {
+		proxyPw = policy.Proxy.Password
+	}
+
+	sess, err := DialIMAP(ctx, dialer, policy, spec, opts)
+	if err != nil {
+		return nil, scrubStageError(err, accessToken, proxyPw)
+	}
+	defer func() {
+		_ = sess.Close()
+	}()
+	client := sess.Client
+
+	if err := AuthenticateXOAUTH2(client, email, accessToken); err != nil {
+		if ctx.Err() != nil {
+			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "连接测试已取消", Err: ctx.Err()}
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageAuth,
+			Message: netx.ScrubSecrets(fmt.Sprintf("微软 IMAP OAuth 认证失败，请确认账户已启用 IMAP 访问并授予相应权限（%v）", err), accessToken, proxyPw),
+			Err:     err,
+		}
+	}
+
+	mbox, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, &netx.StageError{Stage: netx.StageMailbox, Message: "连接测试已取消", Err: ctx.Err()}
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageMailbox,
+			Message: netx.ScrubSecrets(fmt.Sprintf("无法访问收件箱（INBOX）: %v", err), accessToken, proxyPw),
+			Err:     err,
+		}
+	}
+
+	_ = client.Logout().Wait()
+	return &TestLoginResult{
+		NumMessages: mbox.NumMessages,
+		UIDValidity: mbox.UIDValidity,
 	}, nil
 }
 

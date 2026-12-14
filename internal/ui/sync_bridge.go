@@ -29,13 +29,20 @@ func (a *PrototypeApp) initSyncComponents() {
 			if err != nil {
 				return "", err
 			}
-			return a.oauthMgr.AccessToken(ctx, acc.ID, pol)
+			return a.oauthMgr.AccessTokenForClient(ctx, acc.ID, pol, acc.OAuthClientID)
 		}
 		a.scheduler = msync.NewScheduler(a.syncEngine, a.db, a.handleBackgroundSyncEvent)
 	}
 	if a.imgFetcher == nil {
 		a.imgFetcher = render.NewRemoteImageFetcher(a.dialer)
 	}
+}
+
+func (a *PrototypeApp) accountContext(accountID string) context.Context {
+	if a.syncEngine != nil {
+		return a.syncEngine.AccountContext(accountID)
+	}
+	return context.Background()
 }
 
 func (a *PrototypeApp) startBackgroundScheduler() {
@@ -212,7 +219,7 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 	}
 
 	go func(rec store.AccountRecord, folder string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 30*time.Second)
 		defer cancel()
 
 		if _, err := a.syncEngine.SyncFolders(ctx, rec); err != nil {
@@ -300,7 +307,7 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(a.accountContext(target.ID), 30*time.Second)
 		defer cancel()
 		_, hasMore, err := a.syncEngine.LoadOlderPage(ctx, *target, fName, msync.DefaultPageSize)
 		if err != nil {
@@ -356,7 +363,7 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 	}
 
 	go func(rec store.AccountRecord) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 30*time.Second)
 		defer cancel()
 
 		bodyRec, inlines, err := a.syncEngine.FetchBody(ctx, rec, id)
@@ -453,7 +460,7 @@ func (a *PrototypeApp) startDwellMarkRead(rec store.AccountRecord, m *sample.Ema
 
 		if a.syncEngine != nil && !a.useSampleFallback {
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 15*time.Second)
 				defer cancel()
 				_ = a.syncEngine.SetSeen(ctx, rec, store.MessageIdentity{
 					AccountID:   m.Key.AccountID,
@@ -487,7 +494,7 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 		a.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(a.accountContext(acc.ID), 25*time.Second)
 	a.remoteImgCancel = cancel
 	a.remoteImgLoading = true
 	imgGen := a.remoteImgGen
@@ -604,7 +611,7 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 		if err != nil || dst == "" {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 60*time.Second)
 		defer cancel()
 		_, data, err := a.syncEngine.FetchAttachment(ctx, rec, store.MessageIdentity{
 			AccountID:   m.Key.AccountID,

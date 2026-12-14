@@ -41,6 +41,7 @@ type AccountRecord struct {
 	NotifyBadge     bool
 	NetworkMode     netx.NetworkMode
 	CustomProxyID   string
+	OAuthClientID   string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -312,7 +313,7 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 	rows, err := d.sql.Query(`
 		SELECT id, provider, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
-		       created_at, updated_at
+		       COALESCE(oauth_client_id, ''), created_at, updated_at
 		FROM accounts
 		ORDER BY sort_order ASC, created_at ASC
 	`)
@@ -330,7 +331,7 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 		if err := rows.Scan(
 			&a.ID, &a.Provider, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 			&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
-			&created, &updated,
+			&a.OAuthClientID, &created, &updated,
 		); err != nil {
 			return nil, err
 		}
@@ -342,6 +343,36 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// GetAccount loads a single account record by ID, returning (nil, nil) if absent.
+func (d *DB) GetAccount(accountID string) (*AccountRecord, error) {
+	var a AccountRecord
+	var enabled, notify int
+	var mode string
+	var created, updated int64
+	err := d.sql.QueryRow(`
+		SELECT id, provider, email, normalized_email, display_name, sort_order,
+		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
+		       COALESCE(oauth_client_id, ''), created_at, updated_at
+		FROM accounts WHERE id = ?
+	`, accountID).Scan(
+		&a.ID, &a.Provider, &a.Email, &a.NormalizedEmail, &a.DisplayName,
+		&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
+		&a.OAuthClientID, &created, &updated,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.Enabled = enabled != 0
+	a.NotifyBadge = notify != 0
+	a.NetworkMode = netx.NetworkMode(mode)
+	a.CreatedAt = time.Unix(created, 0)
+	a.UpdatedAt = time.Unix(updated, 0)
+	return &a, nil
 }
 
 // FindDuplicateAccount checks if provider + normalized email already exists.
@@ -407,13 +438,14 @@ func (d *DB) AddAccount(acc AccountRecord, secret string, secrets macos.SecretSt
 		}
 	}
 
+	acc.OAuthClientID = strings.TrimSpace(acc.OAuthClientID)
 	_, err := d.sql.Exec(`
 		INSERT INTO accounts (
 			id, provider, email, normalized_email, display_name, sort_order,
-			enabled, notify_badge, network_mode, custom_proxy_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			enabled, notify_badge, network_mode, custom_proxy_id, oauth_client_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, acc.ID, acc.Provider, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
-		enabledInt, notifyInt, string(acc.NetworkMode), customProxy, now.Unix(), now.Unix())
+		enabledInt, notifyInt, string(acc.NetworkMode), customProxy, acc.OAuthClientID, now.Unix(), now.Unix())
 	if err != nil {
 		if secret != "" && secrets != nil {
 			_ = secrets.Delete(macos.AccountPasswordKey(acc.ID))
@@ -459,6 +491,85 @@ func (d *DB) SetAccountNetworkMode(accountID string, mode netx.NetworkMode, cust
 	_, err := d.sql.Exec(`UPDATE accounts SET network_mode = ?, custom_proxy_id = ?, updated_at = ? WHERE id = ?`,
 		string(mode), cp, time.Now().Unix(), accountID)
 	return err
+}
+
+// UpdateAccountNetwork switches an existing account's network mode, saving or cleaning up
+// its exclusive custom proxy and Keychain credentials atomically with respect to the proxy lifecycle.
+func (d *DB) UpdateAccountNetwork(
+	accountID string,
+	mode netx.NetworkMode,
+	customProxy *ProxyRecord,
+	customPass string,
+	updatePass bool,
+	secrets macos.SecretStore,
+) (*AccountRecord, bool, error) {
+	acc, err := d.GetAccount(accountID)
+	if err != nil {
+		return nil, false, err
+	}
+	if acc == nil {
+		return nil, false, errors.New("账户不存在")
+	}
+
+	switch mode {
+	case netx.ModeDirect, netx.ModeGlobal, netx.ModeCustom, netx.ModeSystem:
+	default:
+		return nil, false, fmt.Errorf("不支持的网络模式: %q", mode)
+	}
+
+	if mode == netx.ModeGlobal {
+		gp, err := d.GetGlobalProxy()
+		if err != nil {
+			return nil, false, err
+		}
+		if gp == nil {
+			return nil, false, errors.New("尚未配置全局代理，请先在「网络」中配置")
+		}
+	}
+
+	oldCustomID := acc.CustomProxyID
+	newCustomID := ""
+	urlChanged := false
+
+	if mode == netx.ModeCustom {
+		if customProxy == nil {
+			return nil, false, errors.New("请填写自定义代理配置")
+		}
+		rec := *customProxy
+		rec.Scope = "custom"
+		if strings.TrimSpace(rec.Name) == "" {
+			rec.Name = "自定义代理"
+		}
+		if oldCustomID != "" && oldCustomID != GlobalProxyID {
+			rec.ID = oldCustomID
+		}
+		saved, changed, err := d.SaveProxy(rec, customPass, updatePass, secrets)
+		if err != nil {
+			return nil, false, err
+		}
+		newCustomID = saved.ID
+		urlChanged = changed
+	}
+
+	if err := d.SetAccountNetworkMode(accountID, mode, newCustomID); err != nil {
+		return nil, false, err
+	}
+
+	// If switching away from an exclusive custom proxy, clean up its proxy record and Keychain secret.
+	if mode != netx.ModeCustom && oldCustomID != "" && oldCustomID != GlobalProxyID {
+		oldProxy, _ := d.GetProxy(oldCustomID)
+		if secrets != nil {
+			if oldProxy != nil {
+				norm := normalizedProxyEndpoint(oldProxy.URL)
+				_ = secrets.Delete(macos.ProxyEndpointPasswordKey(oldCustomID, norm))
+			}
+			_ = secrets.Delete(macos.ProxyPasswordKey(oldCustomID))
+		}
+		_, _ = d.sql.Exec(`DELETE FROM proxies WHERE id = ? AND scope = 'custom'`, oldCustomID)
+	}
+
+	updated, err := d.GetAccount(accountID)
+	return updated, urlChanged, err
 }
 
 // SaveAccountOrder persists the exact sidebar ordering of accounts.

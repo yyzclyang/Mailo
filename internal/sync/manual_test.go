@@ -227,3 +227,73 @@ func TestManualSyncPaginationBodyPeekAndBidirectionalSeen(t *testing.T) {
 		t.Fatalf("expected unread 26 after marking back unread, got %d", fAfterUnread.UnreadCount)
 	}
 }
+
+func TestEngineCancelAccountClosesActiveSessionAndContext(t *testing.T) {
+	srvAddr, rootPool, _ := startTestIMAPMemServer(t, "cancel@qq.com", "pw-cancel")
+	host, portStr, _ := net.SplitHostPort(srvAddr)
+	port, _ := strconv.Atoi(portStr)
+
+	dir := t.TempDir()
+	db, err := store.OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "qq", Email: "cancel@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw-cancel", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(db, secrets, netx.NewDialer())
+	eng.ConnectOptionsFunc = func(store.AccountRecord) *mail.ConnectOptions {
+		return &mail.ConnectOptions{
+			HostOverride: host,
+			PortOverride: port,
+			TLSConfig:    &tls.Config{RootCAs: rootPool, ServerName: "127.0.0.1"},
+		}
+	}
+
+	// 1. OpenSession must keep context cancellation bound AFTER OpenSession returns.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	sess1, err := eng.OpenSession(ctx1, acc)
+	if err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skip("sandbox blocks local TCP connect")
+		}
+		t.Fatalf("OpenSession 1: %v", err)
+	}
+	defer sess1.Close()
+
+	cancel1()
+	// Give AfterFunc goroutine a brief moment to close the underlying socket.
+	time.Sleep(50 * time.Millisecond)
+	if err := sess1.Client.Noop().Wait(); err == nil {
+		t.Fatalf("expected NOOP to fail after ctx1 cancellation tore down active session")
+	}
+
+	// 2. Engine.CancelAccount cancels AccountContext AND closes every active session for the account.
+	accCtx := eng.AccountContext(acc.ID)
+	sess2, err := eng.OpenSession(accCtx, acc)
+	if err != nil {
+		t.Fatalf("OpenSession 2: %v", err)
+	}
+	defer sess2.Close()
+
+	eng.CancelAccount(acc.ID)
+	if accCtx.Err() == nil {
+		t.Fatalf("expected AccountContext to be canceled by CancelAccount")
+	}
+	if err := sess2.Client.Noop().Wait(); err == nil {
+		t.Fatalf("expected NOOP to fail after CancelAccount closed active session")
+	}
+
+	// 3. After CancelAccount, a new call to AccountContext returns a fresh non-canceled context (for resume).
+	freshCtx := eng.AccountContext(acc.ID)
+	if freshCtx.Err() != nil {
+		t.Fatalf("expected fresh AccountContext after CancelAccount, got %v", freshCtx.Err())
+	}
+}

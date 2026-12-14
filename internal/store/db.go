@@ -152,6 +152,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
 ALTER TABLE pending_ops ADD COLUMN op_version INTEGER NOT NULL DEFAULT 1;
 `,
 	},
+	{
+		version: 5,
+		name:    "account_oauth_client_id",
+		sql: `
+ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 // OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,

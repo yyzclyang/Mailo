@@ -263,3 +263,92 @@ func TestProxyKeychainErrorPreventsDBDivergence(t *testing.T) {
 		t.Fatalf("expected legacy and old endpoint passwords cleared on URL change, got %q", cfg.Password)
 	}
 }
+
+func TestAccountNetworkModeSwitchAndOAuthClientIDPersistence(t *testing.T) {
+	dir := t.TempDir()
+	secrets := macos.NewMemorySecretStore()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider:      "outlook",
+		Email:         "msuser@outlook.com",
+		Enabled:       true,
+		NotifyBadge:   true,
+		NetworkMode:   netx.ModeDirect,
+		OAuthClientID: "ms-client-id-123",
+	}, "", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Switching to ModeGlobal without a configured global proxy must return an error.
+	if _, _, err := db.UpdateAccountNetwork(acc.ID, netx.ModeGlobal, nil, "", false, secrets); err == nil {
+		t.Fatalf("expected UpdateAccountNetwork(ModeGlobal) to fail when global proxy is missing")
+	}
+
+	// Switch to custom proxy with password and remote image permission.
+	updated, _, err := db.UpdateAccountNetwork(acc.ID, netx.ModeCustom, &ProxyRecord{
+		Name:              "微软专属代理",
+		URL:               "socks5://127.0.0.1:1080",
+		Username:          "u1",
+		AllowRemoteImages: true,
+	}, "custom-pw-1", true, secrets)
+	if err != nil {
+		t.Fatalf("UpdateAccountNetwork custom: %v", err)
+	}
+	if updated.NetworkMode != netx.ModeCustom || updated.CustomProxyID == "" {
+		t.Fatalf("expected ModeCustom with custom_proxy_id, got %+v", updated)
+	}
+	oldCustomID := updated.CustomProxyID
+
+	// Edit custom proxy URL with blank password: resets AllowRemoteImages and clears old password.
+	updated2, urlChanged, err := db.UpdateAccountNetwork(acc.ID, netx.ModeCustom, &ProxyRecord{
+		Name:              "微软专属代理",
+		URL:               "http://127.0.0.1:7890",
+		Username:          "u1",
+		AllowRemoteImages: true,
+	}, "", false, secrets)
+	if err != nil || !urlChanged {
+		t.Fatalf("UpdateAccountNetwork url change: changed=%v err=%v", urlChanged, err)
+	}
+	if updated2.CustomProxyID != oldCustomID {
+		t.Fatalf("expected same custom proxy ID reused on edit, got %s vs %s", updated2.CustomProxyID, oldCustomID)
+	}
+	cfg, err := db.LoadProxyConfig(oldCustomID, secrets)
+	if err != nil || cfg == nil || cfg.Password != "" || cfg.AllowRemoteImages {
+		t.Fatalf("expected password cleared and AllowRemoteImages reset on URL change, got %+v err=%v", cfg, err)
+	}
+
+	// Switch away from custom proxy back to ModeDirect: old custom proxy & secret must be cleaned up.
+	updated3, _, err := db.UpdateAccountNetwork(acc.ID, netx.ModeDirect, nil, "", false, secrets)
+	if err != nil {
+		t.Fatalf("UpdateAccountNetwork direct: %v", err)
+	}
+	if updated3.NetworkMode != netx.ModeDirect || updated3.CustomProxyID != "" {
+		t.Fatalf("expected ModeDirect with empty CustomProxyID, got %+v", updated3)
+	}
+	if gone, _ := db.GetProxy(oldCustomID); gone != nil {
+		t.Fatalf("expected old exclusive custom proxy row deleted, got %+v", gone)
+	}
+
+	// Reopen DB to verify OAuthClientID persists across restart.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	reloaded, err := db2.GetAccount(acc.ID)
+	if err != nil || reloaded == nil {
+		t.Fatalf("GetAccount after reopen: %+v err=%v", reloaded, err)
+	}
+	if reloaded.OAuthClientID != "ms-client-id-123" {
+		t.Fatalf("expected OAuthClientID persisted across restart, got %q", reloaded.OAuthClientID)
+	}
+}
