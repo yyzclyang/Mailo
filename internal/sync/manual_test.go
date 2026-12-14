@@ -393,3 +393,73 @@ func TestSelectiveBodyPeekAndOnDemandPartAttachmentFetch(t *testing.T) {
 		t.Fatalf("unexpected attachment download: name=%q data=%q", name, string(data))
 	}
 }
+
+func TestIncrementalWindowSyncAndFlagReconciliation(t *testing.T) {
+	srvAddr, rootPool, user := startTestIMAPMemServer(t, "inc@qq.com", "pw-inc")
+	host, portStr, _ := net.SplitHostPort(srvAddr)
+	port, _ := strconv.Atoi(portStr)
+
+	for i := 1; i <= 30; i++ {
+		appendSampleRFC822(t, user, "INBOX", i, false)
+	}
+
+	dir := t.TempDir()
+	db, err := store.OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "qq", Email: "inc@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw-inc", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(db, secrets, netx.NewDialer())
+	eng.ConnectOptionsFunc = func(store.AccountRecord) *mail.ConnectOptions {
+		return &mail.ConnectOptions{
+			HostOverride: host,
+			PortOverride: port,
+			TLSConfig:    &tls.Config{RootCAs: rootPool, ServerName: "127.0.0.1"},
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if _, err := eng.SyncFolders(ctx, acc); err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skip("sandbox blocks local TCP connect")
+		}
+		t.Fatalf("SyncFolders: %v", err)
+	}
+
+	// Initial sync loads newest 20 of 30 messages -> HasMore must be true.
+	res1, err := eng.SyncFolder(ctx, acc, "INBOX", 20)
+	if err != nil {
+		t.Fatalf("SyncFolder 1: %v", err)
+	}
+	if len(res1.NewUIDs) != 20 || !res1.HasMore {
+		t.Fatalf("expected 20 new messages and HasMore=true, got %+v", res1)
+	}
+
+	// Append 2 new messages -> incremental window sync (<oldestLoaded>:*) must pick up ONLY the 2 new UIDs
+	// while preserving HasMore=true and updating LastUIDNext.
+	appendSampleRFC822(t, user, "INBOX", 31, false)
+	appendSampleRFC822(t, user, "INBOX", 32, false)
+
+	res2, err := eng.SyncFolder(ctx, acc, "INBOX", 20)
+	if err != nil {
+		t.Fatalf("SyncFolder 2: %v", err)
+	}
+	if len(res2.NewUIDs) != 2 || !res2.HasMore || res2.UnreadCount != 32 {
+		t.Fatalf("expected 2 incremental new UIDs, HasMore=true, UnreadCount=32, got %+v", res2)
+	}
+	fRec, _ := db.GetFolder(acc.ID, "INBOX")
+	if fRec == nil || fRec.LastUIDNext == 0 {
+		t.Fatalf("expected LastUIDNext persisted after incremental sync, got %+v", fRec)
+	}
+}

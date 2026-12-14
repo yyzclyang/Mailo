@@ -291,7 +291,11 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 	}
 	defer sess.Close()
 
-	mbox, err := sess.Client.Select(folderName, &imap.SelectOptions{ReadOnly: true}).Wait()
+	hasCondStore := sess.Client.Caps().Has(imap.CapCondStore)
+	mbox, err := sess.Client.Select(folderName, &imap.SelectOptions{
+		ReadOnly:  true,
+		CondStore: hasCondStore,
+	}).Wait()
 	if err != nil {
 		return nil, fmt.Errorf("SELECT %s: %w", folderName, err)
 	}
@@ -324,21 +328,79 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 	}
 	res.UnreadCount = unreadCount
 
-	// Search all UIDs in the folder (lightweight integer slice).
-	searchData, err := sess.Client.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
-	if err != nil {
-		return nil, fmt.Errorf("UID SEARCH ALL: %w", err)
+	folderRec, _ := e.db.GetFolder(acc.ID, folderName)
+	var oldestLoaded uint32
+	if folderRec != nil && !rebuilt {
+		oldestLoaded = folderRec.OldestLoadedUID
 	}
-	allUIDs := searchData.AllUIDs()
-	sort.Slice(allUIDs, func(i, j int) bool { return allUIDs[i] < allUIDs[j] })
 
-	if len(allUIDs) == 0 {
-		if f, _ := e.db.GetFolder(acc.ID, folderName); f != nil && f.OldestLoadedUID > 0 {
+	// Incremental UID window search: when we already have a loaded window (oldestLoaded > 0),
+	// query ONLY UIDs >= oldestLoaded instead of UID SEARCH ALL over the entire mailbox.
+	var windowUIDs []imap.UID
+	usedWindowSearch := false
+	var minAllUID uint32
+
+	if mbox.NumMessages == 0 {
+		if folderRec != nil && folderRec.OldestLoadedUID > 0 {
 			removed, _ := e.db.RemoveMissingUIDsInRange(acc.ID, folderName, mbox.UIDValidity, 1, ^uint32(0), map[uint32]bool{})
 			res.RemovedUIDs = removed
 		}
 		_ = e.db.UpdateFolderSyncState(acc.ID, folderName, mbox.UIDValidity, unreadCount, unreadKnown, 0, false)
+		_ = e.db.UpdateFolderIncrementalState(acc.ID, folderName, mbox.UIDValidity, mbox.HighestModSeq, uint32(mbox.UIDNext))
 		return res, nil
+	}
+
+	if oldestLoaded > 0 {
+		var winRange imap.UIDSet
+		winRange.AddRange(imap.UID(oldestLoaded), 0) // <oldestLoaded>:*
+		winSearch, err := sess.Client.UIDSearch(&imap.SearchCriteria{UID: []imap.UIDSet{winRange}}, nil).Wait()
+		if err == nil {
+			uids := winSearch.AllUIDs()
+			sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+			for _, u := range uids {
+				if uint32(u) >= oldestLoaded {
+					windowUIDs = append(windowUIDs, u)
+				}
+			}
+			// If window still covers at least pageSize (or all messages in mailbox), avoid full UID SEARCH ALL.
+			if len(windowUIDs) >= pageSize || uint32(len(windowUIDs)) >= mbox.NumMessages {
+				usedWindowSearch = true
+			}
+		}
+	}
+
+	if !usedWindowSearch {
+		searchData, err := sess.Client.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+		if err != nil {
+			return nil, fmt.Errorf("UID SEARCH ALL: %w", err)
+		}
+		allUIDs := searchData.AllUIDs()
+		sort.Slice(allUIDs, func(i, j int) bool { return allUIDs[i] < allUIDs[j] })
+		if len(allUIDs) == 0 {
+			if folderRec != nil && folderRec.OldestLoadedUID > 0 {
+				removed, _ := e.db.RemoveMissingUIDsInRange(acc.ID, folderName, mbox.UIDValidity, 1, ^uint32(0), map[uint32]bool{})
+				res.RemovedUIDs = removed
+			}
+			_ = e.db.UpdateFolderSyncState(acc.ID, folderName, mbox.UIDValidity, unreadCount, unreadKnown, 0, false)
+			_ = e.db.UpdateFolderIncrementalState(acc.ID, folderName, mbox.UIDValidity, mbox.HighestModSeq, uint32(mbox.UIDNext))
+			return res, nil
+		}
+		minAllUID = uint32(allUIDs[0])
+		windowUIDs = nil
+		if oldestLoaded == 0 {
+			start := max(0, len(allUIDs)-pageSize)
+			windowUIDs = allUIDs[start:]
+		} else {
+			for _, u := range allUIDs {
+				if uint32(u) >= oldestLoaded {
+					windowUIDs = append(windowUIDs, u)
+				}
+			}
+			if len(windowUIDs) < pageSize {
+				start := max(0, len(allUIDs)-pageSize)
+				windowUIDs = allUIDs[start:]
+			}
+		}
 	}
 
 	existingMsgs, err := e.db.ListMessages(acc.ID, folderName, 0)
@@ -352,29 +414,15 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		}
 	}
 
-	folderRec, _ := e.db.GetFolder(acc.ID, folderName)
-	var oldestLoaded uint32
-	if folderRec != nil && !rebuilt {
-		oldestLoaded = folderRec.OldestLoadedUID
-	}
-
-	// Determine target UID window:
-	// - First load: newest pageSize UIDs.
-	// - Subsequent refresh: all server UIDs >= oldestLoaded (plus at least newest pageSize).
-	var windowUIDs []imap.UID
-	if oldestLoaded == 0 {
-		start := max(0, len(allUIDs)-pageSize)
-		windowUIDs = allUIDs[start:]
-	} else {
-		for _, u := range allUIDs {
-			if uint32(u) >= oldestLoaded {
-				windowUIDs = append(windowUIDs, u)
-			}
+	if len(windowUIDs) == 0 {
+		if oldestLoaded > 0 {
+			removed, _ := e.db.RemoveMissingUIDsInRange(acc.ID, folderName, mbox.UIDValidity, oldestLoaded, ^uint32(0), map[uint32]bool{})
+			res.RemovedUIDs = removed
 		}
-		if len(windowUIDs) < pageSize {
-			start := max(0, len(allUIDs)-pageSize)
-			windowUIDs = allUIDs[start:]
-		}
+		hasMore := mbox.NumMessages > 0
+		_ = e.db.UpdateFolderSyncState(acc.ID, folderName, mbox.UIDValidity, unreadCount, unreadKnown, oldestLoaded, hasMore)
+		_ = e.db.UpdateFolderIncrementalState(acc.ID, folderName, mbox.UIDValidity, mbox.HighestModSeq, uint32(mbox.UIDNext))
+		return res, nil
 	}
 
 	presentMap := make(map[uint32]bool, len(windowUIDs))
@@ -392,7 +440,6 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 	}
 
 	minWindowUID := uint32(windowUIDs[0])
-	maxWindowUID := uint32(windowUIDs[len(windowUIDs)-1])
 
 	// Remove cached messages in the loaded window that were moved/deleted on server.
 	if oldestLoaded > 0 {
@@ -414,13 +461,25 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		}
 	}
 
-	// Reconcile server \Seen flags across all existing cached messages in the loaded window (batched in chunks).
+	// Reconcile server \Seen flags across all existing cached messages in the loaded window.
+	// Use CONDSTORE HIGHESTMODSEQ / CHANGEDSINCE when supported to skip unchanged flags.
 	if len(existingWindowUIDs) > 0 {
-		const chunkSize = 200
-		for i := 0; i < len(existingWindowUIDs); i += chunkSize {
-			end := min(len(existingWindowUIDs), i+chunkSize)
-			if err := e.reconcileWindowFlags(sess, acc.ID, folderName, mbox.UIDValidity, existingWindowUIDs[i:end]); err != nil {
-				return nil, err
+		skipFlags := false
+		var changedSince uint64
+		if hasCondStore && !rebuilt && folderRec != nil && folderRec.HighestModSeq > 0 && mbox.HighestModSeq > 0 {
+			if mbox.HighestModSeq == folderRec.HighestModSeq {
+				skipFlags = true
+			} else if mbox.HighestModSeq > folderRec.HighestModSeq {
+				changedSince = folderRec.HighestModSeq
+			}
+		}
+		if !skipFlags {
+			const chunkSize = 200
+			for i := 0; i < len(existingWindowUIDs); i += chunkSize {
+				end := min(len(existingWindowUIDs), i+chunkSize)
+				if err := e.reconcileWindowFlags(sess, acc.ID, folderName, mbox.UIDValidity, existingWindowUIDs[i:end], changedSince); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -429,25 +488,18 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 	if oldestLoaded > 0 && oldestLoaded < newOldest {
 		newOldest = oldestLoaded
 	}
-	_ = maxWindowUID
-	hasMore := uint32(allUIDs[0]) < newOldest
-	res.HasMore = hasMore
-
-	// Adjust unread count with any remaining local pending ops (if offline/unconfirmed).
-	if unreadKnown {
-		if pending, err := e.db.ListPendingFlagOpsByFolder(acc.ID, folderName); err == nil {
-			for _, op := range pending {
-				if m, ok := existingByUID[op.Identity.UID]; ok {
-					// Already accounted for if server matches; otherwise let server calibrate on next sync.
-					_ = m
-				}
-			}
-		}
+	var hasMore bool
+	if usedWindowSearch {
+		hasMore = uint32(len(windowUIDs)) < mbox.NumMessages
+	} else {
+		hasMore = minAllUID < newOldest
 	}
+	res.HasMore = hasMore
 
 	if err := e.db.UpdateFolderSyncState(acc.ID, folderName, mbox.UIDValidity, unreadCount, unreadKnown, newOldest, hasMore); err != nil {
 		return nil, err
 	}
+	_ = e.db.UpdateFolderIncrementalState(acc.ID, folderName, mbox.UIDValidity, mbox.HighestModSeq, uint32(mbox.UIDNext))
 	return res, nil
 }
 
@@ -1173,7 +1225,7 @@ func fetchHeaders(sess *mail.Session, accountID, folderName string, uidValidity 
 	return out, nil
 }
 
-func (e *Engine) reconcileWindowFlags(sess *mail.Session, accountID, folderName string, uidValidity uint32, uids []imap.UID) error {
+func (e *Engine) reconcileWindowFlags(sess *mail.Session, accountID, folderName string, uidValidity uint32, uids []imap.UID, changedSince uint64) error {
 	if len(uids) == 0 {
 		return nil
 	}
@@ -1192,10 +1244,14 @@ func (e *Engine) reconcileWindowFlags(sess *mail.Session, accountID, folderName 
 	for _, u := range uids {
 		uidSet.AddNum(u)
 	}
-	msgs, err := sess.Client.Fetch(uidSet, &imap.FetchOptions{
+	fetchOpts := &imap.FetchOptions{
 		UID:   true,
 		Flags: true,
-	}).Collect()
+	}
+	if changedSince > 0 {
+		fetchOpts.ChangedSince = changedSince
+	}
+	msgs, err := sess.Client.Fetch(uidSet, fetchOpts).Collect()
 	if err != nil {
 		return err
 	}

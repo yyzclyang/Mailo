@@ -159,6 +159,14 @@ ALTER TABLE pending_ops ADD COLUMN op_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 6,
+		name:    "folder_incremental_sync",
+		sql: `
+ALTER TABLE folders ADD COLUMN highest_modseq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE folders ADD COLUMN last_uid_next INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 // OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,

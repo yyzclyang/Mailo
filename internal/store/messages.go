@@ -27,6 +27,8 @@ type FolderRecord struct {
 	UnreadKnown     bool
 	OldestLoadedUID uint32
 	HasMore         bool
+	HighestModSeq   uint64
+	LastUIDNext     uint32
 	SyncedAt        time.Time
 }
 
@@ -129,7 +131,8 @@ func (d *DB) UpsertFolders(accountID string, folders []FolderRecord) error {
 func (d *DB) ListFolders(accountID string) ([]FolderRecord, error) {
 	rows, err := d.sql.Query(`
 		SELECT account_id, name, display_name, special_use, no_select,
-		       uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more, synced_at
+		       uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more,
+		       highest_modseq, last_uid_next, synced_at
 		FROM folders
 		WHERE account_id = ?
 		ORDER BY
@@ -145,11 +148,13 @@ func (d *DB) ListFolders(accountID string) ([]FolderRecord, error) {
 	for rows.Next() {
 		var f FolderRecord
 		var noSel, unreadKnown, hasMore int
-		var uidVal, oldest uint32
+		var uidVal, oldest, lastUIDNext uint32
+		var highestModSeq uint64
 		var synced int64
 		if err := rows.Scan(
 			&f.AccountID, &f.Name, &f.DisplayName, &f.SpecialUse, &noSel,
-			&uidVal, &f.UnreadCount, &unreadKnown, &oldest, &hasMore, &synced,
+			&uidVal, &f.UnreadCount, &unreadKnown, &oldest, &hasMore,
+			&highestModSeq, &lastUIDNext, &synced,
 		); err != nil {
 			return nil, err
 		}
@@ -158,6 +163,8 @@ func (d *DB) ListFolders(accountID string) ([]FolderRecord, error) {
 		f.UnreadKnown = unreadKnown != 0
 		f.OldestLoadedUID = oldest
 		f.HasMore = hasMore != 0
+		f.HighestModSeq = highestModSeq
+		f.LastUIDNext = lastUIDNext
 		if synced > 0 {
 			f.SyncedAt = time.Unix(synced, 0)
 		}
@@ -170,15 +177,18 @@ func (d *DB) ListFolders(accountID string) ([]FolderRecord, error) {
 func (d *DB) GetFolder(accountID, folderName string) (*FolderRecord, error) {
 	var f FolderRecord
 	var noSel, unreadKnown, hasMore int
-	var uidVal, oldest uint32
+	var uidVal, oldest, lastUIDNext uint32
+	var highestModSeq uint64
 	var synced int64
 	err := d.sql.QueryRow(`
 		SELECT account_id, name, display_name, special_use, no_select,
-		       uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more, synced_at
+		       uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more,
+		       highest_modseq, last_uid_next, synced_at
 		FROM folders WHERE account_id = ? AND name = ?
 	`, accountID, folderName).Scan(
 		&f.AccountID, &f.Name, &f.DisplayName, &f.SpecialUse, &noSel,
-		&uidVal, &f.UnreadCount, &unreadKnown, &oldest, &hasMore, &synced,
+		&uidVal, &f.UnreadCount, &unreadKnown, &oldest, &hasMore,
+		&highestModSeq, &lastUIDNext, &synced,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -191,10 +201,23 @@ func (d *DB) GetFolder(accountID, folderName string) (*FolderRecord, error) {
 	f.UnreadKnown = unreadKnown != 0
 	f.OldestLoadedUID = oldest
 	f.HasMore = hasMore != 0
+	f.HighestModSeq = highestModSeq
+	f.LastUIDNext = lastUIDNext
 	if synced > 0 {
 		f.SyncedAt = time.Unix(synced, 0)
 	}
 	return &f, nil
+}
+
+// UpdateFolderIncrementalState records the folder's latest CONDSTORE HIGHESTMODSEQ and UIDNEXT
+// for subsequent incremental refreshes without altering unrelated sync state.
+func (d *DB) UpdateFolderIncrementalState(accountID, folderName string, uidValidity uint32, highestModSeq uint64, lastUIDNext uint32) error {
+	_, err := d.sql.Exec(`
+		UPDATE folders
+		SET highest_modseq = ?, last_uid_next = ?
+		WHERE account_id = ? AND name = ? AND (uid_validity = 0 OR uid_validity = ?)
+	`, highestModSeq, lastUIDNext, accountID, folderName, uidValidity)
+	return err
 }
 
 // UpdateFolderSyncState updates UIDVALIDITY (only when previously unset), unread count,
@@ -296,7 +319,7 @@ func (d *DB) HandleUIDValidityChange(accountID, folderName string, newUIDValidit
 	}
 	if _, err := tx.Exec(`
 		UPDATE folders
-		SET uid_validity = ?, oldest_loaded_uid = 0, has_more = 0, synced_at = ?
+		SET uid_validity = ?, oldest_loaded_uid = 0, has_more = 0, highest_modseq = 0, last_uid_next = 0, synced_at = ?
 		WHERE account_id = ? AND name = ?
 	`, newUIDValidity, time.Now().Unix(), accountID, folderName); err != nil {
 		return nil, false, err

@@ -2,10 +2,8 @@ package ui
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"mailo/internal/mail"
@@ -34,19 +32,19 @@ type SettingsUIState struct {
 	AddHelpOpen      bool
 	AddProvider      string // "qq" | "163" | "gmail" | "outlook"
 	AddEmail         string
-	AddPassword   string
-	AddMode       string // "direct" | "global" | "custom" | "system"
-	AddCustomName string
-	AddCustomURL  string
-	AddCustomUser string
-	AddCustomPass string
-	AddMSClientID string
-	AddDeviceCode *mail.DeviceCodeChallenge
-	AddTesting    bool
-	AddTestGen    uint64
-	AddCancel     context.CancelFunc
-	AddError      string
-	AddSuccess    string
+	AddPassword      string
+	AddMode          string // "direct" | "global" | "custom" | "system"
+	AddCustomName    string
+	AddCustomURL     string
+	AddCustomUser    string
+	AddCustomPass    string
+	AddMSClientID    string
+	AddDeviceCode    *mail.DeviceCodeChallenge
+	AddTesting       bool
+	AddTestGen       uint64
+	AddCancel        context.CancelFunc
+	AddError         string
+	AddSuccess       string
 
 	// Rename inline state
 	RenameAccountID string
@@ -170,396 +168,6 @@ func (a *PrototypeApp) ReloadAccountsFromDB() {
 	a.refreshTray()
 	a.installAppMenu()
 	a.invalidate()
-}
-
-func (a *PrototypeApp) cancelAddTestLocked() {
-	if a.settings.AddCancel != nil {
-		a.settings.AddCancel()
-		a.settings.AddCancel = nil
-	}
-	a.settings.AddTesting = false
-	a.settings.AddDeviceCode = nil
-	a.settings.AddTestGen++
-}
-
-func (a *PrototypeApp) startMicrosoftDeviceAuth() {
-	if a.db == nil {
-		a.setToast("当前为纯内存原型模式，未挂载数据库")
-		return
-	}
-
-	a.mu.Lock()
-	a.cancelAddTestLocked()
-	email := strings.TrimSpace(a.settings.AddEmail)
-	mode := netx.NetworkMode(a.settings.AddMode)
-	clientID := strings.TrimSpace(a.settings.AddMSClientID)
-	customName := strings.TrimSpace(a.settings.AddCustomName)
-	customURL := strings.TrimSpace(a.settings.AddCustomURL)
-	customUser := strings.TrimSpace(a.settings.AddCustomUser)
-	customPass := a.settings.AddCustomPass
-	a.settings.AddError = ""
-	a.settings.AddSuccess = ""
-
-	if email == "" {
-		a.settings.AddError = "请填写微软邮箱地址（Outlook / Hotmail）"
-		a.mu.Unlock()
-		return
-	}
-	if existingID, dup, err := a.db.FindDuplicateAccount("outlook", email); err == nil && dup {
-		a.settings.AddError = "该邮箱账户已添加，已定位到现有账户"
-		a.state.SelectAccount(existingID)
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
-
-	policy, err := a.buildPendingPolicyLocked(mode, customName, customURL, customUser, customPass)
-	if err != nil {
-		a.settings.AddError = err.Error()
-		a.mu.Unlock()
-		return
-	}
-
-	cfg := mail.MicrosoftOAuthConfig{ClientID: clientID}
-	if cfg.EffectiveClientID() == "" {
-		a.settings.AddError = "请填写微软公共客户端 ID（或设置环境变量 MAILO_MS_CLIENT_ID）"
-		a.mu.Unlock()
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	a.settings.AddTesting = true
-	a.settings.AddCancel = cancel
-	gen := a.settings.AddTestGen
-	a.mu.Unlock()
-
-	go func() {
-		defer cancel()
-		ch, err := mail.StartDeviceCodeFlow(ctx, a.dialer, policy, cfg)
-		a.mu.Lock()
-		if a.settings.AddTestGen != gen {
-			a.mu.Unlock()
-			return
-		}
-		if err != nil {
-			a.settings.AddTesting = false
-			a.settings.AddCancel = nil
-			a.settings.AddError = err.Error()
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-		a.settings.AddDeviceCode = ch
-		a.mu.Unlock()
-		a.invalidate()
-
-		tok, err := mail.PollDeviceCodeToken(ctx, a.dialer, policy, cfg, ch)
-		if err != nil {
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				a.settings.AddDeviceCode = nil
-				a.settings.AddError = err.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		// Verify IMAP XOAUTH2 + SELECT INBOX before persisting the account or refresh token.
-		if _, err := mail.TestOAuthLogin(ctx, a.dialer, policy, "outlook", email, tok.AccessToken, nil); err != nil {
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				a.settings.AddDeviceCode = nil
-				a.settings.AddError = err.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		a.mu.Lock()
-		if a.settings.AddTestGen != gen {
-			a.mu.Unlock()
-			return
-		}
-		a.settings.AddTesting = false
-		a.settings.AddCancel = nil
-		a.settings.AddDeviceCode = nil
-
-		// Persist custom proxy if needed, save account, store refresh token in Keychain & access token in memory.
-		customProxyID := ""
-		if mode == netx.ModeCustom {
-			if customName == "" {
-				customName = "自定义代理"
-			}
-			cp, _, pErr := a.db.SaveProxy(store.ProxyRecord{
-				Scope:    "custom",
-				Name:     customName,
-				URL:      customURL,
-				Username: customUser,
-			}, customPass, true, a.secrets)
-			if pErr != nil {
-				a.settings.AddError = "保存自定义代理失败：" + pErr.Error()
-				a.mu.Unlock()
-				a.invalidate()
-				return
-			}
-			customProxyID = cp.ID
-		}
-
-		accRec, dupID, saveErr := a.db.AddAccount(store.AccountRecord{
-			Provider:      "outlook",
-			Email:         email,
-			Enabled:       true,
-			NotifyBadge:   true,
-			NetworkMode:   mode,
-			CustomProxyID: customProxyID,
-			OAuthClientID: cfg.EffectiveClientID(),
-		}, "", a.secrets)
-		if saveErr != nil {
-			if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
-				a.settings.AddError = "该邮箱账户已存在，已定位到现有账户"
-				a.state.SelectAccount(dupID)
-			} else {
-				a.settings.AddError = "保存账户失败：" + saveErr.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		if a.oauthMgr == nil {
-			a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, mail.MicrosoftOAuthConfig{})
-		}
-		if tokErr := a.oauthMgr.SetInitialTokens(accRec.ID, *tok); tokErr != nil {
-			_ = a.db.DeleteAccount(accRec.ID, a.secrets)
-			a.settings.AddError = "保存微软刷新令牌失败：" + tokErr.Error()
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-		a.useSampleFallback = false
-		a.settings.AddOpen = false
-		a.settings.AddEmail = ""
-		a.settings.AddSuccess = fmt.Sprintf("已授权并添加微软账户 %s", accRec.Email)
-		a.mu.Unlock()
-
-		a.ReloadAccountsFromDB()
-		a.mu.Lock()
-		a.state.SelectAccount(accRec.ID)
-		a.mu.Unlock()
-		if a.scheduler != nil {
-			_ = a.scheduler.Reconcile()
-		}
-		a.setToast("微软账户已授权并开始同步：" + accRec.Email)
-	}()
-}
-
-func (a *PrototypeApp) buildPendingPolicyLocked(mode netx.NetworkMode, customName, customURL, customUser, customPass string) (netx.Policy, error) {
-	policy := netx.Policy{Mode: mode}
-	switch mode {
-	case netx.ModeGlobal:
-		cfg, err := a.db.LoadProxyConfig(store.GlobalProxyID, a.secrets)
-		if err != nil {
-			return policy, errors.New("读取全局代理配置失败：" + err.Error())
-		}
-		if cfg == nil {
-			return policy, errors.New("尚未配置全局代理，请先在「网络」中配置或改选其他模式")
-		}
-		policy.Proxy = cfg
-	case netx.ModeCustom:
-		if customName == "" {
-			customName = "自定义代理"
-		}
-		scheme, host, port, err := netx.ParseProxyURL(customURL)
-		if err != nil {
-			return policy, err
-		}
-		policy.Proxy = &netx.ProxyConfig{
-			Name:     customName,
-			RawURL:   customURL,
-			Scheme:   scheme,
-			Host:     host,
-			Port:     port,
-			Username: customUser,
-			Password: customPass,
-		}
-	}
-	return policy, nil
-}
-
-func (a *PrototypeApp) startAddAccountTestAndSave() {
-	if a.db == nil {
-		a.setToast("当前为纯内存原型模式，未挂载数据库")
-		return
-	}
-
-	a.mu.Lock()
-	a.cancelAddTestLocked()
-
-	email := strings.TrimSpace(a.settings.AddEmail)
-	spec, ok := mail.DetectProviderFromEmail(email)
-	if !ok && a.settings.AddProvider != "" {
-		if fallback, err := mail.ProviderByID(a.settings.AddProvider); err == nil {
-			spec, ok = fallback, true
-		}
-	}
-	if !ok {
-		a.settings.AddError = "请输入支持的邮箱地址（QQ / Foxmail、163、Gmail、Outlook）"
-		a.mu.Unlock()
-		return
-	}
-	provider := spec.ID
-	a.settings.AddProvider = provider
-	password := a.settings.AddPassword
-	mode := netx.NetworkMode(a.settings.AddMode)
-	customName := strings.TrimSpace(a.settings.AddCustomName)
-	customURL := strings.TrimSpace(a.settings.AddCustomURL)
-	customUser := strings.TrimSpace(a.settings.AddCustomUser)
-	customPass := a.settings.AddCustomPass
-
-	a.settings.AddError = ""
-	a.settings.AddSuccess = ""
-
-	if email == "" || password == "" {
-		a.settings.AddError = "请填写邮箱地址和" + spec.AuthLabel
-		a.mu.Unlock()
-		return
-	}
-
-	// Duplicate check before dialing network.
-	if existingID, dup, err := a.db.FindDuplicateAccount(provider, email); err == nil && dup {
-		a.settings.AddError = "该邮箱账户已添加，已定位到现有账户"
-		a.state.SelectAccount(existingID)
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
-
-	var policy netx.Policy
-	policy.Mode = mode
-	switch mode {
-	case netx.ModeGlobal:
-		cfg, err := a.db.LoadProxyConfig(store.GlobalProxyID, a.secrets)
-		if err != nil {
-			a.settings.AddError = "读取全局代理配置失败：" + err.Error()
-			a.mu.Unlock()
-			return
-		}
-		if cfg == nil {
-			a.settings.AddError = "尚未配置全局代理，请先在「网络」中配置或改选其他模式"
-			a.mu.Unlock()
-			return
-		}
-		policy.Proxy = cfg
-
-	case netx.ModeCustom:
-		if customName == "" {
-			customName = "自定义代理"
-		}
-		scheme, host, port, err := netx.ParseProxyURL(customURL)
-		if err != nil {
-			a.settings.AddError = err.Error()
-			a.mu.Unlock()
-			return
-		}
-		policy.Proxy = &netx.ProxyConfig{
-			Name:     customName,
-			RawURL:   customURL,
-			Scheme:   scheme,
-			Host:     host,
-			Port:     port,
-			Username: customUser,
-			Password: customPass,
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	a.settings.AddTesting = true
-	a.settings.AddCancel = cancel
-	gen := a.settings.AddTestGen
-	a.mu.Unlock()
-
-	go func() {
-		defer cancel()
-		_, err := mail.TestPasswordLogin(ctx, a.dialer, policy, provider, email, password, nil)
-
-		a.mu.Lock()
-		if a.settings.AddTestGen != gen {
-			// Canceled or superseded: discard late result and never persist orphan credentials.
-			a.mu.Unlock()
-			return
-		}
-		a.settings.AddTesting = false
-		a.settings.AddCancel = nil
-		if err != nil {
-			a.settings.AddError = err.Error()
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		// Persist custom proxy if needed, then persist account & Keychain credential.
-		customProxyID := ""
-		if mode == netx.ModeCustom {
-			cp, _, pErr := a.db.SaveProxy(store.ProxyRecord{
-				Scope:    "custom",
-				Name:     customName,
-				URL:      customURL,
-				Username: customUser,
-			}, customPass, true, a.secrets)
-			if pErr != nil {
-				a.settings.AddError = "保存自定义代理失败：" + pErr.Error()
-				a.mu.Unlock()
-				a.invalidate()
-				return
-			}
-			customProxyID = cp.ID
-		}
-
-		accRec, dupID, saveErr := a.db.AddAccount(store.AccountRecord{
-			Provider:      provider,
-			Email:         email,
-			Enabled:       true,
-			NotifyBadge:   true,
-			NetworkMode:   mode,
-			CustomProxyID: customProxyID,
-		}, password, a.secrets)
-		if saveErr != nil {
-			if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
-				a.settings.AddError = "该邮箱账户已存在，已定位到现有账户"
-				a.state.SelectAccount(dupID)
-			} else {
-				a.settings.AddError = "保存账户失败：" + saveErr.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		a.useSampleFallback = false
-		a.settings.AddOpen = false
-		a.settings.AddEmail = ""
-		a.settings.AddPassword = ""
-		a.settings.AddCustomPass = ""
-		a.settings.AddSuccess = fmt.Sprintf("已添加账户 %s", accRec.Email)
-		a.mu.Unlock()
-
-		a.ReloadAccountsFromDB()
-		a.mu.Lock()
-		a.state.SelectAccount(accRec.ID)
-		a.mu.Unlock()
-		if a.scheduler != nil {
-			_ = a.scheduler.Reconcile()
-		} else {
-			a.syncAccountManual(accRec.ID, "INBOX")
-		}
-		a.setToast("账户已添加并开始首次同步：" + accRec.Email)
-	}()
 }
 
 // settingsWindowView renders the native macOS Settings window using the real system
@@ -747,194 +355,6 @@ func (a *PrototypeApp) settingsAppearanceTab(c *ui.Context, p Palette) {
 				FontSize(11.5).TextColor(p.TextMuted)
 		})
 	})
-}
-
-// pillButton renders a refined rounded action button.
-// variant: "primary" (high-contrast charcoal/off-white) | "secondary" (soft bordered) | "ghost" (frameless) | "danger" (quiet red) | "danger-solid".
-func pillButton(c *ui.Context, key, label, variant string, disabled bool, p Palette) bool {
-	var bg, fg, borderCol ui.Color
-	var borderW float32
-	var h float32 = 28
-	var padX float32 = 12
-	var fs float32 = 12
-
-	switch variant {
-	case "primary":
-		bg = p.SidebarActiveBg
-		fg = p.SidebarActiveText
-		h = 30
-		padX = 14
-		fs = 12.5
-	case "danger-solid":
-		bg = p.Danger
-		fg = ui.RGB(255, 255, 255)
-		h = 30
-		padX = 14
-		fs = 12.5
-	case "secondary":
-		bg = p.Content
-		if p.Dark {
-			bg = p.SurfaceStrong
-		}
-		fg = p.Text
-		borderCol = p.CardBorder
-		borderW = 1
-	case "danger":
-		bg = ui.Transparent
-		fg = p.Danger
-		h = 26
-		padX = 9
-	default: // "ghost"
-		bg = ui.Transparent
-		fg = p.TextMuted
-		h = 26
-		padX = 9
-	}
-
-	if disabled {
-		fg = p.TextSub.Alpha(0.55)
-		if variant == "primary" || variant == "danger-solid" {
-			bg = p.SurfaceStrong
-		}
-	}
-
-	btn := ui.Row(c.Key(key)).
-		Height(h).
-		Padding(0, padX).
-		Radius(7).
-		Background(bg).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Shrink(0)
-	if borderW > 0 {
-		btn.Border(borderW, borderCol)
-	}
-	if !disabled {
-		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() {
-			switch variant {
-			case "primary":
-				btn.Background(p.SidebarActiveBg.Alpha(0.86))
-			case "danger-solid":
-				btn.Background(p.Danger.Alpha(0.86))
-			case "danger":
-				btn.Background(p.Danger.Alpha(0.11))
-			case "secondary":
-				btn.Background(p.SurfaceStrong)
-			default:
-				btn.Background(p.Hover)
-				fg = p.Text
-			}
-		}
-	}
-	clicked := !disabled && btn.Clicked()
-	btn.Children(func() {
-		t := ui.Text(c, label).FontSize(fs).TextColor(fg)
-		if variant == "primary" || variant == "danger-solid" {
-			t.Bold()
-		}
-	})
-	return clicked
-}
-
-// toggleSwitch renders a compact macOS-style pill toggle switch with an inline label.
-func toggleSwitch(c *ui.Context, key, label string, on bool, p Palette) bool {
-	row := ui.Row(c.Key(key)).Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-	clicked := row.Clicked()
-	row.Children(func() {
-		trackBg := p.SurfaceStrong
-		if on {
-			trackBg = p.Accent
-		}
-		track := ui.Row(c).Width(28).Height(16).Radius(8).Padding(2).Background(trackBg).AlignItems(ui.Center)
-		if on {
-			track.Justify(ui.End)
-		} else {
-			track.Justify(ui.Start)
-		}
-		track.Children(func() {
-			ui.Box(c).Width(12).Height(12).Radius(6).Background(ui.RGB(255, 255, 255)).
-				Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.18))
-		})
-		ui.Text(c, label).FontSize(12).TextColor(p.Text)
-	})
-	return clicked
-}
-
-// iconChip renders a compact 24x24 frameless icon button for card header actions.
-func iconChip(c *ui.Context, key string, icon *ui.SVG, tip string, danger, disabled bool, p Palette) bool {
-	fg := p.TextMuted
-	if danger {
-		fg = p.Danger
-	}
-	if disabled {
-		fg = p.TextSub.Alpha(0.38)
-	}
-	btn := ui.Row(c.Key(key)).
-		Width(24).Height(24).Radius(6).
-		AlignItems(ui.Center).Justify(ui.Center).
-		Tooltip(tip).Shrink(0)
-	if !disabled {
-		btn.Cursor(ui.CursorPointer)
-		if btn.Hovered() {
-			if danger {
-				btn.Background(p.Danger.Alpha(0.11))
-			} else {
-				btn.Background(p.Hover)
-				fg = p.Text
-			}
-		}
-	}
-	clicked := !disabled && btn.Clicked()
-	btn.Children(func() {
-		ui.Icon(c, icon).FontSize(13).TextColor(fg)
-	})
-	return clicked
-}
-
-type segOption struct {
-	id    string
-	label string
-}
-
-// segmentedControl renders a rounded pill segmented switcher (matching the list header's 全部/未读 pill).
-func segmentedControl(c *ui.Context, key string, opts []segOption, current string, p Palette) (string, bool) {
-	segShadow := ui.RGBA(0, 0, 0, 0.06)
-	if p.Dark {
-		segShadow = ui.RGBA(0, 0, 0, 0.24)
-	}
-	chosen := current
-	changed := false
-	ui.Row(c.Key(key)).Padding(3).Radius(9).Background(p.Surface).Border(1, p.Divider).Gap(2).AlignItems(ui.Center).Children(func() {
-		for _, opt := range opts {
-			o := opt
-			active := o.id == current
-			pill := ui.Row(c.Key(key+"-"+o.id)).
-				Padding(4, 11).
-				Radius(6.5).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				Cursor(ui.CursorPointer)
-			fg := p.TextMuted
-			if active {
-				pill.Background(p.Content).Shadow(0, 1, 2, 0, segShadow)
-				fg = p.Text
-			} else if pill.Hovered() {
-				fg = p.Text
-			}
-			if pill.Clicked() && !active {
-				chosen = o.id
-				changed = true
-			}
-			pill.Children(func() {
-				t := ui.Text(c, o.label).FontSize(12).TextColor(fg)
-				if active {
-					t.Bold()
-				}
-			})
-		}
-	})
-	return chosen, changed
 }
 
 func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
@@ -1162,7 +582,10 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 
 func (a *PrototypeApp) renameAccount(id, name string) {
 	if a.db != nil && !a.useSampleFallback {
-		_ = a.db.RenameAccount(id, name)
+		if err := a.db.RenameAccount(id, name); err != nil {
+			a.setToast("重命名账户失败：" + err.Error())
+			return
+		}
 	}
 	a.mu.Lock()
 	for _, acc := range a.state.Accounts {
@@ -1179,7 +602,10 @@ func (a *PrototypeApp) renameAccount(id, name string) {
 
 func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 	if a.db != nil && !a.useSampleFallback {
-		_ = a.db.SetAccountEnabled(id, enabled)
+		if err := a.db.SetAccountEnabled(id, enabled); err != nil {
+			a.setToast("更新账户启用状态失败：" + err.Error())
+			return
+		}
 	}
 	a.mu.Lock()
 	for _, acc := range a.state.Accounts {
@@ -1204,7 +630,11 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 			go a.scheduler.StopAccount(id)
 		}
 	} else if a.scheduler != nil && !a.useSampleFallback {
-		go func() { _ = a.scheduler.Reconcile() }()
+		go func() {
+			if err := a.scheduler.Reconcile(); err != nil {
+				a.setToast("恢复账户同步失败：" + err.Error())
+			}
+		}()
 	}
 	a.refreshTray()
 	a.invalidate()
@@ -1212,7 +642,10 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 
 func (a *PrototypeApp) setAccountNotify(id string, notify bool) {
 	if a.db != nil && !a.useSampleFallback {
-		_ = a.db.SetAccountNotifyBadge(id, notify)
+		if err := a.db.SetAccountNotifyBadge(id, notify); err != nil {
+			a.setToast("更新未读提醒设置失败：" + err.Error())
+			return
+		}
 	}
 	a.mu.Lock()
 	for _, acc := range a.state.Accounts {
@@ -1237,7 +670,11 @@ func (a *PrototypeApp) reorderAccount(fromIdx, toIdx int) {
 	}
 	a.mu.Unlock()
 	if moved && a.db != nil && !a.useSampleFallback {
-		_ = a.db.SaveAccountOrder(ids)
+		if err := a.db.SaveAccountOrder(ids); err != nil {
+			a.setToast("保存账户排序失败：" + err.Error())
+			a.ReloadAccountsFromDB()
+			return
+		}
 	}
 	a.refreshTray()
 	a.installAppMenu()
@@ -1371,10 +808,15 @@ func (a *PrototypeApp) deleteAccount(id string) {
 	if a.oauthMgr != nil {
 		a.oauthMgr.ClearMemoryToken(id)
 	}
+	var delErr error
 	if a.db != nil && !a.useSampleFallback {
-		_ = a.db.DeleteAccount(id, a.secrets)
+		delErr = a.db.DeleteAccount(id, a.secrets)
 	}
 	a.ReloadAccountsFromDB()
+	if delErr != nil {
+		a.setToast("移除账户时部分凭据清理失败：" + delErr.Error())
+		return
+	}
 	a.setToast("已移除账户并清理专属凭据")
 }
 
@@ -1454,9 +896,12 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 					if pillButton(c, "clr-confirm", "确认清理全部", "danger-solid", false, p) {
 						a.settings.ConfirmClearAllPaused = nil
 						if a.db != nil {
-							_ = a.db.ClearAllBodyCaches()
-							a.refreshCacheSummary()
-							a.settings.CacheStatus = "已清理全部账户的正文缓存"
+							if err := a.db.ClearAllBodyCaches(); err != nil {
+								a.settings.CacheStatus = "清理全部正文缓存失败：" + err.Error()
+							} else {
+								a.refreshCacheSummary()
+								a.settings.CacheStatus = "已清理全部账户的正文缓存"
+							}
 						}
 					}
 				})
@@ -1488,9 +933,12 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 					ui.Text(c, label).FontSize(12.5).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
 					ui.Textf(c, "%s（%d 封）", formatSize(stCopy.Bytes), stCopy.CachedMsgs).FontSize(11.5).TextColor(p.TextMuted)
 					if a.db != nil && pillButton(c, "cacc-clr-"+stCopy.AccountID, "清理", "ghost", stCopy.CachedMsgs == 0, p) {
-						_ = a.db.ClearAccountBodyCache(stCopy.AccountID)
-						a.refreshCacheSummary()
-						a.settings.CacheStatus = "已清理 " + stCopy.Email + " 的正文缓存"
+						if err := a.db.ClearAccountBodyCache(stCopy.AccountID); err != nil {
+							a.settings.CacheStatus = "清理失败：" + err.Error()
+						} else {
+							a.refreshCacheSummary()
+							a.settings.CacheStatus = "已清理 " + stCopy.Email + " 的正文缓存"
+						}
 					}
 				})
 			}
@@ -1506,9 +954,12 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 				if len(paused) > 0 {
 					a.settings.ConfirmClearAllPaused = paused
 				} else {
-					_ = a.db.ClearAllBodyCaches()
-					a.refreshCacheSummary()
-					a.settings.CacheStatus = "已清理全部账户的正文缓存"
+					if err := a.db.ClearAllBodyCaches(); err != nil {
+						a.settings.CacheStatus = "清理全部正文缓存失败：" + err.Error()
+					} else {
+						a.refreshCacheSummary()
+						a.settings.CacheStatus = "已清理全部账户的正文缓存"
+					}
 				}
 			}
 		})

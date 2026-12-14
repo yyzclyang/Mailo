@@ -49,7 +49,9 @@ func (a *PrototypeApp) startBackgroundScheduler() {
 	if a.scheduler == nil || a.useSampleFallback {
 		return
 	}
-	_ = a.scheduler.Reconcile()
+	if err := a.scheduler.Reconcile(); err != nil {
+		a.setToast("启动后台同步失败：" + err.Error())
+	}
 }
 
 func (a *PrototypeApp) handleBackgroundSyncEvent(ev msync.SyncEvent) {
@@ -131,6 +133,7 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		f.UnreadCount = ev.UnreadCount
 		f.UnreadKnown = true
 	}
+	a.listDataGen++
 	a.mu.Unlock()
 
 	a.refreshTray()
@@ -147,6 +150,7 @@ func (a *PrototypeApp) cancelRemoteImageFetchLocked() {
 }
 
 // loadCachedAccountView populates an account's sidebar folders and visible folder messages from SQLite.
+// All SQLite queries execute BEFORE acquiring a.mu so UI rendering frames never block on disk I/O.
 func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 	if a.db == nil || a.useSampleFallback {
 		return
@@ -154,6 +158,19 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 	folders, err := a.db.ListFolders(accountID)
 	if err != nil {
 		return
+	}
+
+	type loadedFolder struct {
+		rec  store.FolderRecord
+		msgs []store.MessageRecord
+	}
+	loaded := make([]loadedFolder, 0, len(folders))
+	for _, f := range folders {
+		msgs, mErr := a.db.ListMessages(accountID, f.Name, 0)
+		if mErr != nil {
+			continue
+		}
+		loaded = append(loaded, loadedFolder{rec: f, msgs: msgs})
 	}
 
 	a.mu.Lock()
@@ -178,11 +195,11 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		}
 	}
 
-	uiFolders := make([]*sample.Folder, 0, len(folders))
-	for _, f := range folders {
-		msgs, _ := a.db.ListMessages(accountID, f.Name, 0)
-		uiEmails := make([]*sample.Email, 0, len(msgs))
-		for _, m := range msgs {
+	uiFolders := make([]*sample.Folder, 0, len(loaded))
+	for _, lf := range loaded {
+		f := lf.rec
+		uiEmails := make([]*sample.Email, 0, len(lf.msgs))
+		for _, m := range lf.msgs {
 			em := storeMessageToUI(m)
 			// Preserve already-loaded in-memory body/HTML/inline resources across header refreshes
 			// so switching Dark/Light theme never re-renders blank HTML.
@@ -214,6 +231,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 	if len(uiFolders) > 0 {
 		acc.Folders = uiFolders
 	}
+	a.listDataGen++
 	a.mu.Unlock()
 
 	a.refreshTray()
@@ -494,12 +512,14 @@ func (a *PrototypeApp) startDwellMarkRead(rec store.AccountRecord, m *sample.Ema
 			go func() {
 				ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 15*time.Second)
 				defer cancel()
-				_ = a.syncEngine.SetSeen(ctx, rec, store.MessageIdentity{
+				if err := a.syncEngine.SetSeen(ctx, rec, store.MessageIdentity{
 					AccountID:   m.Key.AccountID,
 					FolderName:  m.Key.FolderName,
 					UIDValidity: m.Key.UIDValidity,
 					UID:         m.Key.UID,
-				}, true)
+				}, true); err != nil && ctx.Err() == nil {
+					a.setToast("已读状态将在联网后重试同步：" + err.Error())
+				}
 				a.loadCachedAccountView(rec.ID)
 			}()
 		}
