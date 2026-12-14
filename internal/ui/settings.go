@@ -308,7 +308,8 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		a.mu.Lock()
 		a.state.SelectAccount(accRec.ID)
 		a.mu.Unlock()
-		a.setToast("账户已添加：" + accRec.Email)
+		a.syncAccountManual(accRec.ID, "INBOX")
+		a.setToast("账户已添加并开始首次同步：" + accRec.Email)
 	}()
 }
 
@@ -404,6 +405,9 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 					a.settings.GlobalPass = ""
 					a.settings.GlobalPassTouched = false
 					if urlChanged {
+						a.mu.Lock()
+						a.cancelRemoteImageFetchLocked()
+						a.mu.Unlock()
 						a.settings.GlobalStatus = "已保存全局代理（地址变更，已重置远程图片许可）"
 					} else {
 						a.settings.GlobalStatus = "已保存全局代理"
@@ -635,6 +639,7 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 			acc.Enabled = enabled
 			if !enabled {
 				a.cancelDwellLocked()
+				a.cancelRemoteImageFetchLocked()
 			}
 			break
 		}

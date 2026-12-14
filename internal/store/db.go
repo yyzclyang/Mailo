@@ -53,6 +53,79 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 `,
 	},
+	{
+		version: 2,
+		name:    "folders_messages_inline_and_pending_ops",
+		sql: `
+CREATE TABLE IF NOT EXISTS folders (
+	account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	display_name TEXT NOT NULL,
+	special_use TEXT NOT NULL DEFAULT '',
+	no_select INTEGER NOT NULL DEFAULT 0,
+	uid_validity INTEGER NOT NULL DEFAULT 0,
+	unread_count INTEGER NOT NULL DEFAULT 0,
+	unread_known INTEGER NOT NULL DEFAULT 0,
+	oldest_loaded_uid INTEGER NOT NULL DEFAULT 0,
+	has_more INTEGER NOT NULL DEFAULT 0,
+	synced_at INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (account_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+	account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+	folder_name TEXT NOT NULL,
+	uid_validity INTEGER NOT NULL,
+	uid INTEGER NOT NULL,
+	from_name TEXT NOT NULL DEFAULT '',
+	from_addr TEXT NOT NULL DEFAULT '',
+	to_addr TEXT NOT NULL DEFAULT '',
+	subject TEXT NOT NULL DEFAULT '',
+	snippet TEXT NOT NULL DEFAULT '',
+	received_at INTEGER NOT NULL DEFAULT 0,
+	unread INTEGER NOT NULL DEFAULT 0,
+	has_attachments INTEGER NOT NULL DEFAULT 0,
+	body_cached INTEGER NOT NULL DEFAULT 0,
+	body_plain TEXT NOT NULL DEFAULT '',
+	body_html TEXT NOT NULL DEFAULT '',
+	attachments_json TEXT NOT NULL DEFAULT '[]',
+	last_accessed_at INTEGER NOT NULL DEFAULT 0,
+	body_size_bytes INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (account_id, folder_name, uid_validity, uid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_folder_time
+	ON messages(account_id, folder_name, received_at DESC, uid DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_lru
+	ON messages(body_cached, last_accessed_at ASC);
+
+CREATE TABLE IF NOT EXISTS inline_resources (
+	account_id TEXT NOT NULL,
+	folder_name TEXT NOT NULL,
+	uid_validity INTEGER NOT NULL,
+	uid INTEGER NOT NULL,
+	cid TEXT NOT NULL,
+	content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+	data BLOB NOT NULL,
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (account_id, folder_name, uid_validity, uid, cid),
+	FOREIGN KEY (account_id, folder_name, uid_validity, uid)
+		REFERENCES messages(account_id, folder_name, uid_validity, uid)
+		ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS pending_ops (
+	account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+	folder_name TEXT NOT NULL,
+	uid_validity INTEGER NOT NULL,
+	uid INTEGER NOT NULL,
+	target_seen INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (account_id, folder_name, uid_validity, uid)
+);
+`,
+	},
 }
 
 // OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,

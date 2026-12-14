@@ -1,0 +1,257 @@
+package render
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"mime"
+	"strings"
+
+	"github.com/emersion/go-message"
+	"github.com/emersion/go-message/charset"
+	gomail "github.com/emersion/go-message/mail"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
+	"golang.org/x/text/transform"
+)
+
+func init() {
+	// Register Chinese and common legacy email charsets with go-message.
+	registerCharset := func(enc encoding.Encoding, names ...string) {
+		for _, name := range names {
+			charset.RegisterEncoding(name, enc)
+		}
+	}
+	registerCharset(simplifiedchinese.GB18030, "gb18030", "gbk", "gb2312", "cp936", "x-gbk", "csgb2312")
+	registerCharset(simplifiedchinese.HZGB2312, "hz-gb-2312")
+	registerCharset(traditionalchinese.Big5, "big5", "big5-hkscs", "csbig5")
+	registerCharset(charmap.Windows1252, "windows-1252", "cp1252")
+	registerCharset(charmap.ISO8859_1, "iso-8859-1", "latin1")
+	registerCharset(japanese.ShiftJIS, "shift_jis", "sjis", "cp932")
+	registerCharset(japanese.ISO2022JP, "iso-2022-jp")
+	registerCharset(japanese.EUCJP, "euc-jp")
+	registerCharset(korean.EUCKR, "euc-kr", "ks_c_5601-1987")
+}
+
+// DecodeHeader decodes RFC 2047 encoded words (supporting GB18030/GBK/Big5/UTF-8).
+func DecodeHeader(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	dec := &mime.WordDecoder{
+		CharsetReader: func(cs string, input io.Reader) (io.Reader, error) {
+			return charset.Reader(cs, input)
+		},
+	}
+	decoded, err := dec.DecodeHeader(raw)
+	if err != nil {
+		return raw
+	}
+	return decoded
+}
+
+// ParsedInline holds an inline cid: resource extracted from a MIME message.
+type ParsedInline struct {
+	CID         string
+	ContentType string
+	Data        []byte
+}
+
+// ParsedAttachment holds an attachment extracted from a MIME message.
+type ParsedAttachment struct {
+	ID          string
+	Filename    string
+	ContentType string
+	Size        int64
+	Data        []byte
+}
+
+// ParsedMessage is the structured output of parsing a raw RFC 5322 / MIME email.
+type ParsedMessage struct {
+	PlainText   string
+	HTML        string
+	Snippet     string
+	Inlines     []ParsedInline
+	Attachments []ParsedAttachment
+}
+
+const maxMIMEPartBytes = 25 * 1024 * 1024 // 25 MiB safety cap per part
+
+// ParseMIME parses a raw RFC 5322 email into plain text, HTML, inline cid: resources,
+// attachments (with sanitized filenames), and a clean snippet.
+func ParseMIME(raw []byte) (*ParsedMessage, error) {
+	mr, err := gomail.CreateReader(bytes.NewReader(raw))
+	if err != nil {
+		// Fallback for non-standard/unknown top-level charset or plain text messages.
+		if message.IsUnknownCharset(err) && mr != nil {
+			// Continue reading with fallback bytes.
+		} else {
+			plain := strings.TrimSpace(string(raw))
+			return &ParsedMessage{
+				PlainText: plain,
+				Snippet:   makeSnippet(plain, 80),
+			}, nil
+		}
+	}
+	defer mr.Close()
+
+	out := &ParsedMessage{}
+	var plainParts []string
+	var htmlParts []string
+	attIdx := 0
+
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			if message.IsUnknownCharset(err) && p != nil {
+				// Best-effort continue with raw bytes.
+			} else {
+				break
+			}
+		}
+
+		switch h := p.Header.(type) {
+		case *gomail.InlineHeader:
+			ct, params, _ := h.ContentType()
+			ct = strings.ToLower(strings.TrimSpace(ct))
+			cid := NormalizeCID(h.Get("Content-ID"))
+			disp, dispParams, _ := h.ContentDisposition()
+
+			data, rErr := readLimited(p.Body, maxMIMEPartBytes)
+			if rErr != nil && len(data) == 0 {
+				continue
+			}
+
+			// Inline image or CID-referenced asset.
+			if cid != "" && !strings.HasPrefix(ct, "text/") {
+				out.Inlines = append(out.Inlines, ParsedInline{
+					CID:         cid,
+					ContentType: ct,
+					Data:        data,
+				})
+				continue
+			}
+			if disp == "attachment" {
+				attIdx++
+				name := dispParams["filename"]
+				if name == "" {
+					name = params["name"]
+				}
+				out.Attachments = append(out.Attachments, ParsedAttachment{
+					ID:          fmt.Sprintf("att-%d", attIdx),
+					Filename:    SanitizeFilename(DecodeHeader(name)),
+					ContentType: ct,
+					Size:        int64(len(data)),
+					Data:        data,
+				})
+				continue
+			}
+
+			text := decodeCharsetIfNeeded(data, params["charset"])
+			switch ct {
+			case "text/plain", "":
+				plainParts = append(plainParts, text)
+			case "text/html":
+				htmlParts = append(htmlParts, text)
+			default:
+				// Non-text inline without CID (e.g. inline PDF/image): expose as attachment.
+				attIdx++
+				name := dispParams["filename"]
+				if name == "" {
+					name = params["name"]
+				}
+				out.Attachments = append(out.Attachments, ParsedAttachment{
+					ID:          fmt.Sprintf("att-%d", attIdx),
+					Filename:    SanitizeFilename(DecodeHeader(name)),
+					ContentType: ct,
+					Size:        int64(len(data)),
+					Data:        data,
+				})
+			}
+
+		case *gomail.AttachmentHeader:
+			ct, params, _ := h.ContentType()
+			name, _ := h.Filename()
+			if name == "" {
+				name = params["name"]
+			}
+			cid := NormalizeCID(h.Get("Content-ID"))
+			data, rErr := readLimited(p.Body, maxMIMEPartBytes)
+			if rErr != nil && len(data) == 0 {
+				continue
+			}
+			if cid != "" && strings.HasPrefix(strings.ToLower(ct), "image/") {
+				out.Inlines = append(out.Inlines, ParsedInline{
+					CID:         cid,
+					ContentType: strings.ToLower(strings.TrimSpace(ct)),
+					Data:        data,
+				})
+			}
+			attIdx++
+			out.Attachments = append(out.Attachments, ParsedAttachment{
+				ID:          fmt.Sprintf("att-%d", attIdx),
+				Filename:    SanitizeFilename(DecodeHeader(name)),
+				ContentType: strings.ToLower(strings.TrimSpace(ct)),
+				Size:        int64(len(data)),
+				Data:        data,
+			})
+		}
+	}
+
+	out.PlainText = strings.TrimSpace(strings.Join(plainParts, "\n\n"))
+	out.HTML = strings.TrimSpace(strings.Join(htmlParts, "\n"))
+
+	// If no text/plain part was provided, derive searchable plain text from sanitized HTML.
+	if out.PlainText == "" && out.HTML != "" {
+		san := SanitizeHTML(out.HTML, SanitizeOptions{})
+		out.PlainText = san.PlainText
+	}
+	out.Snippet = makeSnippet(out.PlainText, 80)
+	return out, nil
+}
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, limit))
+}
+
+func decodeCharsetIfNeeded(data []byte, cs string) string {
+	// go-message/mail already decodes registered charsets in p.Body, so valid UTF-8 is returned as-is.
+	if cs == "" || strings.EqualFold(cs, "utf-8") || strings.EqualFold(cs, "utf8") || strings.EqualFold(cs, "us-ascii") {
+		return string(data)
+	}
+	if isValidUTF8Bytes(data) {
+		return string(data)
+	}
+	reader, err := charset.Reader(strings.ToLower(strings.TrimSpace(cs)), bytes.NewReader(data))
+	if err != nil {
+		// Last-resort GB18030 attempt for unlabeled Chinese mail.
+		if b, err2 := io.ReadAll(transform.NewReader(bytes.NewReader(data), simplifiedchinese.GB18030.NewDecoder())); err2 == nil {
+			return string(b)
+		}
+		return string(data)
+	}
+	if b, err := io.ReadAll(reader); err == nil {
+		return string(b)
+	}
+	return string(data)
+}
+
+func isValidUTF8Bytes(b []byte) bool {
+	return !bytes.ContainsRune(b, '\uFFFD') && strings.ToValidUTF8(string(b), "\uFFFD") == string(b)
+}
+
+func makeSnippet(plain string, maxRunes int) string {
+	norm := normalizePlainText(plain)
+	r := []rune(norm)
+	if len(r) <= maxRunes {
+		return norm
+	}
+	return string(r[:maxRunes]) + "…"
+}

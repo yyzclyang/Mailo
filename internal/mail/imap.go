@@ -13,6 +13,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-sasl"
 	"mailo/internal/netx"
 )
 
@@ -108,6 +109,28 @@ func (s *Session) SendIMAPID() error {
 	}).Wait()
 	return err
 }
+
+// AuthenticateXOAUTH2 authenticates an IMAP client using XOAUTH2 (for Microsoft Outlook/Hotmail).
+func AuthenticateXOAUTH2(client *imapclient.Client, email, accessToken string) error {
+	return client.Authenticate(&xoauth2Client{user: email, token: accessToken})
+}
+
+type xoauth2Client struct {
+	user  string
+	token string
+}
+
+func (a *xoauth2Client) Start() (string, []byte, error) {
+	ir := fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", a.user, a.token)
+	return "XOAUTH2", []byte(ir), nil
+}
+
+func (a *xoauth2Client) Next(challenge []byte) ([]byte, error) {
+	// Per XOAUTH2 spec, acknowledge server error challenge with empty response so server returns NO.
+	return nil, nil
+}
+
+var _ sasl.Client = (*xoauth2Client)(nil)
 
 // DialIMAP establishes a TLS-verified IMAP session through dialer strictly following policy.
 func DialIMAP(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, spec ProviderSpec, opts *ConnectOptions) (*Session, error) {

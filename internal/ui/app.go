@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,11 +16,12 @@ import (
 	"mailo/internal/render"
 	"mailo/internal/sample"
 	"mailo/internal/store"
+	msync "mailo/internal/sync"
 	"mailo/internal/webview"
 )
 
 // PrototypeApp manages the Mailo native window, menu bar tray, application menu,
-// isolated WebView reader, settings, and layout persistence.
+// isolated WebView reader, settings, sync engine, and layout persistence.
 type PrototypeApp struct {
 	mu                sync.Mutex
 	state             *State
@@ -27,6 +29,8 @@ type PrototypeApp struct {
 	db                *store.DB
 	secrets           macos.SecretStore
 	dialer            *netx.Dialer
+	syncEngine        *msync.Engine
+	imgFetcher        *render.RemoteImageFetcher
 	useSampleFallback bool
 	settings          SettingsUIState
 	win               *mygo.Window
@@ -35,6 +39,11 @@ type PrototypeApp struct {
 	quitting          bool
 	darkMode          bool
 	windowActive      bool
+
+	// Remote image fetch cancellation (revoked on email switch / pause / proxy change).
+	remoteImgCancel  context.CancelFunc
+	remoteImgGen     uint64
+	remoteImgLoading bool
 
 	// Pane widths & collapse (bound to ui.Split).
 	sidebarWidth float32
@@ -79,11 +88,17 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 		windowActive:      true,
 	}
 	if db != nil {
+		app.initSyncComponents()
 		if recs, err := db.ListAccounts(); err == nil && len(recs) > 0 {
 			app.useSampleFallback = false
 			app.ReloadAccountsFromDB()
+			for _, rec := range recs {
+				app.loadCachedAccountView(rec.ID)
+			}
 		}
 		app.loadNetworkFormFromDB()
+	} else {
+		app.initSyncComponents()
 	}
 	return app
 }
@@ -439,24 +454,64 @@ func (a *PrototypeApp) switchAccountByIndex(idx int) {
 func (a *PrototypeApp) triggerRefreshCurrent() {
 	a.mu.Lock()
 	acc := a.state.CurrentAccount()
+	folder := a.state.CurrentFolder()
+	useSample := a.useSampleFallback
 	if acc == nil || !acc.Enabled {
 		a.mu.Unlock()
 		return
 	}
+	accID, accLabel := acc.ID, acc.Label()
+	folderName := "INBOX"
+	if folder != nil {
+		folderName = folder.Name
+	}
 	a.mu.Unlock()
-	a.setToast(fmt.Sprintf("已刷新 %s（样例模式）", acc.Label()))
+	if !useSample && a.syncEngine != nil {
+		a.syncAccountManual(accID, folderName)
+		a.setToast(fmt.Sprintf("正在刷新 %s…", accLabel))
+		return
+	}
+	a.setToast(fmt.Sprintf("已刷新 %s（样例模式）", accLabel))
 }
 
 func (a *PrototypeApp) triggerToggleRead() {
 	a.mu.Lock()
+	m := a.state.SelectedEmail()
 	changed := a.state.ToggleSelectedRead()
-	if changed {
+	useSample := a.useSampleFallback
+	var targetSeen bool
+	var key sample.MessageKey
+	if changed && m != nil {
 		a.cancelDwellLocked()
+		targetSeen = !m.Unread
+		key = m.Key
 	}
 	a.mu.Unlock()
-	if changed {
-		a.refreshTray()
-		a.invalidate()
+	if !changed {
+		return
+	}
+	a.refreshTray()
+	a.invalidate()
+
+	if !useSample && a.syncEngine != nil && a.db != nil {
+		if recs, err := a.db.ListAccounts(); err == nil {
+			for _, rec := range recs {
+				if rec.ID == key.AccountID {
+					go func(r store.AccountRecord) {
+						ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+						defer cancel()
+						_ = a.syncEngine.SetSeen(ctx, r, store.MessageIdentity{
+							AccountID:   key.AccountID,
+							FolderName:  key.FolderName,
+							UIDValidity: key.UIDValidity,
+							UID:         key.UID,
+						}, targetSeen)
+						a.loadCachedAccountView(r.ID)
+					}(rec)
+					break
+				}
+			}
+		}
 	}
 }
 
@@ -496,10 +551,12 @@ func (a *PrototypeApp) cancelDwellLocked() {
 func (a *PrototypeApp) selectEmail(m *sample.Email) {
 	a.mu.Lock()
 	a.cancelDwellLocked()
+	a.cancelRemoteImageFetchLocked()
 	gen := a.state.BeginSelectEmail(m)
 	acc := a.state.CurrentAccount()
 	dark := a.darkMode
 	lightPaper := a.state.LightPaperBg
+	useSample := a.useSampleFallback
 	a.mu.Unlock()
 
 	if a.reader != nil {
@@ -521,6 +578,11 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		}
 		a.mu.Unlock()
 		a.invalidate()
+		return
+	}
+
+	if !useSample && a.syncEngine != nil {
+		a.loadRealBodyAsync(m, gen)
 		return
 	}
 
@@ -887,17 +949,22 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							if fRow.Hovered() && !isSelFolder {
 								fRow.Background(p.Hover)
 							}
-							if fRow.Clicked() {
+						if fRow.Clicked() {
 								a.mu.Lock()
 								changed := a.state.SelectFolder(accCopy.ID, fCopy.Name)
+								useSample := a.useSampleFallback
 								if changed {
 									a.listSelected = -1
 									a.cancelDwellLocked()
+									a.cancelRemoteImageFetchLocked()
 								}
 								dark := a.darkMode
 								a.mu.Unlock()
 								if changed && a.reader != nil {
 									a.reader.Clear(dark)
+								}
+								if changed && !useSample && accCopy.Enabled && len(fCopy.Emails) == 0 {
+									a.syncAccountManual(accCopy.ID, fCopy.Name)
 								}
 							}
 							fRow.Children(func() {
@@ -1064,6 +1131,15 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 				a.selectEmail(nil)
 			}
 		}
+
+		if !a.useSampleFallback && acc != nil && acc.Enabled {
+			ui.Box(c).Height(1).Background(p.Divider)
+			ui.Row(c).Padding(6, 12).Justify(ui.Center).Children(func() {
+				if ui.Button(c, "加载更早邮件").Clicked() {
+					a.loadOlderPageCurrent()
+				}
+			})
+		}
 	})
 }
 
@@ -1124,8 +1200,8 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 				ui.Row(c).Padding(8, 12).Radius(6).Background(p.BannerBg).Gap(10).AlignItems(ui.Center).Children(func() {
 					ui.Textf(c, "已阻止 %d 处远程图片或外部资源，保护隐私与网络边界", blockedRemote).
 						FontSize(12).TextColor(p.Text).Grow(1)
-					if ui.Button(c, "加载图片").Disabled(paused).Clicked() {
-						a.setToast("真实远程图片安全网关将在里程碑 3 接入")
+					if ui.Button(c, "加载图片").Disabled(paused || a.remoteImgLoading).Clicked() {
+						a.loadRemoteImagesForCurrent()
 					}
 				})
 			}
@@ -1138,7 +1214,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 						safeName := render.SanitizeFilename(attCopy.Filename)
 						if ui.Button(c.Key("att-"+attCopy.ID), fmt.Sprintf("📎 %s (%s) · 下载", safeName, formatSize(attCopy.Size))).
 							Disabled(paused).Clicked() {
-							a.saveAttachment(attCopy)
+							a.saveRealAttachment(m, attCopy)
 						}
 					}
 				})

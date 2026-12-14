@@ -31,6 +31,7 @@ type State struct {
 	BodyHTMLMode      bool
 	BodyPlainText     string
 	BodyBlockedRemote int
+	BodyRemoteURLs    []string
 	BodyRemoteNotice  string
 	LightPaperBg      bool
 	StatusBanner      string
@@ -204,6 +205,7 @@ func (s *State) clearSelectionAndPending() {
 	s.BodyHTMLMode = false
 	s.BodyPlainText = ""
 	s.BodyBlockedRemote = 0
+	s.BodyRemoteURLs = nil
 	s.BodyRemoteNotice = ""
 }
 
@@ -212,6 +214,7 @@ func (s *State) clearSelectionAndPending() {
 func (s *State) BeginSelectEmail(m *sample.Email) uint64 {
 	s.BodyLoadGen++
 	s.BodyBlockedRemote = 0
+	s.BodyRemoteURLs = nil
 	s.BodyRemoteNotice = ""
 	s.BodyHTMLMode = false
 	s.BodyPlainText = ""

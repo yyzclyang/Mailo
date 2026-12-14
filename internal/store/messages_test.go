@@ -1,0 +1,99 @@
+package store
+
+import (
+	"testing"
+	"time"
+
+	"mailo/internal/netx"
+	"mailo/internal/platform/macos"
+)
+
+func TestMessagesCascadeUIDValidityAndPendingOps(t *testing.T) {
+	dir := t.TempDir()
+	secrets := macos.NewMemorySecretStore()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	acc1, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "a@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw1", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2, _, err := db.AddAccount(AccountRecord{
+		Provider: "163", Email: "b@163.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw2", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.UpsertFolders(acc1.ID, []FolderRecord{{
+		AccountID: acc1.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 100, UnreadCount: 120, UnreadKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertFolders(acc2.ID, []FolderRecord{{
+		AccountID: acc2.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 200, UnreadCount: 5, UnreadKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	id1 := MessageIdentity{AccountID: acc1.ID, FolderName: "INBOX", UIDValidity: 100, UID: 10}
+	id2 := MessageIdentity{AccountID: acc2.ID, FolderName: "INBOX", UIDValidity: 200, UID: 20}
+
+	if err := db.UpsertMessageHeaders([]MessageRecord{
+		{Identity: id1, FromName: "Alice", Subject: "Hello", ReceivedAt: time.Now(), Unread: true},
+		{Identity: id2, FromName: "Bob", Subject: "Keep Me", ReceivedAt: time.Now(), Unread: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.SaveMessageBody(id1, "正文内容", "<p>正文内容</p>", "正文内容", nil, []InlineResourceRecord{
+		{CID: "img1", ContentType: "image/png", Data: []byte("PNGDATA")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue pending read op: unread drops once from 120 -> 119.
+	changed, err := db.QueuePendingFlagOp(id1, true)
+	if err != nil || !changed {
+		t.Fatalf("QueuePendingFlagOp: changed=%v err=%v", changed, err)
+	}
+	f1, _ := db.GetFolder(acc1.ID, "INBOX")
+	if f1.UnreadCount != 119 {
+		t.Fatalf("expected unread 119 after single local read, got %d", f1.UnreadCount)
+	}
+
+	// Header refresh while pending op exists must NOT overwrite local read state!
+	if err := db.UpsertMessageHeaders([]MessageRecord{
+		{Identity: id1, FromName: "Alice", Subject: "Hello", ReceivedAt: time.Now(), Unread: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, inlines, err := db.LoadMessageBody(id1)
+	if err != nil || loaded == nil || loaded.Unread || !loaded.BodyCached || len(inlines) != 1 {
+		t.Fatalf("expected pending local read and cached body preserved: %+v inlines=%d err=%v", loaded, len(inlines), err)
+	}
+
+	// UIDVALIDITY change drops stale messages + pending ops and returns dropped ops.
+	dropped, rebuilt, err := db.HandleUIDValidityChange(acc1.ID, "INBOX", 101)
+	if err != nil || !rebuilt || len(dropped) != 1 || dropped[0].Identity != id1 {
+		t.Fatalf("HandleUIDValidityChange failed: rebuilt=%v dropped=%+v err=%v", rebuilt, dropped, err)
+	}
+	msgsAfter, _ := db.ListMessages(acc1.ID, "INBOX", 50)
+	if len(msgsAfter) != 0 {
+		t.Fatalf("expected folder messages cleared on UIDVALIDITY change, got %d", len(msgsAfter))
+	}
+
+	// Removing acc1 cascades cleanly without affecting acc2!
+	if err := db.DeleteAccount(acc1.ID, secrets); err != nil {
+		t.Fatal(err)
+	}
+	msgs2, _ := db.ListMessages(acc2.ID, "INBOX", 50)
+	if len(msgs2) != 1 || msgs2[0].Subject != "Keep Me" {
+		t.Fatalf("acc2 messages should remain intact after acc1 deletion: %+v", msgs2)
+	}
+}
