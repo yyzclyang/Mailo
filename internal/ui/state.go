@@ -18,6 +18,7 @@ type State struct {
 	SelectedFolder    string
 	SelectedEmailKey  string
 	SearchQuery       string
+	UnreadOnly        bool // Per-folder "全部 / 未读" segmented filter pill
 
 	// Layout preferences (persisted in prefs.json).
 	Prefs store.LayoutPrefs
@@ -85,21 +86,25 @@ func (s *State) CurrentFolder() *sample.Folder {
 	return acc.Inbox()
 }
 
-// VisibleEmails returns emails in the current folder filtered by SearchQuery.
+// VisibleEmails returns emails in the current folder filtered by SearchQuery and UnreadOnly.
 func (s *State) VisibleEmails() []*sample.Email {
 	f := s.CurrentFolder()
 	if f == nil {
 		return nil
 	}
 	q := strings.TrimSpace(strings.ToLower(s.SearchQuery))
-	if q == "" {
+	if q == "" && !s.UnreadOnly {
 		return f.Emails
 	}
 	out := make([]*sample.Email, 0, len(f.Emails))
 	for _, m := range f.Emails {
-		if matchEmail(m, q) {
-			out = append(out, m)
+		if s.UnreadOnly && !m.Unread {
+			continue
 		}
+		if q != "" && !matchEmail(m, q) {
+			continue
+		}
+		out = append(out, m)
 	}
 	return out
 }
@@ -200,6 +205,7 @@ func (s *State) clearSelectionAndPending() {
 	s.SelectedEmailKey = ""
 	s.PendingNew = nil
 	s.SearchQuery = ""
+	s.UnreadOnly = false
 	s.BodyLoading = false
 	s.BodyLoadGen++
 	s.BodyHTMLMode = false

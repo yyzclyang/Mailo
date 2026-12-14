@@ -150,7 +150,7 @@ func (s *RenderSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if host == blankHost && p == "/empty.html" {
 		bg := "#ffffff"
 		if darkMode {
-			bg = "#1d1e21"
+			bg = "#131417"
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:%s;}</style></head><body></body></html>`, bg)
@@ -252,7 +252,7 @@ func NewReader(win *mygo.Window, onLinkOpened func(string), onLinkBlocked func(s
 
 	wv, err := win.NewWebView(mygo.WebViewOptions{
 		URL:             blankURL,
-		BackgroundColor: "light-dark(#ffffff, #1d1e21)",
+		BackgroundColor: "light-dark(#ffffff, #131417)",
 		Page: mygo.PageOptions{
 			Untrusted:    true,
 			DevTools:     mygo.DevToolsDisabled,

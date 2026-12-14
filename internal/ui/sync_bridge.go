@@ -164,7 +164,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 
 	uiFolders := make([]*sample.Folder, 0, len(folders))
 	for _, f := range folders {
-		msgs, _ := a.db.ListMessages(accountID, f.Name, 500)
+		msgs, _ := a.db.ListMessages(accountID, f.Name, 2000)
 		uiEmails := make([]*sample.Email, 0, len(msgs))
 		for _, m := range msgs {
 			uiEmails = append(uiEmails, storeMessageToUI(m))
@@ -175,6 +175,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 			NoSelect:    f.NoSelect,
 			UnreadCount: f.UnreadCount,
 			UnreadKnown: f.UnreadKnown,
+			HasMore:     f.HasMore,
 			Emails:      uiEmails,
 		})
 	}
@@ -233,43 +234,98 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 	}(*accRec, folderName)
 }
 
-// loadOlderPageCurrent fetches the next 20 older emails in the current folder.
-func (a *PrototypeApp) loadOlderPageCurrent() {
+func folderPaginationKey(accountID, folderName string) string {
+	return accountID + "\x00" + folderName
+}
+
+// loadOlderPageCurrent fetches the next page of older emails in the current folder.
+// Returns true if a new fetch was started; guarantees at most one in-flight request at a time
+// and keeps the loading lock held until the updated folder list is loaded into memory.
+func (a *PrototypeApp) loadOlderPageCurrent() bool {
 	if a.db == nil || a.useSampleFallback || a.syncEngine == nil {
-		return
+		return false
 	}
 	a.mu.Lock()
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
-	if acc == nil || folder == nil || !acc.Enabled {
+	if acc == nil || folder == nil || !acc.Enabled || !folder.HasMore {
 		a.mu.Unlock()
-		return
+		return false
 	}
 	accountID, folderName := acc.ID, folder.Name
-	a.mu.Unlock()
-
-	recs, err := a.db.ListAccounts()
-	if err != nil {
-		return
+	key := folderPaginationKey(accountID, folderName)
+	if a.olderLoadingKey != "" {
+		a.mu.Unlock()
+		return false
 	}
-	for _, rec := range recs {
-		if rec.ID == accountID {
-			go func(r store.AccountRecord) {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				n, _, err := a.syncEngine.LoadOlderPage(ctx, r, folderName, msync.DefaultPageSize)
-				if err != nil {
-					a.setToast("加载历史邮件失败：" + err.Error())
-					return
-				}
-				a.loadCachedAccountView(r.ID)
-				if n == 0 {
-					a.setToast("已加载该文件夹全部历史邮件")
-				}
-			}(rec)
+	a.olderLoadingKey = key
+	if a.olderErrorKey == key {
+		a.olderErrorKey = ""
+		a.olderErrorMsg = ""
+	}
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func(accID, fName, fKey string) {
+		finishErr := func(msg string) {
+			a.mu.Lock()
+			if a.olderLoadingKey == fKey {
+				a.olderLoadingKey = ""
+			}
+			a.olderErrorKey = fKey
+			a.olderErrorMsg = msg
+			a.mu.Unlock()
+			a.setToast("加载历史邮件失败：" + msg)
+		}
+
+		recs, err := a.db.ListAccounts()
+		if err != nil {
+			finishErr(err.Error())
 			return
 		}
-	}
+		var target *store.AccountRecord
+		for i := range recs {
+			if recs[i].ID == accID {
+				target = &recs[i]
+				break
+			}
+		}
+		if target == nil {
+			a.mu.Lock()
+			if a.olderLoadingKey == fKey {
+				a.olderLoadingKey = ""
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, hasMore, err := a.syncEngine.LoadOlderPage(ctx, *target, fName, msync.DefaultPageSize)
+		if err != nil {
+			finishErr(err.Error())
+			return
+		}
+
+		// Reload cached emails BEFORE releasing olderLoadingKey, and latch current MaxY
+		// so the immediately following frame (before layout expands MaxY) cannot re-trigger.
+		a.loadCachedAccountView(target.ID)
+
+		a.mu.Lock()
+		if f := a.state.CurrentFolder(); f != nil && a.state.SelectedAccountID == target.ID && f.Name == fName {
+			f.HasMore = hasMore
+		}
+		a.olderSettledMaxY = a.listScroll.MaxY
+		a.olderWaitScrollGrow = true
+		if a.olderLoadingKey == fKey {
+			a.olderLoadingKey = ""
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}(accountID, folderName, key)
+
+	return true
 }
 
 // loadRealBodyAsync loads an email body from SQLite cache or IMAP BODY.PEEK[] and updates the reader.

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
 	"mailo/internal/store"
@@ -139,26 +140,130 @@ func TestPrototypeViewRendersCleanly(t *testing.T) {
 		t.Fatalf("expected non-nil render with selected email and pending banner")
 	}
 
-	// Render with sidebar collapsed + settings modal open (both tabs).
+	// Render with sidebar collapsed + native Settings window (all 4 tabs).
 	app.state.Prefs.SidebarCollapsed = true
-	app.state.SettingsOpen = true
-	app.settings.Tab = "accounts"
-	app.settings.AddOpen = true
-	img3 := mygoui.Render(app.view, 900, 680, 1)
-	if img3 == nil {
-		t.Fatalf("expected non-nil render with accounts settings modal")
+	if img := mygoui.Render(app.view, 900, 680, 1); img == nil {
+		t.Fatalf("expected non-nil render with collapsed sidebar")
+	}
+	for _, tab := range []string{"accounts", "appearance", "network", "cache"} {
+		app.settings.Tab = tab
+		if img := mygoui.Render(app.settingsWindowView, 760, 520, 1); img == nil {
+			t.Fatalf("expected non-nil render for native settings window tab %q", tab)
+		}
 	}
 
-	app.settings.Tab = "network"
-	img4 := mygoui.Render(app.view, 900, 680, 1)
-	if img4 == nil {
-		t.Fatalf("expected non-nil render with network settings modal")
+	// Verify Light / Dark / System mode persistence and cycling.
+	app.SetThemeMode(store.ThemeDark)
+	if loaded, err := ps.Load(); err != nil || loaded.ThemeMode != store.ThemeDark {
+		t.Fatalf("expected persisted dark theme mode, got %+v err=%v", loaded, err)
+	}
+	if next := nextThemeMode(store.ThemeSystem); next != store.ThemeLight {
+		t.Fatalf("expected system->light, got %q", next)
+	}
+	if next := nextThemeMode(store.ThemeLight); next != store.ThemeDark {
+		t.Fatalf("expected light->dark, got %q", next)
+	}
+	if next := nextThemeMode(store.ThemeDark); next != store.ThemeSystem {
+		t.Fatalf("expected dark->system, got %q", next)
+	}
+	app.SetThemeMode(store.ThemeSystem)
+
+	// Render Dark theme with UnreadOnly filter active and pagination status states.
+	app.state.SettingsOpen = false
+	app.state.Prefs.SidebarCollapsed = false
+	app.state.UnreadOnly = true
+	imgDark := mygoui.Render(func(c *mygoui.Context) {
+		c.SetTheme(mygoui.DarkTheme())
+		app.view(c)
+	}, 1280, 800, 1)
+	if imgDark == nil {
+		t.Fatalf("expected non-nil dark theme render")
 	}
 
-	app.settings.Tab = "cache"
-	img5 := mygoui.Render(app.view, 900, 680, 1)
-	if img5 == nil {
-		t.Fatalf("expected non-nil render with cache settings modal")
+	// Verify pagination loading spinner and error retry footer render cleanly.
+	app.state.UnreadOnly = false
+	fKey := folderPaginationKey(app.state.SelectedAccountID, app.state.SelectedFolder)
+	app.olderLoadingKey = fKey
+	if app.loadOlderPageCurrent() {
+		t.Fatalf("expected loadOlderPageCurrent to reject concurrent call while already loading")
+	}
+	if img := mygoui.Render(app.view, 1280, 800, 1); img == nil {
+		t.Fatalf("expected non-nil render with older-page loading indicator")
+	}
+	app.olderLoadingKey = ""
+
+	// Verify post-load scroll-grow latch stays armed while MaxY has not yet grown.
+	settledMaxY := app.listScroll.MaxY
+	app.olderSettledMaxY = settledMaxY
+	app.olderWaitScrollGrow = true
+	app.listScroll.Y = settledMaxY
+	if img := mygoui.Render(app.view, 1280, 800, 1); img == nil {
+		t.Fatalf("expected non-nil render while waiting for scroll growth")
+	}
+	if !app.olderWaitScrollGrow {
+		t.Fatalf("expected olderWaitScrollGrow latch to remain set until MaxY grows (settled=%v cur=%v)", settledMaxY, app.listScroll.MaxY)
+	}
+	app.olderWaitScrollGrow = false
+
+	app.olderErrorKey = fKey
+	app.olderErrorMsg = "网络超时"
+	if img := mygoui.Render(app.view, 1280, 800, 1); img == nil {
+		t.Fatalf("expected non-nil render with older-page error retry bar")
+	}
+	app.olderErrorKey = ""
+	app.olderErrorMsg = ""
+}
+
+func TestUnreadOnlyFilterAndResetOnSwitch(t *testing.T) {
+	st := NewPrototypeState(store.DefaultLayoutPrefs())
+	all := st.VisibleEmails()
+	if len(all) == 0 {
+		t.Fatalf("expected non-empty prototype emails")
+	}
+
+	st.UnreadOnly = true
+	unread := st.VisibleEmails()
+	if len(unread) == 0 || len(unread) >= len(all) {
+		t.Fatalf("expected unread filter to narrow list: unread=%d all=%d", len(unread), len(all))
+	}
+	for _, m := range unread {
+		if !m.Unread {
+			t.Fatalf("expected only unread emails, got read email %q", m.Subject)
+		}
+	}
+
+	// Switching account resets per-folder UnreadOnly filter.
+	if !st.SelectAccountByIndex(1) {
+		t.Fatalf("expected account switch to succeed")
+	}
+	if st.UnreadOnly {
+		t.Fatalf("expected UnreadOnly to reset after switching account")
+	}
+}
+
+func TestSenderAvatarAndTimeFormatting(t *testing.T) {
+	init1, col1 := SenderAvatar("张三", "zhangsan@example.com")
+	init2, col2 := SenderAvatar("张三", "zhangsan@example.com")
+	if init1 != "张" || init1 != init2 || col1 != col2 {
+		t.Fatalf("expected deterministic Chinese avatar, got (%q,%v) vs (%q,%v)", init1, col1, init2, col2)
+	}
+
+	latin, _ := SenderAvatar("alice", "alice@example.com")
+	if latin != "A" {
+		t.Fatalf("expected uppercase Latin initial 'A', got %q", latin)
+	}
+
+	fallback, _ := SenderAvatar("", "bob@example.com")
+	if fallback != "B" {
+		t.Fatalf("expected address fallback initial 'B', got %q", fallback)
+	}
+
+	tm := time.Date(2026, 12, 14, 16, 34, 0, 0, time.FixedZone("CST", 8*3600))
+	if got := formatFullChineseTime(tm); got != "2026年12月14日 周一 16:34" {
+		t.Fatalf("unexpected formatted Chinese time: %q", got)
+	}
+	if got := formatSize(1024 * 1024 * 1024); got != "1.0 GB" {
+		t.Fatalf("unexpected formatted GB size: %q", got)
 	}
 }
 
@@ -178,13 +283,69 @@ func TestProductionEmptyStateAndFourProviderFormsRender(t *testing.T) {
 		t.Fatalf("expected empty-state render to succeed")
 	}
 
-	app.state.SettingsOpen = true
-	app.settings.Tab = "accounts"
-	app.settings.AddOpen = true
-	for _, prov := range []string{"qq", "163", "gmail", "outlook"} {
-		app.settings.AddProvider = prov
+	// Standalone Add Account sheet separated from Settings:
+	app.openAddAccount()
+	if app.state.SettingsOpen || !app.settings.AddOpen || app.settings.AddStep != "email" {
+		t.Fatalf("expected Add Account sheet open at email step independently of Settings")
+	}
+	// Step 1: empty email -> renders cleanly without credential inputs.
+	app.settings.AddEmail = ""
+	if img := mygoui.Render(app.view, 1000, 720, 1); img == nil {
+		t.Fatalf("expected empty add-account sheet render to succeed")
+	}
+	// Help card toggled on Step 1.
+	app.settings.AddHelpOpen = true
+	if img := mygoui.Render(app.view, 1000, 720, 1); img == nil {
+		t.Fatalf("expected add-account help card render to succeed")
+	}
+
+	// In-place provider picker expanded ("从列表中选取。" -> "或 / 选择提供商").
+	app.settings.AddHelpOpen = false
+	app.settings.AddShowProviders = true
+	if img := mygoui.Render(app.view, 1000, 720, 1); img == nil {
+		t.Fatalf("expected expanded provider picker render to succeed")
+	}
+
+	// Step 2: credentials view for all four supported providers.
+	app.settings.AddStep = "credentials"
+	for _, tc := range []struct {
+		email string
+		prov  string
+		mode  string
+	}{
+		{"demo@qq.com", "qq", "direct"},
+		{"demo@163.com", "163", "direct"},
+		{"demo@gmail.com", "gmail", "global"},
+		{"demo@outlook.com", "outlook", "global"},
+	} {
+		app.settings.AddEmail = tc.email
+		app.settings.AddProvider = tc.prov
+		app.settings.AddMode = tc.mode
 		if img := mygoui.Render(app.view, 1000, 720, 1); img == nil {
-			t.Fatalf("expected add-account render for provider %q to succeed", prov)
+			t.Fatalf("expected credentials step render for %q to succeed", tc.prov)
 		}
+	}
+
+	// Verify dynamic Chinese menu bar & per-account Cmd+N items.
+	appEmpty := NewApp(store.NewPrefsStore(dir), db, nil, nil)
+	emptyMenu := appEmpty.buildAppMenuItems()
+	if emptyMenu[2].Label != "编辑" || emptyMenu[4].Label != "窗口" {
+		t.Fatalf("expected Chinese 编辑 and 窗口 menu labels, got %q and %q", emptyMenu[2].Label, emptyMenu[4].Label)
+	}
+	if len(emptyMenu[3].Submenu) != 3 {
+		t.Fatalf("expected 3 mail menu items when no accounts exist, got %d", len(emptyMenu[3].Submenu))
+	}
+
+	protoApp := NewPrototypeApp(store.NewPrefsStore(t.TempDir()))
+	protoMenu := protoApp.buildAppMenuItems()
+	mailItems := protoMenu[3].Submenu
+	if len(mailItems) != 6 { // 3 base items + separator + 2 prototype accounts
+		t.Fatalf("expected 6 mail menu items for 2 accounts, got %d", len(mailItems))
+	}
+	if mailItems[4].Label != "切换到 a@gmail.com" || mailItems[4].Accelerator != "CmdOrCtrl+1" {
+		t.Fatalf("unexpected first account menu item: %q (%q)", mailItems[4].Label, mailItems[4].Accelerator)
+	}
+	if mailItems[5].Label != "切换到 c@qq.com" || mailItems[5].Accelerator != "CmdOrCtrl+2" {
+		t.Fatalf("unexpected second account menu item: %q (%q)", mailItems[5].Label, mailItems[5].Accelerator)
 	}
 }

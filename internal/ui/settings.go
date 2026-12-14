@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"mailo/internal/mail"
 	"mailo/internal/netx"
@@ -15,9 +14,9 @@ import (
 	"mailo/internal/store"
 )
 
-// SettingsUIState holds form state for Settings -> Accounts, Network, and Cache tabs.
+// SettingsUIState holds form state for Settings -> Accounts, Appearance, Network, and Cache tabs.
 type SettingsUIState struct {
-	Tab string // "accounts" | "network" | "cache"
+	Tab string // "accounts" | "appearance" | "network" | "cache"
 
 	// Global proxy form
 	GlobalName        string
@@ -28,10 +27,13 @@ type SettingsUIState struct {
 	GlobalAllowImg    bool
 	GlobalStatus      string
 
-	// Add account form
-	AddOpen       bool
-	AddProvider   string // "qq" | "163" | "gmail" | "outlook"
-	AddEmail      string
+	// Add account sheet (standalone multi-step flow)
+	AddOpen          bool
+	AddStep          string // "email" | "credentials"
+	AddShowProviders bool   // expands in-place "或 / 选择提供商" grouped list under email input
+	AddHelpOpen      bool
+	AddProvider      string // "qq" | "163" | "gmail" | "outlook"
+	AddEmail         string
 	AddPassword   string
 	AddMode       string // "direct" | "global" | "custom" | "system"
 	AddCustomName string
@@ -62,9 +64,9 @@ type SettingsUIState struct {
 
 func newSettingsUIState() SettingsUIState {
 	return SettingsUIState{
-		Tab:         "accounts",
-		AddProvider: "qq",
-		AddMode:     string(netx.ModeDirect),
+		Tab:     "accounts",
+		AddStep: "email",
+		AddMode: string(netx.ModeDirect),
 	}
 }
 
@@ -155,6 +157,7 @@ func (a *PrototypeApp) ReloadAccountsFromDB() {
 	a.mu.Unlock()
 
 	a.refreshTray()
+	a.installAppMenu()
 	a.invalidate()
 }
 
@@ -356,8 +359,15 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 	a.mu.Lock()
 	a.cancelAddTestLocked()
 
-	provider := a.settings.AddProvider
 	email := strings.TrimSpace(a.settings.AddEmail)
+	spec, err := mail.ProviderByID(a.settings.AddProvider)
+	if err != nil {
+		a.settings.AddError = "请选择支持的服务商（QQ / 163 / Gmail / Outlook）"
+		a.mu.Unlock()
+		return
+	}
+	provider := spec.ID
+	a.settings.AddProvider = provider
 	password := a.settings.AddPassword
 	mode := netx.NetworkMode(a.settings.AddMode)
 	customName := strings.TrimSpace(a.settings.AddCustomName)
@@ -369,7 +379,7 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 	a.settings.AddSuccess = ""
 
 	if email == "" || password == "" {
-		a.settings.AddError = "请填写邮箱地址和授权码"
+		a.settings.AddError = "请填写邮箱地址和" + spec.AuthLabel
 		a.mu.Unlock()
 		return
 	}
@@ -505,82 +515,420 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 	}()
 }
 
-func (a *PrototypeApp) settingsModalView(c *ui.Context, p Palette) {
-	ui.Modal(c, &a.state.SettingsOpen, func() {
-		ui.Column(c).Width(540).Gap(12).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, "设置").FontSize(17).Bold().TextColor(p.Text).Grow(1)
-				if ui.Button(c, "账户").Clicked() {
-					a.settings.Tab = "accounts"
-				}
-				if ui.Button(c, "网络").Clicked() {
-					a.settings.Tab = "network"
-					a.loadNetworkFormFromDB()
-				}
-				if ui.Button(c, "缓存").Clicked() {
-					a.settings.Tab = "cache"
-					a.refreshCacheSummary()
+// settingsWindowView renders the native macOS Settings window using the real system
+// traffic-light close button at the top-left and a VibrancySidebar navigation rail.
+func (a *PrototypeApp) settingsWindowView(c *ui.Context) {
+	a.mu.Lock()
+	themeMode := store.NormalizeThemeMode(a.state.Prefs.ThemeMode)
+	a.mu.Unlock()
+	switch themeMode {
+	case store.ThemeLight:
+		c.SetTheme(ui.LightTheme())
+	case store.ThemeDark:
+		c.SetTheme(ui.DarkTheme())
+	}
+	p := PaletteFor(c.Theme())
+
+	if c.Shortcut(0, ui.KeyEscape) {
+		a.closeSettingsWindow()
+		return
+	}
+
+	bar := c.TitleBar()
+	topInset := max(bar.Height, float32(44))
+
+	root := ui.Row(c).Fill().AlignItems(ui.Stretch)
+	if !c.Vibrancy() {
+		root.Background(p.Shell)
+	}
+	root.Children(func() {
+		// Left macOS frosted-glass navigation rail (leaves topInset clear for native traffic lights).
+		ui.Column(c).Width(186).Shrink(0).Children(func() {
+			ui.Box(c).Height(topInset).DragWindow()
+			ui.Column(c).Grow(1).Padding(4, 12, 16, 12).Gap(4).Children(func() {
+				ui.Text(c, "设置").FontSize(16).Bold().TextColor(p.Text).Padding(0, 10, 10, 10).DragWindow()
+				for _, item := range []struct {
+					id    string
+					label string
+					icon  *ui.SVG
+				}{
+					{"accounts", "邮箱账户", svgAccounts},
+					{"appearance", "外观主题", svgContrast},
+					{"network", "网络与代理", svgNetwork},
+					{"cache", "本地缓存", svgCache},
+				} {
+					it := item
+					active := a.settings.Tab == it.id
+					nav := ui.Row(c.Key("snav-"+it.id)).
+						Padding(8, 10).Gap(9).Radius(8).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					fg := p.Text
+					icCol := p.TextMuted
+					if active {
+						nav.Background(p.SidebarActiveBg)
+						fg = p.SidebarActiveText
+						icCol = p.SidebarActiveText
+					} else if nav.Hovered() {
+						nav.Background(p.Hover)
+					}
+					if nav.Clicked() {
+						a.settings.Tab = it.id
+						if it.id == "network" {
+							a.loadNetworkFormFromDB()
+						} else if it.id == "cache" {
+							a.refreshCacheSummary()
+						}
+					}
+					nav.Children(func() {
+						ui.Icon(c, it.icon).FontSize(14).TextColor(icCol).Shrink(0)
+						t := ui.Text(c, it.label).FontSize(13).TextColor(fg)
+						if active {
+							t.Bold()
+						}
+					})
 				}
 			})
-			ui.Divider(c)
+		})
 
-			switch a.settings.Tab {
-			case "network":
-				a.settingsNetworkTab(c, p)
-			case "cache":
-				a.settingsCacheTab(c, p)
-			default:
-				a.settingsAccountsTab(c, p)
-			}
+		ui.Box(c).Width(1).Background(p.Divider).Shrink(0)
 
-			ui.Divider(c)
-			ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
-				if ui.PrimaryButton(c, "完成").Clicked() {
-					a.mu.Lock()
-					a.cancelAddTestLocked()
-					a.state.SettingsOpen = false
-					a.mu.Unlock()
+		// Right spacious content area with draggable top strip.
+		ui.Column(c).Grow(1).MinWidth(0).Background(p.Content).Children(func() {
+			ui.Box(c).Height(22).DragWindow()
+			ui.Scroll(c.Key("settings-body")).Grow(1).MinWidth(0).Padding(0, 26, 24, 26).Children(func() {
+				switch a.settings.Tab {
+				case "appearance":
+					a.settingsAppearanceTab(c, p)
+				case "network":
+					a.settingsNetworkTab(c, p)
+				case "cache":
+					a.settingsCacheTab(c, p)
+				default:
+					a.settingsAccountsTab(c, p)
 				}
 			})
 		})
 	})
 }
 
+func (a *PrototypeApp) settingsAppearanceTab(c *ui.Context, p Palette) {
+	a.mu.Lock()
+	curMode := store.NormalizeThemeMode(a.state.Prefs.ThemeMode)
+	a.mu.Unlock()
+
+	ui.Column(c).Gap(14).Children(func() {
+		ui.Text(c, "外观主题").FontSize(14).Bold().TextColor(p.Text)
+		ui.Text(c, "切换浅色、深色或自动跟随 macOS 系统外观；窗口材质、界面与邮件正文底色会同步更新。").
+			FontSize(12).TextColor(p.TextMuted)
+
+		// Three macOS System Settings-style visual theme cards
+		ui.Row(c).Gap(14).Children(func() {
+			for _, item := range []struct {
+				mode  string
+				label string
+				desc  string
+			}{
+				{store.ThemeSystem, "跟随系统", "自动匹配 macOS 外观"},
+				{store.ThemeLight, "浅色", "通透冰雾与纯白卡片"},
+				{store.ThemeDark, "深色", "深邃玻璃与曜黑阅读"},
+			} {
+				it := item
+				selected := curMode == it.mode
+				borderCol := p.Divider
+				var borderW float32 = 1
+				if selected {
+					borderCol = p.Accent
+					borderW = 2
+				}
+				card := ui.Column(c.Key("theme-card-"+it.mode)).
+					Grow(1).
+					MinWidth(0).
+					Padding(10).
+					Gap(8).
+					Radius(10).
+					Background(p.Surface).
+					Border(borderW, borderCol).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer)
+				if !selected && card.Hovered() {
+					card.Background(p.SurfaceStrong)
+				}
+				if card.Clicked() {
+					a.SetThemeMode(it.mode)
+				}
+				card.Children(func() {
+					// Mini window thumbnail preview (proportional widths so all 3 cards align equally)
+					renderThumbHalf := func(shell, cardBg, lineBg, accent ui.Color, sideW float32) {
+						ui.Row(c).Grow(1).MinWidth(0).Height(56).Background(shell).Padding(6).Gap(4).Children(func() {
+							ui.Column(c).Width(sideW).Gap(4).Shrink(0).Children(func() {
+								ui.Box(c).Height(6).Radius(3).Background(accent)
+								ui.Box(c).Height(5).Radius(2.5).Background(lineBg)
+								ui.Box(c).Height(5).Radius(2.5).Background(lineBg)
+							})
+							ui.Column(c).Grow(1).MinWidth(0).Radius(5).Background(cardBg).Padding(5).Gap(4).Children(func() {
+								ui.Box(c).Height(5).WidthPercent(70).Radius(2.5).Background(lineBg)
+								ui.Box(c).Height(4).WidthPercent(95).Radius(2).Background(lineBg.Alpha(0.55))
+								ui.Box(c).Height(4).WidthPercent(80).Radius(2).Background(lineBg.Alpha(0.4))
+							})
+						})
+					}
+
+					ui.Row(c).WidthPercent(100).Height(56).Radius(7).Clip().Border(1, p.CardBorder).Children(func() {
+						switch it.mode {
+						case store.ThemeLight:
+							renderThumbHalf(LightPalette.Shell, LightPalette.Content, LightPalette.SurfaceStrong, LightPalette.SidebarActiveBg, 22)
+						case store.ThemeDark:
+							renderThumbHalf(DarkPalette.Shell, DarkPalette.Content, DarkPalette.SurfaceStrong, DarkPalette.SidebarActiveBg, 22)
+						default:
+							renderThumbHalf(LightPalette.Shell, LightPalette.Content, LightPalette.SurfaceStrong, LightPalette.SidebarActiveBg, 14)
+							renderThumbHalf(DarkPalette.Shell, DarkPalette.Content, DarkPalette.SurfaceStrong, DarkPalette.SidebarActiveBg, 14)
+						}
+					})
+
+					lbl := ui.Text(c, it.label).FontSize(13).TextColor(p.Text)
+					if selected {
+						lbl.Bold()
+					}
+					ui.Text(c, it.desc).FontSize(11).TextColor(p.TextMuted)
+				})
+			}
+		})
+
+		ui.Row(c).Padding(10, 12).Radius(8).Background(p.Surface).Border(1, p.Divider).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, svgSun).FontSize(14).TextColor(p.TextMuted).Shrink(0)
+			ui.Text(c, "提示：也可随时点击主窗口右上角的主题图标在「跟随系统 / 浅色 / 深色」之间一键切换。").
+				FontSize(11.5).TextColor(p.TextMuted)
+		})
+	})
+}
+
+// pillButton renders a refined rounded action button.
+// variant: "primary" (high-contrast charcoal/off-white) | "secondary" (soft bordered) | "ghost" (frameless) | "danger" (quiet red) | "danger-solid".
+func pillButton(c *ui.Context, key, label, variant string, disabled bool, p Palette) bool {
+	var bg, fg, borderCol ui.Color
+	var borderW float32
+	var h float32 = 28
+	var padX float32 = 12
+	var fs float32 = 12
+
+	switch variant {
+	case "primary":
+		bg = p.SidebarActiveBg
+		fg = p.SidebarActiveText
+		h = 30
+		padX = 14
+		fs = 12.5
+	case "danger-solid":
+		bg = p.Danger
+		fg = ui.RGB(255, 255, 255)
+		h = 30
+		padX = 14
+		fs = 12.5
+	case "secondary":
+		bg = p.Content
+		if p.Dark {
+			bg = p.SurfaceStrong
+		}
+		fg = p.Text
+		borderCol = p.CardBorder
+		borderW = 1
+	case "danger":
+		bg = ui.Transparent
+		fg = p.Danger
+		h = 26
+		padX = 9
+	default: // "ghost"
+		bg = ui.Transparent
+		fg = p.TextMuted
+		h = 26
+		padX = 9
+	}
+
+	if disabled {
+		fg = p.TextSub.Alpha(0.55)
+		if variant == "primary" || variant == "danger-solid" {
+			bg = p.SurfaceStrong
+		}
+	}
+
+	btn := ui.Row(c.Key(key)).
+		Height(h).
+		Padding(0, padX).
+		Radius(7).
+		Background(bg).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Shrink(0)
+	if borderW > 0 {
+		btn.Border(borderW, borderCol)
+	}
+	if !disabled {
+		btn.Cursor(ui.CursorPointer)
+		if btn.Hovered() {
+			switch variant {
+			case "primary":
+				btn.Background(p.SidebarActiveBg.Alpha(0.86))
+			case "danger-solid":
+				btn.Background(p.Danger.Alpha(0.86))
+			case "danger":
+				btn.Background(p.Danger.Alpha(0.11))
+			case "secondary":
+				btn.Background(p.SurfaceStrong)
+			default:
+				btn.Background(p.Hover)
+				fg = p.Text
+			}
+		}
+	}
+	clicked := !disabled && btn.Clicked()
+	btn.Children(func() {
+		t := ui.Text(c, label).FontSize(fs).TextColor(fg)
+		if variant == "primary" || variant == "danger-solid" {
+			t.Bold()
+		}
+	})
+	return clicked
+}
+
+// toggleSwitch renders a compact macOS-style pill toggle switch with an inline label.
+func toggleSwitch(c *ui.Context, key, label string, on bool, p Palette) bool {
+	row := ui.Row(c.Key(key)).Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+	clicked := row.Clicked()
+	row.Children(func() {
+		trackBg := p.SurfaceStrong
+		if on {
+			trackBg = p.Accent
+		}
+		track := ui.Row(c).Width(28).Height(16).Radius(8).Padding(2).Background(trackBg).AlignItems(ui.Center)
+		if on {
+			track.Justify(ui.End)
+		} else {
+			track.Justify(ui.Start)
+		}
+		track.Children(func() {
+			ui.Box(c).Width(12).Height(12).Radius(6).Background(ui.RGB(255, 255, 255)).
+				Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.18))
+		})
+		ui.Text(c, label).FontSize(12).TextColor(p.Text)
+	})
+	return clicked
+}
+
+// iconChip renders a compact 24x24 frameless icon button for card header actions.
+func iconChip(c *ui.Context, key string, icon *ui.SVG, tip string, danger, disabled bool, p Palette) bool {
+	fg := p.TextMuted
+	if danger {
+		fg = p.Danger
+	}
+	if disabled {
+		fg = p.TextSub.Alpha(0.38)
+	}
+	btn := ui.Row(c.Key(key)).
+		Width(24).Height(24).Radius(6).
+		AlignItems(ui.Center).Justify(ui.Center).
+		Tooltip(tip).Shrink(0)
+	if !disabled {
+		btn.Cursor(ui.CursorPointer)
+		if btn.Hovered() {
+			if danger {
+				btn.Background(p.Danger.Alpha(0.11))
+			} else {
+				btn.Background(p.Hover)
+				fg = p.Text
+			}
+		}
+	}
+	clicked := !disabled && btn.Clicked()
+	btn.Children(func() {
+		ui.Icon(c, icon).FontSize(13).TextColor(fg)
+	})
+	return clicked
+}
+
+type segOption struct {
+	id    string
+	label string
+}
+
+// segmentedControl renders a rounded pill segmented switcher (matching the list header's 全部/未读 pill).
+func segmentedControl(c *ui.Context, key string, opts []segOption, current string, p Palette) (string, bool) {
+	segShadow := ui.RGBA(0, 0, 0, 0.06)
+	if p.Dark {
+		segShadow = ui.RGBA(0, 0, 0, 0.24)
+	}
+	chosen := current
+	changed := false
+	ui.Row(c.Key(key)).Padding(3).Radius(9).Background(p.Surface).Border(1, p.Divider).Gap(2).AlignItems(ui.Center).Children(func() {
+		for _, opt := range opts {
+			o := opt
+			active := o.id == current
+			pill := ui.Row(c.Key(key+"-"+o.id)).
+				Padding(4, 11).
+				Radius(6.5).
+				AlignItems(ui.Center).
+				Justify(ui.Center).
+				Cursor(ui.CursorPointer)
+			fg := p.TextMuted
+			if active {
+				pill.Background(p.Content).Shadow(0, 1, 2, 0, segShadow)
+				fg = p.Text
+			} else if pill.Hovered() {
+				fg = p.Text
+			}
+			if pill.Clicked() && !active {
+				chosen = o.id
+				changed = true
+			}
+			pill.Children(func() {
+				t := ui.Text(c, o.label).FontSize(12).TextColor(fg)
+				if active {
+					t.Bold()
+				}
+			})
+		}
+	})
+	return chosen, changed
+}
+
 func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
-	ui.Column(c).Gap(10).Children(func() {
+	ui.Column(c).Gap(12).Children(func() {
 		ui.Text(c, "全局代理").FontSize(14).Bold().TextColor(p.Text)
 		ui.Text(c, "支持 socks5://host:port 或 http://host:port，代理密码仅保存在 macOS 钥匙串。").
 			FontSize(12).TextColor(p.TextMuted)
 
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "名称").Width(64).FontSize(12).TextColor(p.TextMuted)
-			ui.TextInput(c.Key("gp-name"), &a.settings.GlobalName).Grow(1).Placeholder("本地代理")
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "链接").Width(64).FontSize(12).TextColor(p.TextMuted)
-			ui.TextInput(c.Key("gp-url"), &a.settings.GlobalURL).Grow(1).Placeholder("socks5://127.0.0.1:1080")
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "账户").Width(64).FontSize(12).TextColor(p.TextMuted)
-			ui.TextInput(c.Key("gp-user"), &a.settings.GlobalUser).Grow(1).Placeholder("可选")
-		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "密码").Width(64).FontSize(12).TextColor(p.TextMuted)
-			if ui.TextInput(c.Key("gp-pass"), &a.settings.GlobalPass).Grow(1).Placeholder("可选（留空保持不变）").Changed() {
-				a.settings.GlobalPassTouched = true
+		ui.Column(c).Padding(14).Radius(10).Background(p.Surface).Border(1, p.Divider).Gap(10).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "名称").Width(56).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("gp-name"), &a.settings.GlobalName).Grow(1).Placeholder("本地代理")
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "链接").Width(56).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("gp-url"), &a.settings.GlobalURL).Grow(1).Placeholder("socks5://127.0.0.1:1080")
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "账户").Width(56).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("gp-user"), &a.settings.GlobalUser).Grow(1).Placeholder("可选")
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "密码").Width(56).FontSize(12).TextColor(p.TextMuted)
+				if ui.TextInput(c.Key("gp-pass"), &a.settings.GlobalPass).Grow(1).Placeholder("可选（留空保持不变）").Changed() {
+					a.settings.GlobalPassTouched = true
+				}
+			})
+			ui.Box(c).Height(1).Margin(2, 0).Background(p.Divider)
+			if toggleSwitch(c, "gp-allow-img", "允许通过此代理加载远程图片", a.settings.GlobalAllowImg, p) {
+				a.settings.GlobalAllowImg = !a.settings.GlobalAllowImg
 			}
+			ui.Text(c, "代理负责阻止对本机和内网的访问，请仅信任具备此能力的代理；更换代理地址后将重置此授权。").
+				FontSize(11).TextColor(p.TextSub)
 		})
-
-		ui.Checkbox(c.Key("gp-allow-img"), &a.settings.GlobalAllowImg, "允许通过此代理加载远程图片")
-		ui.Text(c, "代理负责阻止对本机和内网的访问，请仅信任具备此能力的代理。更换代理地址后将重置此授权。").
-			FontSize(11).TextColor(p.TextMuted)
 
 		if a.settings.GlobalStatus != "" {
 			ui.Text(c, a.settings.GlobalStatus).FontSize(12).TextColor(p.Accent)
 		}
 
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if a.db != nil && ui.Button(c, "清除全局代理").Clicked() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if a.db != nil && pillButton(c, "gp-clear", "清除全局代理", "danger", false, p) {
 				if err := a.db.DeleteGlobalProxy(a.secrets); err != nil {
 					a.settings.GlobalStatus = "清除失败：" + err.Error()
 				} else {
@@ -588,7 +936,8 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 					a.settings.GlobalStatus = "已清除全局代理"
 				}
 			}
-			if a.db != nil && ui.PrimaryButton(c, "保存全局代理").Clicked() {
+			ui.Spacer(c)
+			if a.db != nil && pillButton(c, "gp-save", "保存全局代理", "primary", false, p) {
 				rec, urlChanged, err := a.db.SaveProxy(store.ProxyRecord{
 					ID:                store.GlobalProxyID,
 					Scope:             "global",
@@ -618,39 +967,25 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 }
 
 func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
-	ui.Column(c).Gap(10).Children(func() {
+	ui.Column(c).Gap(12).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, "邮箱账户").FontSize(14).Bold().TextColor(p.Text).Grow(1)
-			if a.db != nil {
-				addLbl := "＋ 添加邮箱"
-				if a.settings.AddOpen {
-					addLbl = "收起添加表单"
-				}
-				if ui.Button(c, addLbl).Clicked() {
-					a.mu.Lock()
-					a.cancelAddTestLocked()
-					a.settings.AddOpen = !a.settings.AddOpen
-					a.settings.AddError = ""
-					a.mu.Unlock()
-				}
+			if pillButton(c, "acc-add-btn", "＋ 添加账户", "primary", false, p) {
+				a.openAddAccount()
 			}
 		})
 
-		if a.settings.AddOpen {
-			a.addAccountFormView(c, p)
-		}
-
 		if a.settings.ConfirmDeleteID != "" {
-			ui.Column(c).Padding(10).Radius(8).Background(p.BannerBg).Gap(8).Children(func() {
+			ui.Column(c).Padding(12).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(8).Children(func() {
 				ui.Textf(c, "确认移除账户 %s？", a.settings.ConfirmDeleteEmail).FontSize(13).Bold().TextColor(p.Danger)
 				ui.Text(c, "将清除本地缓存及该账户专属凭据，不删除服务器邮件，并保留共享全局代理。").
 					FontSize(12).TextColor(p.TextMuted)
 				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-					if ui.Button(c, "取消").Clicked() {
+					if pillButton(c, "del-cancel", "取消", "secondary", false, p) {
 						a.settings.ConfirmDeleteID = ""
 						a.settings.ConfirmDeleteEmail = ""
 					}
-					if ui.PrimaryButton(c, "确认移除").Clicked() {
+					if pillButton(c, "del-confirm", "确认移除", "danger-solid", false, p) {
 						id := a.settings.ConfirmDeleteID
 						a.settings.ConfirmDeleteID = ""
 						a.settings.ConfirmDeleteEmail = ""
@@ -664,203 +999,67 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 		accounts := append([]*sample.Account(nil), a.state.Accounts...)
 		a.mu.Unlock()
 
-		ui.Scroll(c.Key("settings-acc-list")).Height(260).Children(func() {
-			ui.Column(c).Gap(8).Children(func() {
-				for idx, acc := range accounts {
-					accCopy := acc
-					i := idx
-					ui.Column(c.Key("set-"+accCopy.ID)).Padding(10).Radius(8).Background(p.Sidebar).Gap(6).Children(func() {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, accCopy.Label()).FontSize(13).Bold().TextColor(p.Text).Grow(1).NoWrap().Ellipsis("…")
+		ui.Column(c).Gap(10).Children(func() {
+			for idx, acc := range accounts {
+				accCopy := acc
+				i := idx
+				glyph, badgeCol := ProviderBadge(accCopy.Provider)
+				ui.Column(c.Key("set-"+accCopy.ID)).Padding(13, 14).Radius(10).Background(p.Surface).Border(1, p.Divider).Gap(10).Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Width(22).Height(22).Radius(6).
+							Background(ui.RGB(badgeCol.R, badgeCol.G, badgeCol.B)).
+							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, glyph).FontSize(10.5).Bold().TextColor(ui.RGB(255, 255, 255))
+						})
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Text(c, accCopy.Label()).FontSize(13).Bold().TextColor(p.Text).SingleLine().MinWidth(0)
 							if accCopy.DisplayName != "" {
-								ui.Text(c, accCopy.Email).FontSize(11).TextColor(p.TextMuted)
-							}
-							if ui.Button(c, "重命名").Clicked() {
-								a.settings.RenameAccountID = accCopy.ID
-								a.settings.RenameDraft = accCopy.DisplayName
-							}
-							if ui.Button(c, "上移").Disabled(i == 0).Clicked() {
-								a.reorderAccount(i, i-1)
-							}
-							if ui.Button(c, "下移").Disabled(i == len(accounts)-1).Clicked() {
-								a.reorderAccount(i, i+2)
-							}
-							if a.db != nil && !a.useSampleFallback && ui.Button(c, "移除").Clicked() {
-								a.settings.ConfirmDeleteID = accCopy.ID
-								a.settings.ConfirmDeleteEmail = accCopy.Email
+								ui.Text(c, accCopy.Email).FontSize(11).TextColor(p.TextMuted).SingleLine().MinWidth(0)
 							}
 						})
-
-						if a.settings.RenameAccountID == accCopy.ID {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.TextInput(c.Key("ren-"+accCopy.ID), &a.settings.RenameDraft).
-									Grow(1).Placeholder("留空恢复完整邮箱地址")
-								if ui.PrimaryButton(c, "保存").Clicked() {
-									a.renameAccount(accCopy.ID, a.settings.RenameDraft)
-									a.settings.RenameAccountID = ""
-								}
-								if ui.Button(c, "取消").Clicked() {
-									a.settings.RenameAccountID = ""
-								}
-							})
+						ui.Row(c).Padding(2, 7).Radius(5).Background(p.Content).Border(1, p.Divider).Shrink(0).Children(func() {
+							ui.Text(c, accCopy.NetworkMode).FontSize(10.5).TextColor(p.TextMuted)
+						})
+						if iconChip(c, "ren-btn-"+accCopy.ID, svgEdit, "重命名", false, false, p) {
+							a.settings.RenameAccountID = accCopy.ID
+							a.settings.RenameDraft = accCopy.DisplayName
 						}
-
-						ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
-							enabled := accCopy.Enabled
-							if ui.Checkbox(c.Key("en-"+accCopy.ID), &enabled, "启用账户").Changed() {
-								a.setAccountEnabled(accCopy.ID, enabled)
-							}
-							notify := accCopy.NotifyBadge
-							if ui.Checkbox(c.Key("nt-"+accCopy.ID), &notify, "菜单栏未读提醒").Changed() {
-								a.setAccountNotify(accCopy.ID, notify)
-							}
-							ui.Textf(c, "网络：%s", accCopy.NetworkMode).FontSize(11).TextColor(p.TextMuted)
-						})
+						if iconChip(c, "up-btn-"+accCopy.ID, svgChevronUp, "上移", false, i == 0, p) {
+							a.reorderAccount(i, i-1)
+						}
+						if iconChip(c, "dn-btn-"+accCopy.ID, svgChevronDown, "下移", false, i == len(accounts)-1, p) {
+							a.reorderAccount(i, i+2)
+						}
+						if a.db != nil && !a.useSampleFallback && iconChip(c, "rm-btn-"+accCopy.ID, svgTrash, "移除账户", true, false, p) {
+							a.settings.ConfirmDeleteID = accCopy.ID
+							a.settings.ConfirmDeleteEmail = accCopy.Email
+						}
 					})
-				}
-			})
-		})
-	})
-}
 
-func (a *PrototypeApp) addAccountFormView(c *ui.Context, p Palette) {
-	ui.Column(c).Padding(10).Radius(8).Background(p.Sidebar).Gap(8).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "服务商").Width(64).FontSize(12).TextColor(p.TextMuted)
-			for _, item := range []struct{ id, label string }{
-				{"qq", "QQ 邮箱"},
-				{"163", "163 邮箱"},
-				{"gmail", "Gmail"},
-				{"outlook", "Outlook"},
-			} {
-				it := item
-				btn := ui.Button(c.Key("prov-"+it.id), it.label)
-				if a.settings.AddProvider == it.id {
-					btn.Background(p.Selected)
-				}
-				if btn.Clicked() {
-					a.mu.Lock()
-					a.cancelAddTestLocked()
-					a.settings.AddProvider = it.id
-					a.settings.AddError = ""
-					if spec, err := mail.ProviderByID(it.id); err == nil {
-						a.settings.AddMode = string(spec.DefaultMode)
+					if a.settings.RenameAccountID == accCopy.ID {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.TextInput(c.Key("ren-"+accCopy.ID), &a.settings.RenameDraft).
+								Grow(1).Placeholder("留空恢复完整邮箱地址")
+							if pillButton(c, "ren-save-"+accCopy.ID, "保存", "primary", false, p) {
+								a.renameAccount(accCopy.ID, a.settings.RenameDraft)
+								a.settings.RenameAccountID = ""
+							}
+							if pillButton(c, "ren-cancel-"+accCopy.ID, "取消", "ghost", false, p) {
+								a.settings.RenameAccountID = ""
+							}
+						})
 					}
-					a.mu.Unlock()
-				}
-			}
-		})
 
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "网络模式").Width(64).FontSize(12).TextColor(p.TextMuted)
-			for _, item := range []struct {
-				mode  netx.NetworkMode
-				label string
-			}{
-				{netx.ModeDirect, "直连"},
-				{netx.ModeGlobal, "全局代理"},
-				{netx.ModeCustom, "自定义代理"},
-				{netx.ModeSystem, "跟随系统"},
-			} {
-				it := item
-				btn := ui.Button(c.Key("mode-"+string(it.mode)), it.label)
-				if a.settings.AddMode == string(it.mode) {
-					btn.Background(p.Selected)
-				}
-				if btn.Clicked() {
-					a.settings.AddMode = string(it.mode)
-				}
-			}
-		})
-
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "邮箱地址").Width(64).FontSize(12).TextColor(p.TextMuted)
-			ph := "example@qq.com"
-			switch a.settings.AddProvider {
-			case "163":
-				ph = "example@163.com"
-			case "gmail":
-				ph = "example@gmail.com"
-			case "outlook":
-				ph = "example@outlook.com"
-			}
-			ui.TextInput(c.Key("add-email"), &a.settings.AddEmail).Grow(1).Placeholder(ph)
-		})
-
-		if a.settings.AddProvider == "outlook" {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "客户端 ID").Width(64).FontSize(12).TextColor(p.TextMuted)
-				ui.TextInput(c.Key("add-ms-cid"), &a.settings.AddMSClientID).Grow(1).
-					Placeholder("微软公共客户端 Application ID（或 MAILO_MS_CLIENT_ID）")
-			})
-			if ch := a.settings.AddDeviceCode; ch != nil {
-				ui.Column(c).Padding(10).Radius(6).Background(p.BannerBg).Gap(6).Children(func() {
-					ui.Textf(c, "一次性代码：%s", ch.UserCode).FontSize(15).Bold().TextColor(p.Accent)
-					ui.Textf(c, "请在浏览器打开 %s 输入上方代码完成登录（剩余 %d 秒）",
-						ch.VerificationURI, max(0, int(time.Until(ch.ExpiresAt).Seconds()))).FontSize(11).TextColor(p.Text)
-					ui.Row(c).Gap(8).Children(func() {
-						if ui.Button(c, "复制代码").Clicked() {
-							mygo.Clipboard.WriteText(ch.UserCode)
-							a.setToast("已复制一次性代码")
+					ui.Box(c).Height(1).Background(p.Divider)
+					ui.Row(c).Gap(18).AlignItems(ui.Center).Children(func() {
+						if toggleSwitch(c, "en-"+accCopy.ID, "启用账户", accCopy.Enabled, p) {
+							a.setAccountEnabled(accCopy.ID, !accCopy.Enabled)
 						}
-						if ui.PrimaryButton(c, "打开微软登录页").Clicked() {
-							_ = mygo.Shell.OpenExternal(ch.VerificationURI)
+						if toggleSwitch(c, "nt-"+accCopy.ID, "菜单栏未读提醒", accCopy.NotifyBadge, p) {
+							a.setAccountNotify(accCopy.ID, !accCopy.NotifyBadge)
 						}
 					})
 				})
-			}
-		} else {
-			passLabel := "授权码"
-			passPH := "网页邮箱生成的 IMAP 授权码"
-			if a.settings.AddProvider == "gmail" {
-				passLabel = "专用密码"
-				passPH = "Google 账户应用专用密码（需开启两步验证，勿填普通密码）"
-			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, passLabel).Width(64).FontSize(12).TextColor(p.TextMuted)
-				ui.TextInput(c.Key("add-pass"), &a.settings.AddPassword).Grow(1).Placeholder(passPH)
-			})
-		}
-
-		if a.settings.AddMode == string(netx.ModeCustom) {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "代理链接").Width(64).FontSize(12).TextColor(p.TextMuted)
-				ui.TextInput(c.Key("add-curl"), &a.settings.AddCustomURL).Grow(1).Placeholder("socks5://127.0.0.1:1080")
-			})
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "代理认证").Width(64).FontSize(12).TextColor(p.TextMuted)
-				ui.TextInput(c.Key("add-cuser"), &a.settings.AddCustomUser).Grow(1).Placeholder("账户（可选）")
-				ui.TextInput(c.Key("add-cpass"), &a.settings.AddCustomPass).Grow(1).Placeholder("密码（可选）")
-			})
-		}
-
-		if a.settings.AddError != "" {
-			ui.Text(c, a.settings.AddError).FontSize(12).TextColor(p.Danger)
-		}
-		if a.settings.AddSuccess != "" {
-			ui.Text(c, a.settings.AddSuccess).FontSize(12).TextColor(p.Accent)
-		}
-
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if a.settings.AddTesting {
-				cancelLbl := "取消测试"
-				if a.settings.AddProvider == "outlook" {
-					cancelLbl = "取消授权"
-				}
-				if ui.Button(c, cancelLbl).Clicked() {
-					a.mu.Lock()
-					a.cancelAddTestLocked()
-					a.settings.AddError = "已取消操作"
-					a.mu.Unlock()
-				}
-			} else if a.settings.AddProvider == "outlook" {
-				if ui.PrimaryButton(c, "获取微软设备代码并授权").Clicked() {
-					a.startMicrosoftDeviceAuth()
-				}
-			} else {
-				if ui.PrimaryButton(c, "验证并添加").Clicked() {
-					a.startAddAccountTestAndSave()
-				}
 			}
 		})
 	})
@@ -879,6 +1078,7 @@ func (a *PrototypeApp) renameAccount(id, name string) {
 	}
 	a.mu.Unlock()
 	a.refreshTray()
+	a.installAppMenu()
 	a.invalidate()
 }
 
@@ -942,6 +1142,7 @@ func (a *PrototypeApp) reorderAccount(fromIdx, toIdx int) {
 		_ = a.db.SaveAccountOrder(ids)
 	}
 	a.refreshTray()
+	a.installAppMenu()
 	a.invalidate()
 }
 
@@ -975,45 +1176,57 @@ func (a *PrototypeApp) refreshCacheSummary() {
 
 func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 	sum := a.settings.CacheSummary
+	limitBytes := sum.LimitBytes
+	if limitBytes <= 0 {
+		limitBytes = store.DefaultCacheLimitBytes
+	}
 	ui.Column(c).Gap(10).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, "本地正文缓存").FontSize(14).Bold().TextColor(p.Text).Grow(1)
-			ui.Textf(c, "总占用：%s / 上限 %s", formatSize(sum.TotalBytes), formatSize(sum.LimitBytes)).
+			ui.Textf(c, "总占用：%s / 上限 %s", formatSize(sum.TotalBytes), formatSize(limitBytes)).
 				FontSize(12).TextColor(p.TextMuted)
 		})
 		ui.Text(c, "清理正文缓存会移除正文、内嵌图片和正文搜索索引；保留邮件头、短摘要、已读状态、待提交操作及已保存附件。").
 			FontSize(11).TextColor(p.TextMuted)
 
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "容量上限").Width(64).FontSize(12).TextColor(p.TextMuted)
-			for _, preset := range []struct {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "容量上限").FontSize(12).TextColor(p.TextMuted)
+			presets := []struct {
+				id    string
 				label string
 				bytes int64
 			}{
-				{"256 MB", 256 * 1024 * 1024},
-				{"512 MB", 512 * 1024 * 1024},
-				{"1 GB", 1024 * 1024 * 1024},
-				{"2 GB", 2 * 1024 * 1024 * 1024},
-			} {
-				pr := preset
-				btn := ui.Button(c.Key("lim-"+pr.label), pr.label)
-				if sum.LimitBytes == pr.bytes {
-					btn.Background(p.Selected)
+				{"256m", "256 MB", 256 * 1024 * 1024},
+				{"512m", "512 MB", 512 * 1024 * 1024},
+				{"1g", "1 GB", 1024 * 1024 * 1024},
+				{"2g", "2 GB", 2 * 1024 * 1024 * 1024},
+			}
+			curID := "1g"
+			opts := make([]segOption, 0, len(presets))
+			for _, pr := range presets {
+				opts = append(opts, segOption{id: pr.id, label: pr.label})
+				if limitBytes == pr.bytes {
+					curID = pr.id
 				}
-				if btn.Clicked() && a.db != nil {
-					evicted, err := a.db.SetCacheLimitBytes(pr.bytes)
-					if err != nil {
-						a.settings.CacheStatus = "设置上限失败：" + err.Error()
-					} else {
-						a.refreshCacheSummary()
-						a.settings.CacheStatus = fmt.Sprintf("上限已更新为 %s（已自动淘汰 %d 封最久未访问正文）", pr.label, evicted)
+			}
+			if picked, ok := segmentedControl(c, "cache-limit", opts, curID, p); ok && a.db != nil {
+				for _, pr := range presets {
+					if pr.id == picked {
+						evicted, err := a.db.SetCacheLimitBytes(pr.bytes)
+						if err != nil {
+							a.settings.CacheStatus = "设置上限失败：" + err.Error()
+						} else {
+							a.refreshCacheSummary()
+							a.settings.CacheStatus = fmt.Sprintf("上限已更新为 %s（已自动淘汰 %d 封最久未访问正文）", pr.label, evicted)
+						}
+						break
 					}
 				}
 			}
 		})
 
 		if len(a.settings.ConfirmClearAllPaused) > 0 {
-			ui.Column(c).Padding(10).Radius(8).Background(p.BannerBg).Gap(6).Children(func() {
+			ui.Column(c).Padding(12).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(6).Children(func() {
 				ui.Text(c, "确认清理全部正文缓存？").FontSize(13).Bold().TextColor(p.Danger)
 				var names []string
 				for _, pa := range a.settings.ConfirmClearAllPaused {
@@ -1022,10 +1235,10 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 				ui.Textf(c, "以下已暂停账户将失去离线正文，需重新启用并联网后才能再次获取：%s", strings.Join(names, "、")).
 					FontSize(12).TextColor(p.Text)
 				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-					if ui.Button(c, "取消").Clicked() {
+					if pillButton(c, "clr-cancel", "取消", "secondary", false, p) {
 						a.settings.ConfirmClearAllPaused = nil
 					}
-					if ui.PrimaryButton(c, "确认清理全部").Clicked() {
+					if pillButton(c, "clr-confirm", "确认清理全部", "danger-solid", false, p) {
 						a.settings.ConfirmClearAllPaused = nil
 						if a.db != nil {
 							_ = a.db.ClearAllBodyCaches()
@@ -1037,25 +1250,37 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 			})
 		}
 
-		ui.Scroll(c.Key("cache-acc-list")).Height(180).Children(func() {
-			ui.Column(c).Gap(6).Children(func() {
-				for _, st := range sum.Accounts {
-					stCopy := st
-					ui.Row(c.Key("cacc-"+stCopy.AccountID)).Padding(8, 10).Radius(6).Background(p.Sidebar).AlignItems(ui.Center).Gap(8).Children(func() {
-						label := stCopy.Email
-						if !stCopy.Enabled {
-							label += "（已暂停）"
-						}
-						ui.Text(c, label).FontSize(12).TextColor(p.Text).Grow(1).NoWrap().Ellipsis("…")
-						ui.Textf(c, "%s（%d 封）", formatSize(stCopy.Bytes), stCopy.CachedMsgs).FontSize(11).TextColor(p.TextMuted)
-						if a.db != nil && ui.Button(c, "清理").Disabled(stCopy.CachedMsgs == 0).Clicked() {
-							_ = a.db.ClearAccountBodyCache(stCopy.AccountID)
-							a.refreshCacheSummary()
-							a.settings.CacheStatus = "已清理 " + stCopy.Email + " 的正文缓存"
-						}
-					})
-				}
-			})
+		// Visual cache usage progress bar
+		var pct float32
+		if sum.LimitBytes > 0 {
+			pct = float32(sum.TotalBytes) / float32(sum.LimitBytes)
+			if pct > 1 {
+				pct = 1
+			}
+		}
+		ui.Row(c).Height(6).Radius(3).Background(p.SurfaceStrong).Children(func() {
+			if pct > 0 {
+				ui.Box(c).Height(6).Width(max(6, pct*480)).Radius(3).Background(p.Accent)
+			}
+		})
+
+		ui.Column(c).Gap(6).Children(func() {
+			for _, st := range sum.Accounts {
+				stCopy := st
+				ui.Row(c.Key("cacc-"+stCopy.AccountID)).Padding(9, 12).Radius(8).Background(p.Surface).Border(1, p.Divider).AlignItems(ui.Center).Gap(8).Children(func() {
+					label := stCopy.Email
+					if !stCopy.Enabled {
+						label += "（已暂停）"
+					}
+					ui.Text(c, label).FontSize(12.5).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
+					ui.Textf(c, "%s（%d 封）", formatSize(stCopy.Bytes), stCopy.CachedMsgs).FontSize(11.5).TextColor(p.TextMuted)
+					if a.db != nil && pillButton(c, "cacc-clr-"+stCopy.AccountID, "清理", "ghost", stCopy.CachedMsgs == 0, p) {
+						_ = a.db.ClearAccountBodyCache(stCopy.AccountID)
+						a.refreshCacheSummary()
+						a.settings.CacheStatus = "已清理 " + stCopy.Email + " 的正文缓存"
+					}
+				})
+			}
 		})
 
 		if a.settings.CacheStatus != "" {
@@ -1063,7 +1288,7 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 		}
 
 		ui.Row(c).Justify(ui.End).Children(func() {
-			if a.db != nil && ui.Button(c, "清理全部正文缓存").Clicked() {
+			if a.db != nil && pillButton(c, "clr-all-btn", "清理全部正文缓存", "danger", false, p) {
 				paused, _ := a.db.PausedAccountsWithCachedBodies()
 				if len(paused) > 0 {
 					a.settings.ConfirmClearAllPaused = paused

@@ -10,27 +10,32 @@ import (
 const (
 	DefaultWindowWidth  = 1280
 	DefaultWindowHeight = 800
-	DefaultSidebarWidth = 210
+	DefaultSidebarWidth = 256
 	DefaultListWidth    = 340
 
 	MinWindowWidth  = 720
 	MinWindowHeight = 480
-	MinSidebarWidth = 160
-	MaxSidebarWidth = 360
+	MinSidebarWidth = 200
+	MaxSidebarWidth = 420
 	MinListWidth    = 240
 	MaxListWidth    = 540
+
+	ThemeSystem = "system"
+	ThemeLight  = "light"
+	ThemeDark   = "dark"
 )
 
-// LayoutPrefs stores pure window and pane layout preferences (persisted as JSON,
+// LayoutPrefs stores pure window, pane layout, and appearance preferences (persisted as JSON,
 // independent of the account database).
 type LayoutPrefs struct {
-	WindowX          *int `json:"window_x,omitempty"`
-	WindowY          *int `json:"window_y,omitempty"`
-	WindowWidth      int  `json:"window_width"`
-	WindowHeight     int  `json:"window_height"`
-	SidebarWidth     int  `json:"sidebar_width"`
-	ListWidth        int  `json:"list_width"`
-	SidebarCollapsed bool `json:"sidebar_collapsed"`
+	WindowX          *int   `json:"window_x,omitempty"`
+	WindowY          *int   `json:"window_y,omitempty"`
+	WindowWidth      int    `json:"window_width"`
+	WindowHeight     int    `json:"window_height"`
+	SidebarWidth     int    `json:"sidebar_width"`
+	ListWidth        int    `json:"list_width"`
+	SidebarCollapsed bool   `json:"sidebar_collapsed"`
+	ThemeMode        string `json:"theme_mode,omitempty"` // "system" | "light" | "dark"
 }
 
 // DefaultLayoutPrefs returns the recommended initial dimensions from design 0002.
@@ -41,10 +46,21 @@ func DefaultLayoutPrefs() LayoutPrefs {
 		SidebarWidth:     DefaultSidebarWidth,
 		ListWidth:        DefaultListWidth,
 		SidebarCollapsed: false,
+		ThemeMode:        ThemeSystem,
 	}
 }
 
-// Normalize clamps layout dimensions to safe ranges.
+// NormalizeThemeMode clamps arbitrary strings to "system", "light", or "dark".
+func NormalizeThemeMode(mode string) string {
+	switch mode {
+	case ThemeLight, ThemeDark, ThemeSystem:
+		return mode
+	default:
+		return ThemeSystem
+	}
+}
+
+// Normalize clamps layout dimensions and theme mode to safe ranges.
 func (p *LayoutPrefs) Normalize() {
 	if p.WindowWidth < MinWindowWidth {
 		p.WindowWidth = DefaultWindowWidth
@@ -58,6 +74,7 @@ func (p *LayoutPrefs) Normalize() {
 	if p.ListWidth < MinListWidth || p.ListWidth > MaxListWidth {
 		p.ListWidth = DefaultListWidth
 	}
+	p.ThemeMode = NormalizeThemeMode(p.ThemeMode)
 }
 
 // ConfigDir returns the application configuration directory.

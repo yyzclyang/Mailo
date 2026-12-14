@@ -37,16 +37,25 @@ type PrototypeApp struct {
 	useSampleFallback bool
 	settings          SettingsUIState
 	win               *mygo.Window
+	settingsWin       *mygo.Window
 	tray              *mygo.Tray
 	reader            *webview.Reader
-	quitting          bool
-	darkMode          bool
-	windowActive      bool
+	quitting      bool
+	darkMode      bool
+	windowActive  bool
+	menuInstalled bool
 
 	// Remote image fetch cancellation (revoked on email switch / pause / proxy change).
 	remoteImgCancel  context.CancelFunc
 	remoteImgGen     uint64
 	remoteImgLoading bool
+
+	// Bottom infinite-scroll pagination status (keyed by accountID + "\x00" + folderName).
+	olderLoadingKey     string
+	olderErrorKey       string
+	olderErrorMsg       string
+	olderWaitScrollGrow bool
+	olderSettledMaxY    float32
 
 	// Pane widths & collapse (bound to ui.Split).
 	sidebarWidth float32
@@ -54,11 +63,12 @@ type PrototypeApp struct {
 	autoCompact  bool
 
 	// List & scroll handles.
-	listState    ui.ListState
-	listScroll   ui.ScrollState
-	listSelected int
-	plainScroll  ui.ScrollState
-	searchHandle ui.Handle
+	listState      ui.ListState
+	listScroll     ui.ScrollState
+	listSelected   int
+	plainScroll    ui.ScrollState
+	searchHandle   ui.Handle
+	addEmailHandle ui.Handle
 
 	// 500ms dwell timer for marking read.
 	dwellTimer *time.Timer
@@ -118,13 +128,19 @@ func (a *PrototypeApp) Setup() error {
 
 	mygo.App.SetName("Mailo")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
+	applyMyGoThemeSource(a.state.Prefs.ThemeMode)
 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		a.mu.Lock()
 		a.quitting = true
 		a.cancelDwellLocked()
 		a.cancelRemoteImageFetchLocked()
+		sw := a.settingsWin
+		a.settingsWin = nil
 		a.mu.Unlock()
+		if sw != nil {
+			sw.Close()
+		}
 		if a.scheduler != nil {
 			a.scheduler.FlushBeforeQuit(2 * time.Second)
 			a.scheduler.Stop()
@@ -152,18 +168,25 @@ func (a *PrototypeApp) Setup() error {
 }
 
 func (a *PrototypeApp) onReady() {
+	a.mu.Lock()
+	a.menuInstalled = true
+	a.mu.Unlock()
 	a.installAppMenu()
 	a.setupTray()
 
 	prefs := a.state.Prefs
 	winOpts := mygo.WindowOptions{
-		Title:           "Mailo",
-		Width:           prefs.WindowWidth,
-		Height:          prefs.WindowHeight,
-		MinWidth:        store.MinWindowWidth,
-		MinHeight:       store.MinWindowHeight,
-		BackgroundColor: "light-dark(#ffffff, #1d1e21)",
-		Content:         ui.View(a.view),
+		Title:                "Mailo",
+		Width:                prefs.WindowWidth,
+		Height:               prefs.WindowHeight,
+		MinWidth:             store.MinWindowWidth,
+		MinHeight:            store.MinWindowHeight,
+		TitleBarStyle:        mygo.TitleBarHidden,
+		TrafficLightPosition: &mygo.Point{X: 16, Y: 15},
+		Vibrancy:             mygo.VibrancySidebar,
+		Transparent:          true,
+		BackgroundColor:      "light-dark(#ecf1f4, #211e21)",
+		Content:              ui.View(a.view),
 	}
 	if prefs.WindowX != nil && prefs.WindowY != nil {
 		winOpts.Position = &mygo.Point{X: *prefs.WindowX, Y: *prefs.WindowY}
@@ -244,18 +267,10 @@ func (a *PrototypeApp) HideToMenuBar() {
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 }
 
-func (a *PrototypeApp) installAppMenu() {
-	accountItems := make([]*mygo.MenuItem, 0, 9)
-	for i := 0; i < 9; i++ {
-		idx := i
-		accountItems = append(accountItems, &mygo.MenuItem{
-			Label:       fmt.Sprintf("切换到第 %d 个账户", idx+1),
-			Accelerator: fmt.Sprintf("CmdOrCtrl+%d", idx+1),
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				a.switchAccountByIndex(idx)
-			},
-		})
-	}
+func (a *PrototypeApp) buildAppMenuItems() []*mygo.MenuItem {
+	a.mu.Lock()
+	accounts := append([]*sample.Account(nil), a.state.Accounts...)
+	a.mu.Unlock()
 
 	mailSubmenu := []*mygo.MenuItem{
 		{
@@ -279,21 +294,46 @@ func (a *PrototypeApp) installAppMenu() {
 				a.triggerToggleRead()
 			},
 		},
-		mygo.Separator(),
 	}
-	mailSubmenu = append(mailSubmenu, accountItems...)
 
-	menu := mygo.NewMenu([]*mygo.MenuItem{
+	if len(accounts) > 0 {
+		mailSubmenu = append(mailSubmenu, mygo.Separator())
+		for i, acc := range accounts {
+			idx := i
+			accel := ""
+			if idx < 9 {
+				accel = fmt.Sprintf("CmdOrCtrl+%d", idx+1)
+			}
+			mailSubmenu = append(mailSubmenu, &mygo.MenuItem{
+				Label:       fmt.Sprintf("切换到 %s", acc.Label()),
+				Accelerator: accel,
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					a.ShowMainWindow()
+					a.switchAccountByIndex(idx)
+				},
+			})
+		}
+	}
+
+	return []*mygo.MenuItem{
 		{
 			Label: "Mailo",
 			Submenu: []*mygo.MenuItem{
-				{Role: mygo.RoleAbout},
+				{Label: "关于 Mailo", Role: mygo.RoleAbout},
 				mygo.Separator(),
 				{
 					Label:       "设置…",
 					Accelerator: "CmdOrCtrl+,",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ShowMainWindow()
 						a.openSettings()
+					},
+				},
+				{
+					Label: "添加账户…",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ShowMainWindow()
+						a.openAddAccount()
 					},
 				},
 				mygo.Separator(),
@@ -312,20 +352,50 @@ func (a *PrototypeApp) installAppMenu() {
 				{
 					Label:       "关闭窗口",
 					Accelerator: "CmdOrCtrl+W",
-					Click: func(*mygo.MenuItem, *mygo.Window) {
+					Click: func(_ *mygo.MenuItem, w *mygo.Window) {
+						if a.isSettingsWindow(w) {
+							a.closeSettingsWindow()
+							return
+						}
 						a.HideToMenuBar()
 					},
 				},
 			},
 		},
-		{Role: mygo.RoleEditMenu},
+		{
+			Label: "编辑",
+			Submenu: []*mygo.MenuItem{
+				{Label: "撤销", Role: mygo.RoleUndo},
+				{Label: "重做", Role: mygo.RoleRedo},
+				mygo.Separator(),
+				{Label: "剪切", Role: mygo.RoleCut},
+				{Label: "拷贝", Role: mygo.RoleCopy},
+				{Label: "粘贴", Role: mygo.RolePaste},
+				{Label: "全选", Role: mygo.RoleSelectAll},
+			},
+		},
 		{
 			Label:   "邮件",
 			Submenu: mailSubmenu,
 		},
-		{Role: mygo.RoleWindowMenu},
-	})
-	mygo.App.SetMenu(menu)
+		{
+			Label: "窗口",
+			Submenu: []*mygo.MenuItem{
+				{Label: "最小化", Role: mygo.RoleMinimize},
+				{Label: "缩放", Role: mygo.RoleZoom},
+			},
+		},
+	}
+}
+
+func (a *PrototypeApp) installAppMenu() {
+	a.mu.Lock()
+	ready := a.menuInstalled
+	a.mu.Unlock()
+	if !ready {
+		return
+	}
+	mygo.App.SetMenu(mygo.NewMenu(a.buildAppMenuItems()))
 }
 
 func (a *PrototypeApp) setupTray() {
@@ -380,7 +450,7 @@ func (a *PrototypeApp) refreshTray() {
 				a.mu.Lock()
 				changed := a.state.SelectAccount(accID)
 				if changed {
-					a.listSelected = -1
+					a.resetListScrollLocked()
 					a.cancelDwellLocked()
 				}
 				dark := a.darkMode
@@ -452,11 +522,21 @@ func (a *PrototypeApp) savePrefs() {
 	_ = a.prefsStore.Save(p)
 }
 
+func (a *PrototypeApp) resetListScrollLocked() {
+	a.listSelected = -1
+	a.listScroll.Y = 0
+	a.listScroll.MaxY = 0
+	a.olderErrorKey = ""
+	a.olderErrorMsg = ""
+	a.olderWaitScrollGrow = false
+	a.olderSettledMaxY = 0
+}
+
 func (a *PrototypeApp) switchAccountByIndex(idx int) {
 	a.mu.Lock()
 	changed := a.state.SelectAccountByIndex(idx)
 	if changed {
-		a.listSelected = -1
+		a.resetListScrollLocked()
 		a.cancelDwellLocked()
 	}
 	dark := a.darkMode
@@ -540,8 +620,101 @@ func (a *PrototypeApp) focusSearch() {
 
 func (a *PrototypeApp) openSettings() {
 	a.mu.Lock()
+	a.settings.AddOpen = false
+	a.cancelAddTestLocked()
 	a.state.SettingsOpen = true
+	existing := a.settingsWin
+	hasMain := a.win != nil
 	a.mu.Unlock()
+
+	a.loadNetworkFormFromDB()
+	a.refreshCacheSummary()
+
+	if !hasMain {
+		return
+	}
+	if existing != nil {
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
+		existing.Show()
+		existing.Focus()
+		existing.Invalidate()
+		return
+	}
+
+	sw := mygo.NewWindow(mygo.WindowOptions{
+		Title:                "设置",
+		Width:                760,
+		Height:               520,
+		TitleBarStyle:        mygo.TitleBarHidden,
+		TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
+		DisableResize:        true,
+		DisableMinimize:      true,
+		DisableMaximize:      true,
+		DisableFullScreen:    true,
+		Vibrancy:             mygo.VibrancySidebar,
+		Transparent:          true,
+		BackgroundColor:      "light-dark(#ecf1f4, #211e21)",
+		Content:              ui.View(a.settingsWindowView),
+	})
+	sw.OnClose(func(*mygo.CloseEvent) {
+		a.mu.Lock()
+		if a.settingsWin == sw {
+			a.settingsWin = nil
+		}
+		a.state.SettingsOpen = false
+		a.cancelAddTestLocked()
+		a.mu.Unlock()
+		a.invalidate()
+	})
+
+	a.mu.Lock()
+	a.settingsWin = sw
+	a.mu.Unlock()
+	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
+	sw.Show()
+	sw.Focus()
+}
+
+func (a *PrototypeApp) isSettingsWindow(w *mygo.Window) bool {
+	if w == nil {
+		return false
+	}
+	a.mu.Lock()
+	sw := a.settingsWin
+	a.mu.Unlock()
+	return sw != nil && sw == w
+}
+
+func (a *PrototypeApp) closeSettingsWindow() {
+	a.mu.Lock()
+	sw := a.settingsWin
+	a.settingsWin = nil
+	a.state.SettingsOpen = false
+	a.cancelAddTestLocked()
+	a.mu.Unlock()
+	if sw != nil {
+		sw.Close()
+	}
+	a.invalidate()
+}
+
+func (a *PrototypeApp) openAddAccount() {
+	a.mu.Lock()
+	sw := a.settingsWin
+	a.settingsWin = nil
+	a.state.SettingsOpen = false
+	a.cancelAddTestLocked()
+	a.settings.AddOpen = true
+	a.settings.AddStep = "email"
+	a.settings.AddShowProviders = false
+	a.settings.AddHelpOpen = false
+	a.settings.AddError = ""
+	a.settings.AddSuccess = ""
+	a.mu.Unlock()
+	if sw != nil {
+		sw.Close()
+	}
+	a.ShowMainWindow()
 	a.invalidate()
 }
 
@@ -552,9 +725,53 @@ func (a *PrototypeApp) setToast(msg string) {
 	a.invalidate()
 }
 
+func applyMyGoThemeSource(mode string) {
+	switch store.NormalizeThemeMode(mode) {
+	case store.ThemeLight:
+		mygo.Theme.SetSource(mygo.ThemeLight)
+	case store.ThemeDark:
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	default:
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	}
+}
+
+// SetThemeMode switches Mailo's appearance ("system" | "light" | "dark"), syncs native macOS
+// vibrancy & menus via mygo.Theme.SetSource when the desktop window is active, re-renders the
+// isolated WebView, and persists to prefs.
+func (a *PrototypeApp) SetThemeMode(mode string) {
+	mode = store.NormalizeThemeMode(mode)
+	a.mu.Lock()
+	a.state.Prefs.ThemeMode = mode
+	hasWin := a.win != nil
+	a.mu.Unlock()
+	if hasWin {
+		applyMyGoThemeSource(mode)
+	}
+	a.savePrefs()
+	a.invalidate()
+}
+
+func nextThemeMode(cur string) string {
+	switch store.NormalizeThemeMode(cur) {
+	case store.ThemeSystem:
+		return store.ThemeLight
+	case store.ThemeLight:
+		return store.ThemeDark
+	default:
+		return store.ThemeSystem
+	}
+}
+
 func (a *PrototypeApp) invalidate() {
 	if a.win != nil {
 		a.win.Invalidate()
+	}
+	a.mu.Lock()
+	sw := a.settingsWin
+	a.mu.Unlock()
+	if sw != nil {
+		sw.Invalidate()
 	}
 }
 
@@ -720,6 +937,16 @@ func (a *PrototypeApp) saveAttachment(att sample.Attachment) {
 
 // view renders the full 3-pane Mailo window on each frame.
 func (a *PrototypeApp) view(c *ui.Context) {
+	a.mu.Lock()
+	themeMode := store.NormalizeThemeMode(a.state.Prefs.ThemeMode)
+	a.mu.Unlock()
+	switch themeMode {
+	case store.ThemeLight:
+		c.SetTheme(ui.LightTheme())
+	case store.ThemeDark:
+		c.SetTheme(ui.DarkTheme())
+	}
+
 	p := PaletteFor(c.Theme())
 	a.mu.Lock()
 	themeChanged := a.darkMode != p.Dark
@@ -742,13 +969,15 @@ func (a *PrototypeApp) view(c *ui.Context) {
 		}
 	}
 
-	ui.Column(c).Fill().Background(p.Content).Children(func() {
+	// Root shell: transparent over macOS VibrancySidebar when active, cool frost/warm dark fallback otherwise.
+	root := ui.Column(c).Fill()
+	if !c.Vibrancy() {
+		root.Background(p.Shell)
+	}
+	root.Children(func() {
 		a.toolbarView(c, p)
-		ui.Box(c).Height(1).Background(p.Divider)
 		a.workspaceView(c, p)
 	})
-
-	a.settingsModalView(c, p)
 }
 
 func (a *PrototypeApp) rerenderActiveHTML() {
@@ -768,42 +997,130 @@ func (a *PrototypeApp) rerenderActiveHTML() {
 	}
 }
 
+// iconAction renders a frameless 28x28 monochrome SVG icon button with subtle hover tint.
+func iconAction(c *ui.Context, key string, icon *ui.SVG, tip string, disabled bool, p Palette) bool {
+	fg := p.TextMuted
+	if disabled {
+		fg = p.TextSub.Alpha(0.45)
+	}
+	btn := ui.Row(c.Key(key)).
+		Width(28).Height(28).
+		Radius(7).
+		AlignItems(ui.Center).
+		Justify(ui.Center).
+		Tooltip(tip)
+	if !disabled {
+		btn.Cursor(ui.CursorPointer)
+		if btn.Hovered() {
+			btn.Background(p.Hover)
+			fg = p.Text
+		}
+	}
+	clicked := !disabled && btn.Clicked()
+	btn.Children(func() {
+		ui.Icon(c, icon).FontSize(15).TextColor(fg)
+	})
+	return clicked
+}
+
 func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 	a.mu.Lock()
 	acc := a.state.CurrentAccount()
+	folder := a.state.CurrentFolder()
 	paused := acc != nil && !acc.Enabled
-	collapsed := a.state.Prefs.SidebarCollapsed || a.autoCompact
 	a.mu.Unlock()
 
-	ui.Row(c).Height(52).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.Sidebar).Children(func() {
-		toggleLabel := "收起侧栏"
-		if collapsed {
-			toggleLabel = "展开侧栏"
-		}
-		if ui.Button(c, toggleLabel).Clicked() {
+	bar := c.TitleBar()
+	// Match the exact traffic-light bar height (btnHeight + 2*Y = 44pt) so traffic lights,
+	// sidebar/refresh buttons, centered search pill, and right theme icon share one centerline.
+	barH := bar.Height
+	if barH <= 0 {
+		barH = 44
+	}
+	leftInset := float32(14)
+	if bar.Left > 0 {
+		leftInset = bar.Left + 12
+	}
+	rightInset := max(bar.Right+12, float32(14))
+
+	searchPlaceholder := "搜索当前文件夹…"
+	if folder != nil {
+		searchPlaceholder = fmt.Sprintf("在「%s」中搜索…", folder.DisplayName)
+	}
+
+	pillBg := ui.RGBA(0xFF, 0xFF, 0xFF, 0.72)
+	if p.Dark {
+		pillBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.08)
+	}
+
+	ui.Row(c).
+		Height(barH).
+		Padding(0, rightInset, 0, leftInset).
+		Gap(6).
+		AlignItems(ui.Center).
+		DragWindow().
+		Children(func() {
+			if iconAction(c, "tb-sidebar", svgSidebar, "切换侧栏", false, p) {
+				a.mu.Lock()
+				a.autoCompact = false
+				a.state.Prefs.SidebarCollapsed = !a.state.Prefs.SidebarCollapsed
+				a.mu.Unlock()
+				a.savePrefs()
+			}
+			if iconAction(c, "tb-refresh", svgRefresh, "刷新当前账户 (⌘R)", paused || acc == nil, p) {
+				a.triggerRefreshCurrent()
+			}
+
+			ui.Box(c).Grow(1).Height(barH).DragWindow()
+
+			// Centered pill search input aligned on the exact same vertical centerline.
+			ui.Row(c.Key("search-pill")).
+				Width(380).
+				Height(28).
+				Padding(0, 10).
+				Gap(7).
+				Radius(8).
+				Background(pillBg).
+				Border(1, p.CardBorder).
+				AlignItems(ui.Center).
+				Children(func() {
+					ui.Icon(c, svgSearch).FontSize(13).TextColor(p.TextSub).Shrink(0)
+					ui.TextInputBase(c.Key("search"), &a.state.SearchQuery).
+						Bind(&a.searchHandle).
+						Grow(1).
+						FontSize(12.5).
+						TextColor(p.Text).
+						Placeholder(searchPlaceholder).
+						Label("搜索邮件")
+					if a.state.SearchQuery != "" {
+						if iconAction(c, "tb-clear-search", svgClose, "清除搜索", false, p) {
+							a.state.SearchQuery = ""
+						}
+					} else {
+						ui.Text(c, "⌘F").FontSize(11).TextColor(p.TextSub).Shrink(0)
+					}
+				})
+
+			ui.Box(c).Grow(1).Height(barH).DragWindow()
+
 			a.mu.Lock()
-			a.autoCompact = false
-			a.state.Prefs.SidebarCollapsed = !a.state.Prefs.SidebarCollapsed
+			curTheme := store.NormalizeThemeMode(a.state.Prefs.ThemeMode)
 			a.mu.Unlock()
-			a.savePrefs()
-		}
-
-		if ui.Button(c, "刷新").Disabled(paused || acc == nil).Tooltip("刷新当前账户 (⌘R)").Clicked() {
-			a.triggerRefreshCurrent()
-		}
-
-		ui.Spacer(c)
-
-		ui.TextInput(c.Key("search"), &a.state.SearchQuery).
-			Bind(&a.searchHandle).
-			Width(240).
-			Placeholder("搜索当前文件夹已缓存邮件… (⌘F)").
-			Label("搜索邮件")
-
-		if ui.Button(c, "设置").Tooltip("设置 (⌘,)").Clicked() {
-			a.openSettings()
-		}
-	})
+			themeIcon := svgMonitor
+			themeTip := "外观：跟随系统（点击切换为浅色）"
+			switch curTheme {
+			case store.ThemeLight:
+				themeIcon = svgSun
+				themeTip = "外观：浅色（点击切换为深色）"
+			case store.ThemeDark:
+				themeIcon = svgMoon
+				themeTip = "外观：深色（点击切换为跟随系统）"
+			}
+			if iconAction(c, "tb-theme", themeIcon, themeTip, false, p) {
+				next := nextThemeMode(curTheme)
+				a.SetThemeMode(next)
+			}
+		})
 }
 
 func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
@@ -811,37 +1128,46 @@ func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 	collapsed := a.state.Prefs.SidebarCollapsed || a.autoCompact
 	a.mu.Unlock()
 
-	if collapsed {
-		split := ui.Split(c.Key("split-main-collapsed"), &a.listWidth,
-			func() { a.listPaneView(c, p) },
-			func() { a.readerPaneView(c, p) },
-		).Grow(1).SplitReset(float32(store.DefaultListWidth)).SplitLimits(ui.SplitLimits{
-			FirstMin:  float32(store.MinListWidth),
-			FirstMax:  float32(store.MaxListWidth),
-			SecondMin: 320,
-		})
-		if split.Changed() {
-			a.savePrefs()
+	contentCard := func(leftPadding float32) {
+		shadowCol := ui.RGBA(0, 0, 0, 0.06)
+		if p.Dark {
+			shadowCol = ui.RGBA(0, 0, 0, 0.24)
 		}
+		ui.Row(c.Key("content-card-wrap")).Fill().Padding(0, 10, 10, leftPadding).Children(func() {
+			ui.Row(c.Key("content-card")).
+				Fill().
+				Radius(12).
+				Clip().
+				Background(p.Content).
+				Border(1, p.CardBorder).
+				Shadow(0, 2, 12, 0, shadowCol).
+				Children(func() {
+					inner := ui.Split(c.Key("split-inner"), &a.listWidth,
+						func() { a.listPaneView(c, p) },
+						func() { a.readerPaneView(c, p) },
+					).Fill().SplitReset(float32(store.DefaultListWidth)).SplitLimits(ui.SplitLimits{
+						FirstMin:  float32(store.MinListWidth),
+						FirstMax:  float32(store.MaxListWidth),
+						SecondMin: 340,
+					})
+					if inner.Changed() {
+						a.savePrefs()
+					}
+				})
+		})
+	}
+
+	if collapsed {
+		ui.Row(c).Grow(1).Children(func() {
+			contentCard(10)
+		})
 		return
 	}
 
 	outer := ui.Split(c.Key("split-outer"), &a.sidebarWidth,
 		func() { a.sidebarView(c, p) },
-		func() {
-			inner := ui.Split(c.Key("split-inner"), &a.listWidth,
-				func() { a.listPaneView(c, p) },
-				func() { a.readerPaneView(c, p) },
-			).Fill().SplitReset(float32(store.DefaultListWidth)).SplitLimits(ui.SplitLimits{
-				FirstMin:  float32(store.MinListWidth),
-				FirstMax:  float32(store.MaxListWidth),
-				SecondMin: 320,
-			})
-			if inner.Changed() {
-				a.savePrefs()
-			}
-		},
-	).Grow(1).SplitReset(float32(store.DefaultSidebarWidth)).SplitLimits(ui.SplitLimits{
+		func() { contentCard(0) },
+	).Grow(1).SplitGap(0).SplitReset(float32(store.DefaultSidebarWidth)).SplitLimits(ui.SplitLimits{
 		FirstMin:  float32(store.MinSidebarWidth),
 		FirstMax:  float32(store.MaxSidebarWidth),
 		SecondMin: 560,
@@ -858,171 +1184,202 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 	selFolder := a.state.SelectedFolder
 	a.mu.Unlock()
 
-	ui.Column(c).Fill().Background(p.Sidebar).Padding(10, 8).Gap(4).Children(func() {
-		ui.Row(c).Padding(4, 8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "账户").FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
+	ui.Column(c).Fill().Padding(4, 8, 10, 8).Gap(2).Children(func() {
+		ui.Row(c).Padding(4, 4, 4, 8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "邮箱").FontSize(11.5).TextColor(p.TextMuted).Grow(1)
+			addBtn := ui.Row(c.Key("sb-add-acc")).
+				Width(22).Height(22).Radius(6).
+				AlignItems(ui.Center).Justify(ui.Center).
+				Cursor(ui.CursorPointer).Tooltip("添加邮箱").Shrink(0)
+			addFg := p.TextMuted
+			if addBtn.Hovered() {
+				addBtn.Background(p.Hover)
+				addFg = p.Text
+			}
+			if addBtn.Clicked() {
+				a.openAddAccount()
+			}
+			addBtn.Children(func() {
+				ui.Icon(c, svgPlus).FontSize(13).TextColor(addFg)
+			})
 		})
 
 		if len(accounts) == 0 {
-			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(16).Gap(8).Children(func() {
+			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(16).Gap(10).Children(func() {
+				ui.Icon(c, svgInbox).FontSize(26).TextColor(p.TextSub)
 				ui.Text(c, "暂无邮箱账户").FontSize(13).TextColor(p.TextMuted)
-				if ui.PrimaryButton(c, "＋ 添加邮箱").Clicked() {
-					a.mu.Lock()
-					a.settings.Tab = "accounts"
-					a.settings.AddOpen = true
-					a.state.SettingsOpen = true
-					a.mu.Unlock()
+				if ui.PrimaryButton(c, "添加邮箱").Clicked() {
+					a.openAddAccount()
 				}
 			})
-			return
-		}
-
-		ui.Scroll(c.Key("sidebar-scroll")).Grow(1).Children(func() {
-			ui.Column(c).Gap(2).Children(func() {
-				for idx, acc := range accounts {
-					accCopy := acc
-					accIdx := idx
-					isSelectedInbox := selAccID == accCopy.ID && accCopy.Inbox() != nil && selFolder == accCopy.Inbox().Name
-					rowBg := p.Sidebar
-					if isSelectedInbox {
-						rowBg = p.Selected
-					}
-
-					row := ui.Row(c.Key("acc-"+accCopy.ID)).
-						Padding(6, 8).
-						Gap(6).
-						Radius(6).
-						AlignItems(ui.Center).
-						Background(rowBg).
-						Tooltip(accCopy.Email).
-						Cursor(ui.CursorPointer)
-					if row.Hovered() && !isSelectedInbox {
-						row.Background(p.Hover)
-					}
-
-					// Build account row with expand toggle, provider badge, name, and unread/paused indicator.
-					row.Children(func() {
-						arrow := "▸"
-						if accCopy.Expanded {
-							arrow = "▾"
+		} else {
+			ui.Scroll(c.Key("sidebar-scroll")).Grow(1).Children(func() {
+				ui.Column(c).Gap(2).Children(func() {
+					for _, acc := range accounts {
+						accCopy := acc
+						isActiveAcc := selAccID == accCopy.ID
+						// High-contrast active pill sits on the collapsed account row OR on its active expanded folder (never both).
+						isAccountPill := isActiveAcc && !accCopy.Expanded
+						textCol := p.Text
+						mutedCol := p.TextMuted
+						row := ui.Row(c.Key("acc-"+accCopy.ID)).
+							Padding(6.5, 8).
+							Gap(5).
+							Radius(8).
+							AlignItems(ui.Center).
+							Tooltip(accCopy.Email).
+							Cursor(ui.CursorPointer)
+						if isAccountPill {
+							row.Background(p.SidebarActiveBg)
+							textCol = p.SidebarActiveText
+							mutedCol = p.SidebarActiveText.Alpha(0.72)
+						} else if row.Hovered() {
+							row.Background(p.Hover)
 						}
-						arrowBtn := ui.Button(c.Key("exp-"+accCopy.ID), arrow).Padding(2, 4).FontSize(11)
-						if arrowBtn.Clicked() {
+
+						var expandClicked bool
+						row.Children(func() {
+							chevIcon := svgChevronRight
+							if accCopy.Expanded {
+								chevIcon = svgChevronDown
+							}
+							chev := ui.Row(c.Key("exp-"+accCopy.ID)).
+								Width(14).Height(14).Radius(4).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+							if chev.Hovered() {
+								chev.Background(p.Hover)
+							}
+							if chev.Clicked() {
+								expandClicked = true
+							}
+							chev.Children(func() {
+								ui.Icon(c, chevIcon).FontSize(10.5).TextColor(mutedCol)
+							})
+
+							glyph, col := ProviderBadge(accCopy.Provider)
+							ui.Row(c).Width(16).Height(16).Radius(4.5).
+								Background(ui.RGB(col.R, col.G, col.B)).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+								ui.Text(c, glyph).FontSize(9.5).Bold().TextColor(ui.RGB(255, 255, 255))
+							})
+
+							lbl := ui.Text(c, accCopy.Label()).
+								FontSize(12).
+								TextColor(textCol).
+								SingleLine().
+								MinWidth(0).
+								Grow(1)
+							if isActiveAcc {
+								lbl.Bold()
+							}
+
+							if !accCopy.Enabled {
+								ui.Text(c, "已暂停").FontSize(10.5).TextColor(mutedCol).Shrink(0)
+							} else if inbox := accCopy.Inbox(); inbox != nil && !inbox.UnreadKnown {
+								ui.Text(c, "待同步").FontSize(10.5).TextColor(mutedCol).Shrink(0)
+							} else if accCopy.ConnError != "" {
+								errCol := p.Danger
+								if isAccountPill {
+									errCol = p.SidebarActiveText
+								}
+								ui.Text(c, "延迟").FontSize(10.5).TextColor(errCol).Tooltip(accCopy.ConnError).Shrink(0)
+							} else if inbox := accCopy.Inbox(); inbox != nil && inbox.UnreadCount > 0 {
+								ui.Textf(c, "%d", inbox.UnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
+							}
+						})
+
+						if expandClicked {
 							a.mu.Lock()
 							accCopy.Expanded = !accCopy.Expanded
 							a.mu.Unlock()
+						} else if row.Clicked() {
+							a.mu.Lock()
+							changed := a.state.SelectAccount(accCopy.ID)
+							if changed {
+								a.resetListScrollLocked()
+								a.cancelDwellLocked()
+								a.cancelRemoteImageFetchLocked()
+							}
+							dark := a.darkMode
+							a.mu.Unlock()
+							if changed && a.reader != nil {
+								a.reader.Clear(dark)
+							}
 						}
 
-						glyph, col := ProviderBadge(accCopy.Provider)
-						ui.Row(c).Width(18).Height(18).Radius(4).
-							Background(ui.RGB(col.R, col.G, col.B)).
-							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-							ui.Text(c, glyph).FontSize(10).Bold().TextColor(ui.RGB(255, 255, 255))
-						})
-
-						ui.Text(c, accCopy.Label()).
-							FontSize(13).
-							TextColor(p.Text).
-							NoWrap().
-							Ellipsis("…").
-							Grow(1)
-
-						if !accCopy.Enabled {
-							ui.Text(c, "已暂停").FontSize(11).TextColor(p.TextMuted).Shrink(0)
-						} else if inbox := accCopy.Inbox(); inbox != nil && !inbox.UnreadKnown {
-							ui.Text(c, "待同步").FontSize(11).TextColor(p.TextMuted).Shrink(0)
-						} else if accCopy.ConnError != "" {
-							ui.Text(c, "延迟").FontSize(11).TextColor(p.Danger).Tooltip(accCopy.ConnError).Shrink(0)
-						} else if inbox := accCopy.Inbox(); inbox != nil && inbox.UnreadCount > 0 {
-							ui.Textf(c, "%d", inbox.UnreadCount).FontSize(12).Bold().TextColor(p.Accent).Shrink(0)
-						}
-					})
-
-					if row.Clicked() {
-						a.mu.Lock()
-						changed := a.state.SelectAccount(accCopy.ID)
-						if changed {
-							a.listSelected = -1
-							a.cancelDwellLocked()
-						}
-						dark := a.darkMode
-						a.mu.Unlock()
-						if changed && a.reader != nil {
-							a.reader.Clear(dark)
-						}
-					}
-
-					if accCopy.Expanded {
-						for _, f := range accCopy.Folders {
-							fCopy := f
-							depth := strings.Count(fCopy.Name, "/")
-							indent := float32(32 + depth*12)
-							if fCopy.NoSelect {
-								// Design 0003: \Noselect parent directories (e.g. Gmail [Gmail]) are non-selectable group headers.
-								ui.Row(c.Key("f-ns-"+accCopy.ID+"-"+fCopy.Name)).
-									Padding(4, 8, 4, indent).
+						if accCopy.Expanded {
+							for _, f := range accCopy.Folders {
+								fCopy := f
+								depth := strings.Count(fCopy.Name, "/")
+								indent := float32(24 + depth*12)
+								if fCopy.NoSelect {
+									ui.Row(c.Key("f-ns-"+accCopy.ID+"-"+fCopy.Name)).
+										Padding(4, 10, 3, indent).
+										AlignItems(ui.Center).
+										Children(func() {
+											ui.Text(c, fCopy.DisplayName).FontSize(11).TextColor(p.TextSub).SingleLine().MinWidth(0)
+										})
+									continue
+								}
+								isSelFolder := selAccID == accCopy.ID && selFolder == fCopy.Name
+								fRow := ui.Row(c.Key("f-"+accCopy.ID+"-"+fCopy.Name)).
+									Padding(6, 10, 6, indent).
+									Gap(8).
+									Radius(8).
 									AlignItems(ui.Center).
-									Children(func() {
-										ui.Text(c, fCopy.DisplayName).FontSize(11).Bold().TextColor(p.TextMuted).NoWrap().Ellipsis("…")
-									})
-								continue
-							}
-							isSelFolder := selAccID == accCopy.ID && selFolder == fCopy.Name
-							fBg := p.Sidebar
-							if isSelFolder {
-								fBg = p.Selected
-							}
-							fRow := ui.Row(c.Key("f-"+accCopy.ID+"-"+fCopy.Name)).
-								Padding(5, 8, 5, indent).
-								Gap(6).
-								Radius(6).
-								AlignItems(ui.Center).
-								Background(fBg).
-								Cursor(ui.CursorPointer)
-							if fRow.Hovered() && !isSelFolder {
-								fRow.Background(p.Hover)
-							}
-							if fRow.Clicked() {
-								a.mu.Lock()
-								changed := a.state.SelectFolder(accCopy.ID, fCopy.Name)
-								useSample := a.useSampleFallback
-								if changed {
-									a.listSelected = -1
-									a.cancelDwellLocked()
-									a.cancelRemoteImageFetchLocked()
+									Cursor(ui.CursorPointer)
+								if isSelFolder {
+									fRow.Background(p.SidebarActiveBg)
+								} else if fRow.Hovered() {
+									fRow.Background(p.Hover)
 								}
-								dark := a.darkMode
-								a.mu.Unlock()
-								if changed && a.reader != nil {
-									a.reader.Clear(dark)
+								if fRow.Clicked() {
+									a.mu.Lock()
+									changed := a.state.SelectFolder(accCopy.ID, fCopy.Name)
+									useSample := a.useSampleFallback
+									if changed {
+										a.resetListScrollLocked()
+										a.cancelDwellLocked()
+										a.cancelRemoteImageFetchLocked()
+									}
+									dark := a.darkMode
+									a.mu.Unlock()
+									if changed && a.reader != nil {
+										a.reader.Clear(dark)
+									}
+									if changed && !useSample && accCopy.Enabled && len(fCopy.Emails) == 0 {
+										a.syncAccountManual(accCopy.ID, fCopy.Name)
+									}
 								}
-								if changed && !useSample && accCopy.Enabled && len(fCopy.Emails) == 0 {
-									a.syncAccountManual(accCopy.ID, fCopy.Name)
-								}
+								fRow.Children(func() {
+									icColor := p.TextMuted
+									lblColor := p.Text
+									badgeColor := p.TextMuted
+									if isSelFolder {
+										icColor = p.SidebarActiveText
+										lblColor = p.SidebarActiveText
+										badgeColor = p.SidebarActiveText
+									}
+									ui.Icon(c, folderIcon(fCopy.Name, fCopy.DisplayName)).FontSize(13).TextColor(icColor).Shrink(0)
+									t := ui.Text(c, fCopy.DisplayName).FontSize(12).TextColor(lblColor).SingleLine().MinWidth(0).Grow(1)
+									if isSelFolder {
+										t.Bold()
+									}
+									if fCopy.Name == "INBOX" && accCopy.Enabled && fCopy.UnreadKnown && fCopy.UnreadCount > 0 {
+										b := ui.Textf(c, "%d", fCopy.UnreadCount).FontSize(11.5).TextColor(badgeColor).Shrink(0)
+										if isSelFolder {
+											b.Bold()
+										}
+									}
+								})
 							}
-							fRow.Children(func() {
-								ui.Text(c, fCopy.DisplayName).FontSize(12).TextColor(p.Text).Grow(1).NoWrap().Ellipsis("…")
-								if fCopy.Name == "INBOX" && accCopy.Enabled && fCopy.UnreadKnown && fCopy.UnreadCount > 0 {
-									ui.Textf(c, "%d", fCopy.UnreadCount).FontSize(11).TextColor(p.TextMuted)
-								}
-							})
 						}
 					}
-
-					// Quick reorder helper in prototype (drag-and-drop backed by SQLite in Milestone 2).
-					_ = accIdx
-				}
+				})
 			})
-		})
-
-		ui.Divider(c)
-		if ui.Button(c, "＋ 添加账户").Clicked() {
-			a.mu.Lock()
-			a.settings.Tab = "accounts"
-			a.settings.AddOpen = true
-			a.state.SettingsOpen = true
-			a.mu.Unlock()
 		}
+
+		// Sidebar ends cleanly without bottom Settings button (Settings is accessible via Mailo menu & ⌘,).
 	})
 }
 
@@ -1031,12 +1388,16 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
 	query := strings.TrimSpace(a.state.SearchQuery)
+	unreadOnly := a.state.UnreadOnly
 	useSample := a.useSampleFallback
 	var emails []*sample.Email
 	if !useSample && a.db != nil && acc != nil && folder != nil && query != "" {
 		if found, err := a.db.SearchFolderMessages(acc.ID, folder.Name, query, 200); err == nil {
 			emails = make([]*sample.Email, 0, len(found))
 			for _, m := range found {
+				if unreadOnly && !m.Unread {
+					continue
+				}
 				emails = append(emails, storeMessageToUI(m))
 			}
 		}
@@ -1047,7 +1408,6 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	a.listSelected = a.state.SelectedIndex(emails)
 	a.mu.Unlock()
 
-	// If user scrolled back to the top while pending emails exist, flush them automatically.
 	if pendingCount > 0 && a.listScroll.Y <= 4 {
 		a.mu.Lock()
 		a.state.FlushPendingNew()
@@ -1058,40 +1418,89 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	}
 
 	ui.Column(c).Fill().Background(p.Content).Children(func() {
-		// Folder header
-		ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+		// List header: bold folder title on left + "全部 / 未读" segmented pill on right.
+		ui.Row(c).Height(48).Padding(0, 16).Gap(8).AlignItems(ui.Center).Children(func() {
 			title := "收件箱"
 			if folder != nil {
 				title = folder.DisplayName
 			}
-			ui.Text(c, title).FontSize(14).Bold().TextColor(p.Text).Grow(1)
-			if acc != nil && !acc.Enabled {
-				ui.Text(c, "已暂停 · 仅缓存").FontSize(11).TextColor(p.TextMuted)
-			} else if query != "" {
-				ui.Textf(c, "已缓存匹配 %d 封", len(emails)).FontSize(11).TextColor(p.TextMuted)
-			}
-		})
-		ui.Box(c).Height(1).Background(p.Divider)
+			ui.Text(c, title).FontSize(15).Bold().TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
 
-		// Pending new emails banner (shown only when scrolled down in history).
-		if pendingCount > 0 {
-			banner := ui.Row(c.Key("pending-banner")).
-				Padding(8, 14).
-				Background(p.BannerBg).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				Cursor(ui.CursorPointer)
-			if banner.Clicked() {
-				a.mu.Lock()
-				a.state.FlushPendingNew()
-				a.mu.Unlock()
-				a.listScroll.ScrollTo(0, 0, ui.Smooth)
-				a.listState.ScrollTo(0, ui.Start)
+			if acc != nil && !acc.Enabled {
+				ui.Row(c).Padding(3, 8).Radius(6).Background(p.Surface).Children(func() {
+					ui.Text(c, "已暂停").FontSize(11).TextColor(p.TextMuted)
+				})
 			}
-			banner.Children(func() {
-				ui.Textf(c, "↑ %d 封新邮件", pendingCount).FontSize(12).Bold().TextColor(p.Accent)
+
+			// Segmented All / Unread pill
+			segShadow := ui.RGBA(0, 0, 0, 0.06)
+			if p.Dark {
+				segShadow = ui.RGBA(0, 0, 0, 0.22)
+			}
+			ui.Row(c.Key("filter-pill")).Padding(2).Radius(8).Background(p.Surface).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+				allBtn := ui.Row(c.Key("flt-all")).Padding(3, 9).Radius(6).Cursor(ui.CursorPointer)
+				if !unreadOnly {
+					allBtn.Background(p.Content).Shadow(0, 1, 2, 0, segShadow)
+				}
+				if allBtn.Clicked() {
+					a.mu.Lock()
+					a.state.UnreadOnly = false
+					a.mu.Unlock()
+				}
+				allBtn.Children(func() {
+					col := p.TextMuted
+					if !unreadOnly {
+						col = p.Text
+					}
+					t := ui.Text(c, "全部").FontSize(11.5).TextColor(col)
+					if !unreadOnly {
+						t.Bold()
+					}
+				})
+
+				unrBtn := ui.Row(c.Key("flt-unr")).Padding(3, 9).Radius(6).Cursor(ui.CursorPointer)
+				if unreadOnly {
+					unrBtn.Background(p.Content).Shadow(0, 1, 2, 0, segShadow)
+				}
+				if unrBtn.Clicked() {
+					a.mu.Lock()
+					a.state.UnreadOnly = true
+					a.mu.Unlock()
+				}
+				unrBtn.Children(func() {
+					col := p.TextMuted
+					if unreadOnly {
+						col = p.Text
+					}
+					t := ui.Text(c, "未读").FontSize(11.5).TextColor(col)
+					if unreadOnly {
+						t.Bold()
+					}
+				})
 			})
-			ui.Box(c).Height(1).Background(p.Divider)
+		})
+
+		// Pending new emails pill (shown when browsing history).
+		if pendingCount > 0 {
+			ui.Row(c).Padding(4, 14, 8, 14).Justify(ui.Center).Children(func() {
+				banner := ui.Row(c.Key("pending-banner")).
+					Padding(5, 14).
+					Radius(99).
+					Background(p.BannerBg).
+					Border(1, p.SelectedBorder).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer)
+				if banner.Clicked() {
+					a.mu.Lock()
+					a.state.FlushPendingNew()
+					a.mu.Unlock()
+					a.listScroll.ScrollTo(0, 0, ui.Smooth)
+					a.listState.ScrollTo(0, ui.Start)
+				}
+				banner.Children(func() {
+					ui.Textf(c, "↑ %d 封新邮件", pendingCount).FontSize(12).Bold().TextColor(p.Accent)
+				})
+			})
 		}
 
 		if len(emails) == 0 {
@@ -1099,6 +1508,8 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 				if query != "" {
 					ui.Text(c, "未在已缓存邮件中找到匹配结果").FontSize(13).TextColor(p.Text)
 					ui.Text(c, "更早的历史邮件可能尚未加载").FontSize(12).TextColor(p.TextMuted)
+				} else if unreadOnly {
+					ui.Text(c, "当前文件夹暂无未读邮件").FontSize(13).TextColor(p.TextMuted)
 				} else {
 					ui.Text(c, "此文件夹暂无邮件").FontSize(13).TextColor(p.TextMuted)
 				}
@@ -1107,6 +1518,8 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 		}
 
 		a.listState.Selected = &a.listSelected
+		a.listState.SelectionColor = p.Content
+		a.listState.SelectionTextColor = p.Text
 		a.listState.Key = func(i int) any {
 			if i >= 0 && i < len(emails) {
 				return emails[i].Key.String()
@@ -1120,55 +1533,87 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 			return ""
 		}
 
+		// Suppress ui.List's built-in full-bleed row hover/selection highlight so only
+		// our inset floating rounded card paints hover & selection (no nested double shade).
+		listTheme := *c.Theme()
+		listTheme.Background = p.Content
+		listTheme.SurfaceHover = ui.Transparent
+		listTheme.SurfacePressed = ui.Transparent
+
 		prevSelected := a.listSelected
-		listEl := ui.List(c.Key("email-list"), &a.listState, len(emails)).
-			TrackScroll(&a.listScroll).
-			Grow(1).
-			Rows(func(r ui.ListRow) {
-				m := emails[r.Index]
-				bg := p.Content
-				if r.Selected() {
-					bg = p.Selected
-				} else if r.Hovered() {
-					bg = p.Hover
-				}
+		var listChanged bool
+		ui.Themed(c.Key("email-list-theme"), &listTheme).Grow(1).Background(p.Content).Children(func() {
+			listEl := ui.List(c.Key("email-list"), &a.listState, len(emails)).
+				TrackScroll(&a.listScroll).
+				Grow(1).
+				Rows(func(r ui.ListRow) {
+					m := emails[r.Index]
+					a.mu.Lock()
+					isUnread := m.Unread
+					a.mu.Unlock()
+					initial, avColor := SenderAvatar(m.FromName, m.FromAddr)
 
-				ui.Column(r.Context).
-					Padding(10, 14).
-					Gap(3).
-					MinHeight(78).
-					Background(bg).
-					Children(func() {
-						// Row 1: unread dot + sender + attachment + time
-						ui.Row(r.Context).Gap(6).AlignItems(ui.Center).Children(func() {
-							if m.Unread {
-								ui.Box(r.Context).Width(7).Height(7).Radius(4).Background(p.Accent).Shrink(0)
-							}
-							sender := ui.Text(r.Context, m.FromName).FontSize(13).TextColor(p.Text).NoWrap().Ellipsis("…").Grow(1)
-							if m.Unread {
-								sender.Bold()
-							}
-							if m.HasAttachments {
-								ui.Text(r.Context, "📎").FontSize(11).TextColor(p.TextMuted).Shrink(0)
-							}
-							ui.Text(r.Context, formatShortTime(m.ReceivedAt)).FontSize(11).TextColor(p.TextMuted).Shrink(0)
+					ui.Row(r.Context).WidthPercent(100).Padding(2, 8).Children(func() {
+						card := ui.Row(r.Context).
+							Grow(1).
+							MinWidth(0).
+							Padding(10, 12, 10, 8).
+							Gap(10).
+							Radius(10).
+							AlignItems(ui.Center)
+						if r.Selected() {
+							card.Background(p.Selected).Border(1, p.SelectedBorder)
+						} else if r.Hovered() {
+							card.Background(p.Hover)
+						}
+
+						card.Children(func() {
+							// Unread indicator dot + circular 34x34 sender avatar.
+							ui.Row(r.Context).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+								dot := ui.Box(r.Context).Width(6).Height(6).Radius(3)
+								if isUnread {
+									dot.Background(p.Accent)
+								}
+								ui.Row(r.Context).
+									Width(34).Height(34).Radius(17).
+									Background(avColor).
+									AlignItems(ui.Center).Justify(ui.Center).
+									Children(func() {
+										ui.Text(r.Context, initial).FontSize(13.5).Bold().TextColor(ui.RGB(255, 255, 255))
+									})
+							})
+
+							// 3-line text stack: Sender + Time / Subject + Paperclip / Snippet
+							ui.Column(r.Context).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(r.Context).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+									sender := ui.Text(r.Context, m.FromName).FontSize(13).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
+									if isUnread {
+										sender.Bold()
+									}
+									ui.Text(r.Context, formatShortTime(m.ReceivedAt)).FontSize(11).TextColor(p.TextSub).Shrink(0)
+								})
+
+								ui.Row(r.Context).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
+									subj := ui.Text(r.Context, m.Subject).FontSize(12.5).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
+									if isUnread {
+										subj.Bold()
+									}
+									if m.HasAttachments {
+										ui.Icon(r.Context, svgPaperclip).FontSize(12).TextColor(p.TextSub).Shrink(0)
+									}
+								})
+
+								if m.Snippet != "" {
+									ui.Text(r.Context, m.Snippet).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0)
+								}
+							})
 						})
-
-						// Row 2: subject
-						subj := ui.Text(r.Context, m.Subject).FontSize(13).TextColor(p.Text).NoWrap().Ellipsis("…")
-						if m.Unread {
-							subj.Bold()
-						}
-
-						// Row 3: snippet (omitted when unavailable per design 0004)
-						if m.Snippet != "" {
-							ui.Text(r.Context, m.Snippet).FontSize(12).TextColor(p.TextMuted).NoWrap().Ellipsis("…")
-						}
 					})
-				ui.Box(r.Context).Height(1).Background(p.Divider)
-			})
+				})
+			listChanged = listEl.Changed()
+		})
 
-		if listEl.Changed() || a.listSelected != prevSelected {
+		if listChanged || a.listSelected != prevSelected {
 			if a.listSelected >= 0 && a.listSelected < len(emails) {
 				a.selectEmail(emails[a.listSelected])
 			} else {
@@ -1176,13 +1621,87 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 			}
 		}
 
-		if !a.useSampleFallback && acc != nil && acc.Enabled {
-			ui.Box(c).Height(1).Background(p.Divider)
-			ui.Row(c).Padding(6, 12).Justify(ui.Center).Children(func() {
-				if ui.Button(c, "加载更早邮件").Clicked() {
-					a.loadOlderPageCurrent()
+		// Auto-load next page when scrolled near bottom, with explicit status indicator.
+		if acc != nil && folder != nil && query == "" {
+			fKey := folderPaginationKey(acc.ID, folder.Name)
+			curY := a.listScroll.Y
+			curMaxY := a.listScroll.MaxY
+
+			a.mu.Lock()
+			if a.olderWaitScrollGrow && a.olderLoadingKey == "" {
+				// Release the post-load latch only after layout reflects the newly appended rows
+				// (MaxY grew) or the user explicitly scrolled back up away from the bottom.
+				if curMaxY > a.olderSettledMaxY+20 || (curMaxY > 0 && curY < curMaxY-160) {
+					a.olderWaitScrollGrow = false
 				}
-			})
+			}
+			isLoadingOlder := a.olderLoadingKey == fKey
+			waitGrow := a.olderWaitScrollGrow
+			olderErr := ""
+			if a.olderErrorKey == fKey {
+				olderErr = a.olderErrorMsg
+			}
+			hasMore := folder.HasMore
+			a.mu.Unlock()
+
+			nearBottom := curMaxY > 0 && curY > 0 && curY >= curMaxY-80
+			if !a.useSampleFallback && acc.Enabled && !unreadOnly && hasMore && !isLoadingOlder && !waitGrow && olderErr == "" && nearBottom {
+				if a.loadOlderPageCurrent() {
+					isLoadingOlder = true
+				}
+			}
+
+			atFooterZone := curMaxY == 0 || curY >= curMaxY-80
+			if isLoadingOlder {
+				ui.Row(c.Key("older-loading")).Height(34).Padding(0, 12).Gap(7).
+					AlignItems(ui.Center).Justify(ui.Center).Background(p.Content).Children(func() {
+					ui.Spinner(c).Size(13, 13)
+					ui.Text(c, "正在加载更早邮件…").FontSize(11.5).TextColor(p.TextMuted)
+				})
+			} else if olderErr != "" {
+				ui.Row(c.Key("older-error")).Height(34).Padding(0, 12).
+					AlignItems(ui.Center).Justify(ui.Center).Background(p.Content).Children(func() {
+					retry := ui.Row(c.Key("older-retry")).Padding(4, 10).Radius(6).Cursor(ui.CursorPointer).Tooltip(olderErr)
+					if retry.Hovered() {
+						retry.Background(p.Hover)
+					}
+					if retry.Clicked() {
+						a.mu.Lock()
+						a.olderErrorKey = ""
+						a.olderErrorMsg = ""
+						a.olderWaitScrollGrow = false
+						a.mu.Unlock()
+						a.loadOlderPageCurrent()
+					}
+					retry.Children(func() {
+						ui.Text(c, "加载更早邮件失败，点击重试").FontSize(11.5).TextColor(p.Danger)
+					})
+				})
+			} else if !a.useSampleFallback && atFooterZone {
+				if hasMore && acc.Enabled {
+					ui.Row(c.Key("older-more-hint")).Height(32).Padding(0, 12).
+						AlignItems(ui.Center).Justify(ui.Center).Background(p.Content).Children(func() {
+						more := ui.Row(c.Key("load-more")).Padding(3, 10).Radius(6).Cursor(ui.CursorPointer)
+						if more.Hovered() {
+							more.Background(p.Hover)
+						}
+						if more.Clicked() {
+							a.mu.Lock()
+							a.olderWaitScrollGrow = false
+							a.mu.Unlock()
+							a.loadOlderPageCurrent()
+						}
+						more.Children(func() {
+							ui.Text(c, "继续下滑加载更早邮件").FontSize(11.5).TextColor(p.TextSub)
+						})
+					})
+				} else if !hasMore && len(emails) > 0 {
+					ui.Row(c.Key("older-done")).Height(30).Padding(0, 12).
+						AlignItems(ui.Center).Justify(ui.Center).Background(p.Content).Children(func() {
+						ui.Text(c, "已加载全部邮件").FontSize(11.5).TextColor(p.TextSub)
+					})
+				}
+			}
 		}
 	})
 }
@@ -1191,6 +1710,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 	a.mu.Lock()
 	acc := a.state.CurrentAccount()
 	m := a.state.SelectedEmail()
+	mUnread := m != nil && m.Unread
 	loading := a.state.BodyLoading
 	htmlMode := a.state.BodyHTMLMode
 	plainText := a.state.BodyPlainText
@@ -1201,48 +1721,80 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 
 	ui.Column(c).Fill().Background(p.Content).Children(func() {
 		if m == nil {
-			ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(6).Children(func() {
+			ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
+				ui.Icon(c, svgMailOpen).FontSize(34).TextColor(p.TextSub.Alpha(0.6))
 				ui.Text(c, "选择一封邮件开始阅读").FontSize(14).TextColor(p.TextMuted)
-				ui.Text(c, "支持 ↑ / ↓ 切换，空格翻页，⌘F 搜索").FontSize(12).TextColor(p.TextMuted)
+				ui.Text(c, "↑ / ↓ 切换邮件 · 空格翻页 · ⌘F 搜索").FontSize(12).TextColor(p.TextSub)
 			})
 			return
 		}
 
-		// Fixed native email header
-		ui.Column(c).Padding(16, 22, 12, 22).Gap(6).Background(p.Content).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, m.Subject).FontSize(17).Bold().TextColor(p.Text).Grow(1)
-				readLabel := "标为未读"
-				if m.Unread {
-					readLabel = "标为已读"
+		// Dedicated top icon action bar (separate from subject headline).
+		ui.Row(c).Height(42).Padding(0, 16).Gap(4).AlignItems(ui.Center).Children(func() {
+			readIcon := svgMailClosed
+			readTip := "标为未读 (⌘⇧U)"
+			if mUnread {
+				readIcon = svgMailOpen
+				readTip = "标为已读 (⌘⇧U)"
+			}
+			if iconAction(c, "rd-toggle-read", readIcon, readTip, paused, p) {
+				a.triggerToggleRead()
+			}
+
+			if htmlMode && p.Dark {
+				bgIcon := svgSun
+				bgTip := "切换为浅色正文底"
+				if lightPaper {
+					bgIcon = svgMoon
+					bgTip = "跟随深色正文底"
 				}
-				if ui.Button(c, readLabel).Disabled(paused).Tooltip("切换已读状态 (⌘⇧U)").Clicked() {
-					a.triggerToggleRead()
+				if iconAction(c, "rd-toggle-bg", bgIcon, bgTip, false, p) {
+					a.mu.Lock()
+					a.state.LightPaperBg = !a.state.LightPaperBg
+					a.mu.Unlock()
+					a.rerenderActiveHTML()
 				}
-				if htmlMode && p.Dark {
-					bgLabel := "浅色正文底"
-					if lightPaper {
-						bgLabel = "跟随深色底"
-					}
-					if ui.Button(c, bgLabel).Clicked() {
-						a.mu.Lock()
-						a.state.LightPaperBg = !a.state.LightPaperBg
-						a.mu.Unlock()
-						a.rerenderActiveHTML()
-					}
-				}
+			}
+
+			ui.Spacer(c)
+
+			if iconAction(c, "rd-close", svgClose, "关闭当前阅读", false, p) {
+				a.listSelected = -1
+				a.selectEmail(nil)
+			}
+		})
+		ui.Box(c).Height(1).Background(p.Divider)
+
+		// Spacious reading header: full-width subject + sender avatar row.
+		initial, avColor := SenderAvatar(m.FromName, m.FromAddr)
+		ui.Column(c).Padding(20, 26, 14, 26).Gap(14).Background(p.Content).Children(func() {
+			ui.Text(c, m.Subject).FontSize(19).Bold().TextColor(p.Text)
+
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).
+					Width(36).Height(36).Radius(18).
+					Background(avColor).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					Children(func() {
+						ui.Text(c, initial).FontSize(14).Bold().TextColor(ui.RGB(255, 255, 255))
+					})
+
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Row(c).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, m.FromName).FontSize(13).Bold().TextColor(p.Text).Shrink(0)
+						ui.Textf(c, "<%s>", m.FromAddr).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0).Grow(1)
+					})
+					ui.Textf(c, "收件人：%s", m.To).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0)
+				})
+
+				ui.Text(c, formatFullChineseTime(m.ReceivedAt)).FontSize(12).TextColor(p.TextSub).Shrink(0)
 			})
 
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Textf(c, "%s <%s>", m.FromName, m.FromAddr).FontSize(13).Bold().TextColor(p.Text).Grow(1)
-				ui.Text(c, m.ReceivedAt.Format("2006-01-02 15:04")).FontSize(12).TextColor(p.TextMuted)
-			})
-			ui.Textf(c, "收件人：%s", m.To).FontSize(12).TextColor(p.TextMuted)
-
-			// Remote image blocked banner
+			// Remote image blocked pill banner
 			if htmlMode && blockedRemote > 0 {
-				ui.Row(c).Padding(8, 12).Radius(6).Background(p.BannerBg).Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "已阻止 %d 处远程图片或外部资源，保护隐私与网络边界", blockedRemote).
+				ui.Row(c).Padding(8, 12).Radius(8).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, svgImageOff).FontSize(14).TextColor(p.Accent).Shrink(0)
+					ui.Textf(c, "已阻止 %d 处远程图片，保护隐私与网络边界", blockedRemote).
 						FontSize(12).TextColor(p.Text).Grow(1)
 					if ui.Button(c, "加载图片").Disabled(paused || a.remoteImgLoading).Clicked() {
 						a.loadRemoteImagesForCurrent()
@@ -1250,22 +1802,37 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 				})
 			}
 
-			// Attachments bar
+			// Sleek attachment pill chips
 			if len(m.Attachments) > 0 {
-				ui.Row(c).Gap(8).Padding(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 					for _, att := range m.Attachments {
 						attCopy := att
 						safeName := render.SanitizeFilename(attCopy.Filename)
-						if ui.Button(c.Key("att-"+attCopy.ID), fmt.Sprintf("📎 %s (%s) · 下载", safeName, formatSize(attCopy.Size))).
-							Disabled(paused).Clicked() {
-							a.saveRealAttachment(m, attCopy)
+						chip := ui.Row(c.Key("att-"+attCopy.ID)).
+							Padding(6, 10).
+							Gap(6).
+							Radius(8).
+							Background(p.Surface).
+							Border(1, p.Divider).
+							AlignItems(ui.Center)
+						if !paused {
+							chip.Cursor(ui.CursorPointer)
+							if chip.Hovered() {
+								chip.Background(p.SurfaceStrong)
+							}
+							if chip.Clicked() {
+								a.saveRealAttachment(m, attCopy)
+							}
 						}
+						chip.Children(func() {
+							ui.Icon(c, svgPaperclip).FontSize(12.5).TextColor(p.TextMuted).Shrink(0)
+							ui.Text(c, safeName).FontSize(12).TextColor(p.Text)
+							ui.Text(c, formatSize(attCopy.Size)).FontSize(11).TextColor(p.TextSub)
+						})
 					}
 				})
 			}
 		})
-
-		ui.Box(c).Height(1).Background(p.Divider)
 
 		// Independent scrolling body container
 		if loading {
@@ -1276,9 +1843,9 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 		}
 
 		if paused && !m.BodyCached {
-			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(8).Children(func() {
+			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
 				ui.Text(c, "账户已暂停，启用后可加载正文").FontSize(14).TextColor(p.Text)
-				if ui.PrimaryButton(c, "打开设置启用账户").Clicked() {
+				if ui.PrimaryButton(c, "前往设置启用账户").Clicked() {
 					a.openSettings()
 				}
 			})
@@ -1290,10 +1857,17 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 			return
 		}
 
-		ui.Scroll(c.Key("plain-body")).Focusable().TrackScroll(&a.plainScroll).Grow(1).Padding(18, 24).Children(func() {
+		ui.Scroll(c.Key("plain-body")).Focusable().TrackScroll(&a.plainScroll).Grow(1).Padding(12, 26, 28, 26).Children(func() {
 			ui.Text(c, plainText).FontSize(14).TextColor(p.Text).Selectable()
 		})
 	})
+}
+
+var chineseWeekdays = [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+
+func formatFullChineseTime(t time.Time) string {
+	return fmt.Sprintf("%d年%d月%d日 %s %02d:%02d",
+		t.Year(), int(t.Month()), t.Day(), chineseWeekdays[t.Weekday()], t.Hour(), t.Minute())
 }
 
 func formatShortTime(t time.Time) string {
@@ -1309,6 +1883,8 @@ func formatShortTime(t time.Time) string {
 
 func formatSize(n int64) string {
 	switch {
+	case n >= 1024*1024*1024:
+		return fmt.Sprintf("%.1f GB", float64(n)/(1024*1024*1024))
 	case n >= 1024*1024:
 		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
 	case n >= 1024:

@@ -59,6 +59,7 @@ type Folder struct {
 	NoSelect    bool
 	UnreadCount int
 	UnreadKnown bool
+	HasMore     bool
 	Emails      []*Email
 }
 
