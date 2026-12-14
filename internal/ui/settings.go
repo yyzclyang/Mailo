@@ -360,9 +360,14 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 	a.cancelAddTestLocked()
 
 	email := strings.TrimSpace(a.settings.AddEmail)
-	spec, err := mail.ProviderByID(a.settings.AddProvider)
-	if err != nil {
-		a.settings.AddError = "请选择支持的服务商（QQ / 163 / Gmail / Outlook）"
+	spec, ok := mail.DetectProviderFromEmail(email)
+	if !ok && a.settings.AddProvider != "" {
+		if fallback, err := mail.ProviderByID(a.settings.AddProvider); err == nil {
+			spec, ok = fallback, true
+		}
+	}
+	if !ok {
+		a.settings.AddError = "请输入支持的邮箱地址（QQ / Foxmail、163、Gmail、Outlook）"
 		a.mu.Unlock()
 		return
 	}

@@ -978,6 +978,8 @@ func (a *PrototypeApp) view(c *ui.Context) {
 		a.toolbarView(c, p)
 		a.workspaceView(c, p)
 	})
+
+	a.addAccountModalView(c, p)
 }
 
 func (a *PrototypeApp) rerenderActiveHTML() {

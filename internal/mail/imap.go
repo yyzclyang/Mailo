@@ -73,6 +73,33 @@ func ProviderByID(provider string) (ProviderSpec, error) {
 	return spec, nil
 }
 
+// DetectProviderFromEmail infers a supported ProviderSpec from the email address domain.
+// Returns (spec, true) only when the email has both a non-empty local part and a supported domain.
+func DetectProviderFromEmail(email string) (ProviderSpec, bool) {
+	email = strings.TrimSpace(strings.ToLower(email))
+	at := strings.LastIndexByte(email, '@')
+	if at <= 0 || at >= len(email)-1 {
+		return ProviderSpec{}, false
+	}
+	local := strings.TrimSpace(email[:at])
+	domain := strings.TrimSpace(email[at+1:])
+	if local == "" || domain == "" || strings.ContainsAny(email, " \t\r\n") {
+		return ProviderSpec{}, false
+	}
+	switch domain {
+	case "qq.com", "foxmail.com", "vip.qq.com":
+		return Providers["qq"], true
+	case "163.com", "vip.163.com":
+		return Providers["163"], true
+	case "gmail.com", "googlemail.com":
+		return Providers["gmail"], true
+	case "outlook.com", "hotmail.com", "live.com", "msn.com", "outlook.cn":
+		return Providers["outlook"], true
+	default:
+		return ProviderSpec{}, false
+	}
+}
+
 // ConnectOptions configures an IMAP dial and optional test overrides.
 type ConnectOptions struct {
 	HostOverride string      // optional override for local integration tests

@@ -180,3 +180,31 @@ func startMockTLSIMAPServer(t *testing.T, wantUser, wantPass string, requireID b
 
 	return ln.Addr().String(), pool, &sawID
 }
+
+func TestDetectProviderFromEmail(t *testing.T) {
+	cases := []struct {
+		email  string
+		wantID string
+		wantOK bool
+	}{
+		{"", "", false},
+		{"no-at-sign", "", false},
+		{"@qq.com", "", false},
+		{"user@", "", false},
+		{"user@qq.com", "qq", true},
+		{"USER@FOXMAIL.COM", "qq", true},
+		{"user@163.com", "163", true},
+		{"user@gmail.com", "gmail", true},
+		{"user@googlemail.com", "gmail", true},
+		{"user@outlook.com", "outlook", true},
+		{"user@hotmail.com", "outlook", true},
+		{"user@live.com", "outlook", true},
+		{"user@company.example", "", false},
+	}
+	for _, tc := range cases {
+		spec, ok := DetectProviderFromEmail(tc.email)
+		if ok != tc.wantOK || (ok && spec.ID != tc.wantID) {
+			t.Fatalf("DetectProviderFromEmail(%q) = (%q, %v), want (%q, %v)", tc.email, spec.ID, ok, tc.wantID, tc.wantOK)
+		}
+	}
+}
