@@ -3,6 +3,10 @@ BUNDLE_ID := com.mailo.desktop
 BIN_DIR := dist
 APP_BUNDLE := $(BIN_DIR)/$(APP_NAME).app
 ICONSET_DIR := $(BIN_DIR)/AppIcon.iconset
+# Prefer a persistent local Code Signing identity (e.g. "Mailo Local Dev" or Apple Development)
+# so macOS Keychain "Always Allow" survives rebuilds; fall back to ad-hoc ("-") when unavailable.
+SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Mailo Local Dev|Apple Development|Developer ID Application/{print $$2; exit}')
+EFFECTIVE_SIGN := $(if $(strip $(SIGN_IDENTITY)),$(SIGN_IDENTITY),-)
 
 .PHONY: test build run app verify-bundle clean
 
@@ -38,7 +42,7 @@ app: build
 		'  <key>LSMinimumSystemVersion</key><string>13.0</string>' \
 		'</dict>' \
 		'</plist>' > $(APP_BUNDLE)/Contents/Info.plist
-	codesign --force --deep --sign - $(APP_BUNDLE)
+	codesign --force --deep --sign "$(EFFECTIVE_SIGN)" $(APP_BUNDLE)
 
 verify-bundle: app
 	test -f $(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)

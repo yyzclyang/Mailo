@@ -94,15 +94,19 @@ import "C"
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 )
 
 const defaultKeychainService = "com.mailo.desktop"
 
 // KeychainStore persists sensitive credentials in the macOS Keychain via Security.framework
-// (never passing secrets through command-line arguments).
+// (never passing secrets through command-line arguments). Successfully read/written secrets
+// are cached in process memory to avoid repeated Keychain prompts within the same session.
 type KeychainStore struct {
 	service string
+	mu      sync.RWMutex
+	cache   map[string]string
 }
 
 // NewKeychainStore creates a KeychainStore scoped to the given service name.
@@ -110,7 +114,10 @@ func NewKeychainStore(service string) *KeychainStore {
 	if service == "" {
 		service = defaultKeychainService
 	}
-	return &KeychainStore{service: service}
+	return &KeychainStore{
+		service: service,
+		cache:   make(map[string]string),
+	}
 }
 
 func (k *KeychainStore) Set(account, secret string) error {
@@ -125,10 +132,20 @@ func (k *KeychainStore) Set(account, secret string) error {
 	if status != C.errSecSuccess {
 		return fmt.Errorf("keychain set failed (OSStatus=%d)", int(status))
 	}
+	k.mu.Lock()
+	k.cache[account] = secret
+	k.mu.Unlock()
 	return nil
 }
 
 func (k *KeychainStore) Get(account string) (string, error) {
+	k.mu.RLock()
+	if cached, ok := k.cache[account]; ok {
+		k.mu.RUnlock()
+		return cached, nil
+	}
+	k.mu.RUnlock()
+
 	cSvc := C.CString(k.service)
 	defer C.free(unsafe.Pointer(cSvc))
 	cAcc := C.CString(account)
@@ -146,7 +163,11 @@ func (k *KeychainStore) Get(account string) (string, error) {
 	if status != C.errSecSuccess {
 		return "", fmt.Errorf("keychain get failed (OSStatus=%d)", int(status))
 	}
-	return C.GoStringN(outBuf, outLen), nil
+	val := C.GoStringN(outBuf, outLen)
+	k.mu.Lock()
+	k.cache[account] = val
+	k.mu.Unlock()
+	return val, nil
 }
 
 func (k *KeychainStore) Delete(account string) error {
@@ -156,6 +177,9 @@ func (k *KeychainStore) Delete(account string) error {
 	defer C.free(unsafe.Pointer(cAcc))
 
 	status := C.mailoKeychainDelete(cSvc, cAcc)
+	k.mu.Lock()
+	delete(k.cache, account)
+	k.mu.Unlock()
 	if status != C.errSecSuccess && status != C.errSecItemNotFound {
 		return fmt.Errorf("keychain delete failed (OSStatus=%d)", int(status))
 	}
