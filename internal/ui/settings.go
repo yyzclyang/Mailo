@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"mailo/internal/mail"
 	"mailo/internal/netx"
@@ -14,9 +15,9 @@ import (
 	"mailo/internal/store"
 )
 
-// SettingsUIState holds form state for the Settings -> Network and Settings -> Accounts tabs.
+// SettingsUIState holds form state for Settings -> Accounts, Network, and Cache tabs.
 type SettingsUIState struct {
-	Tab string // "accounts" | "network"
+	Tab string // "accounts" | "network" | "cache"
 
 	// Global proxy form
 	GlobalName        string
@@ -37,6 +38,8 @@ type SettingsUIState struct {
 	AddCustomURL  string
 	AddCustomUser string
 	AddCustomPass string
+	AddMSClientID string
+	AddDeviceCode *mail.DeviceCodeChallenge
 	AddTesting    bool
 	AddTestGen    uint64
 	AddCancel     context.CancelFunc
@@ -161,7 +164,187 @@ func (a *PrototypeApp) cancelAddTestLocked() {
 		a.settings.AddCancel = nil
 	}
 	a.settings.AddTesting = false
+	a.settings.AddDeviceCode = nil
 	a.settings.AddTestGen++
+}
+
+func (a *PrototypeApp) startMicrosoftDeviceAuth() {
+	if a.db == nil {
+		a.setToast("当前为纯内存原型模式，未挂载数据库")
+		return
+	}
+
+	a.mu.Lock()
+	a.cancelAddTestLocked()
+	email := strings.TrimSpace(a.settings.AddEmail)
+	mode := netx.NetworkMode(a.settings.AddMode)
+	clientID := strings.TrimSpace(a.settings.AddMSClientID)
+	customName := strings.TrimSpace(a.settings.AddCustomName)
+	customURL := strings.TrimSpace(a.settings.AddCustomURL)
+	customUser := strings.TrimSpace(a.settings.AddCustomUser)
+	customPass := a.settings.AddCustomPass
+	a.settings.AddError = ""
+	a.settings.AddSuccess = ""
+
+	if email == "" {
+		a.settings.AddError = "请填写微软邮箱地址（Outlook / Hotmail）"
+		a.mu.Unlock()
+		return
+	}
+	if existingID, dup, err := a.db.FindDuplicateAccount("outlook", email); err == nil && dup {
+		a.settings.AddError = "该邮箱账户已添加，已定位到现有账户"
+		a.state.SelectAccount(existingID)
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+
+	policy, err := a.buildPendingPolicyLocked(mode, customName, customURL, customUser, customPass)
+	if err != nil {
+		a.settings.AddError = err.Error()
+		a.mu.Unlock()
+		return
+	}
+
+	cfg := mail.MicrosoftOAuthConfig{ClientID: clientID}
+	if cfg.EffectiveClientID() == "" {
+		a.settings.AddError = "请填写微软公共客户端 ID（或设置环境变量 MAILO_MS_CLIENT_ID）"
+		a.mu.Unlock()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	a.settings.AddTesting = true
+	a.settings.AddCancel = cancel
+	gen := a.settings.AddTestGen
+	a.mu.Unlock()
+
+	go func() {
+		defer cancel()
+		ch, err := mail.StartDeviceCodeFlow(ctx, a.dialer, policy, cfg)
+		a.mu.Lock()
+		if a.settings.AddTestGen != gen {
+			a.mu.Unlock()
+			return
+		}
+		if err != nil {
+			a.settings.AddTesting = false
+			a.settings.AddCancel = nil
+			a.settings.AddError = err.Error()
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.settings.AddDeviceCode = ch
+		a.mu.Unlock()
+		a.invalidate()
+
+		tok, err := mail.PollDeviceCodeToken(ctx, a.dialer, policy, cfg, ch)
+		a.mu.Lock()
+		if a.settings.AddTestGen != gen {
+			a.mu.Unlock()
+			return
+		}
+		a.settings.AddTesting = false
+		a.settings.AddCancel = nil
+		a.settings.AddDeviceCode = nil
+		if err != nil {
+			a.settings.AddError = err.Error()
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
+		// Persist custom proxy if needed, save account, store refresh token in Keychain & access token in memory.
+		customProxyID := ""
+		if mode == netx.ModeCustom {
+			if customName == "" {
+				customName = "自定义代理"
+			}
+			cp, _, pErr := a.db.SaveProxy(store.ProxyRecord{
+				Scope:    "custom",
+				Name:     customName,
+				URL:      customURL,
+				Username: customUser,
+			}, customPass, true, a.secrets)
+			if pErr != nil {
+				a.settings.AddError = "保存自定义代理失败：" + pErr.Error()
+				a.mu.Unlock()
+				a.invalidate()
+				return
+			}
+			customProxyID = cp.ID
+		}
+
+		accRec, dupID, saveErr := a.db.AddAccount(store.AccountRecord{
+			Provider:      "outlook",
+			Email:         email,
+			Enabled:       true,
+			NotifyBadge:   true,
+			NetworkMode:   mode,
+			CustomProxyID: customProxyID,
+		}, "", a.secrets)
+		if saveErr != nil {
+			if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
+				a.settings.AddError = "该邮箱账户已存在，已定位到现有账户"
+				a.state.SelectAccount(dupID)
+			} else {
+				a.settings.AddError = "保存账户失败：" + saveErr.Error()
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+
+		if a.oauthMgr != nil {
+			a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, cfg)
+			_ = a.oauthMgr.SetInitialTokens(accRec.ID, *tok)
+		}
+		a.useSampleFallback = false
+		a.settings.AddOpen = false
+		a.settings.AddEmail = ""
+		a.settings.AddSuccess = fmt.Sprintf("已授权并添加微软账户 %s", accRec.Email)
+		a.mu.Unlock()
+
+		a.ReloadAccountsFromDB()
+		if a.scheduler != nil {
+			_ = a.scheduler.Reconcile()
+		}
+		a.setToast("微软账户已授权并开始同步：" + accRec.Email)
+	}()
+}
+
+func (a *PrototypeApp) buildPendingPolicyLocked(mode netx.NetworkMode, customName, customURL, customUser, customPass string) (netx.Policy, error) {
+	policy := netx.Policy{Mode: mode}
+	switch mode {
+	case netx.ModeGlobal:
+		cfg, err := a.db.LoadProxyConfig(store.GlobalProxyID, a.secrets)
+		if err != nil {
+			return policy, errors.New("读取全局代理配置失败：" + err.Error())
+		}
+		if cfg == nil {
+			return policy, errors.New("尚未配置全局代理，请先在「网络」中配置或改选其他模式")
+		}
+		policy.Proxy = cfg
+	case netx.ModeCustom:
+		if customName == "" {
+			customName = "自定义代理"
+		}
+		scheme, host, port, err := netx.ParseProxyURL(customURL)
+		if err != nil {
+			return policy, err
+		}
+		policy.Proxy = &netx.ProxyConfig{
+			Name:     customName,
+			RawURL:   customURL,
+			Scheme:   scheme,
+			Host:     host,
+			Port:     port,
+			Username: customUser,
+			Password: customPass,
+		}
+	}
+	return policy, nil
 }
 
 func (a *PrototypeApp) startAddAccountTestAndSave() {
@@ -547,6 +730,8 @@ func (a *PrototypeApp) addAccountFormView(c *ui.Context, p Palette) {
 			for _, item := range []struct{ id, label string }{
 				{"qq", "QQ 邮箱"},
 				{"163", "163 邮箱"},
+				{"gmail", "Gmail"},
+				{"outlook", "Outlook"},
 			} {
 				it := item
 				btn := ui.Button(c.Key("prov-"+it.id), it.label)
@@ -554,10 +739,14 @@ func (a *PrototypeApp) addAccountFormView(c *ui.Context, p Palette) {
 					btn.Background(p.Selected)
 				}
 				if btn.Clicked() {
+					a.mu.Lock()
+					a.cancelAddTestLocked()
 					a.settings.AddProvider = it.id
+					a.settings.AddError = ""
 					if spec, err := mail.ProviderByID(it.id); err == nil {
 						a.settings.AddMode = string(spec.DefaultMode)
 					}
+					a.mu.Unlock()
 				}
 			}
 		})
@@ -586,12 +775,52 @@ func (a *PrototypeApp) addAccountFormView(c *ui.Context, p Palette) {
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "邮箱地址").Width(64).FontSize(12).TextColor(p.TextMuted)
-			ui.TextInput(c.Key("add-email"), &a.settings.AddEmail).Grow(1).Placeholder("example@qq.com")
+			ph := "example@qq.com"
+			switch a.settings.AddProvider {
+			case "163":
+				ph = "example@163.com"
+			case "gmail":
+				ph = "example@gmail.com"
+			case "outlook":
+				ph = "example@outlook.com"
+			}
+			ui.TextInput(c.Key("add-email"), &a.settings.AddEmail).Grow(1).Placeholder(ph)
 		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "授权码").Width(64).FontSize(12).TextColor(p.TextMuted)
-			ui.TextInput(c.Key("add-pass"), &a.settings.AddPassword).Grow(1).Placeholder("网页邮箱生成的 IMAP 授权码")
-		})
+
+		if a.settings.AddProvider == "outlook" {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "客户端 ID").Width(64).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("add-ms-cid"), &a.settings.AddMSClientID).Grow(1).
+					Placeholder("微软公共客户端 Application ID（或 MAILO_MS_CLIENT_ID）")
+			})
+			if ch := a.settings.AddDeviceCode; ch != nil {
+				ui.Column(c).Padding(10).Radius(6).Background(p.BannerBg).Gap(6).Children(func() {
+					ui.Textf(c, "一次性代码：%s", ch.UserCode).FontSize(15).Bold().TextColor(p.Accent)
+					ui.Textf(c, "请在浏览器打开 %s 输入上方代码完成登录（剩余 %d 秒）",
+						ch.VerificationURI, max(0, int(time.Until(ch.ExpiresAt).Seconds()))).FontSize(11).TextColor(p.Text)
+					ui.Row(c).Gap(8).Children(func() {
+						if ui.Button(c, "复制代码").Clicked() {
+							mygo.Clipboard.WriteText(ch.UserCode)
+							a.setToast("已复制一次性代码")
+						}
+						if ui.PrimaryButton(c, "打开微软登录页").Clicked() {
+							_ = mygo.Shell.OpenExternal(ch.VerificationURI)
+						}
+					})
+				})
+			}
+		} else {
+			passLabel := "授权码"
+			passPH := "网页邮箱生成的 IMAP 授权码"
+			if a.settings.AddProvider == "gmail" {
+				passLabel = "专用密码"
+				passPH = "Google 账户应用专用密码（需开启两步验证，勿填普通密码）"
+			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, passLabel).Width(64).FontSize(12).TextColor(p.TextMuted)
+				ui.TextInput(c.Key("add-pass"), &a.settings.AddPassword).Grow(1).Placeholder(passPH)
+			})
+		}
 
 		if a.settings.AddMode == string(netx.ModeCustom) {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -614,11 +843,19 @@ func (a *PrototypeApp) addAccountFormView(c *ui.Context, p Palette) {
 
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			if a.settings.AddTesting {
-				if ui.Button(c, "取消测试").Clicked() {
+				cancelLbl := "取消测试"
+				if a.settings.AddProvider == "outlook" {
+					cancelLbl = "取消授权"
+				}
+				if ui.Button(c, cancelLbl).Clicked() {
 					a.mu.Lock()
 					a.cancelAddTestLocked()
-					a.settings.AddError = "已取消连接测试"
+					a.settings.AddError = "已取消操作"
 					a.mu.Unlock()
+				}
+			} else if a.settings.AddProvider == "outlook" {
+				if ui.PrimaryButton(c, "获取微软设备代码并授权").Clicked() {
+					a.startMicrosoftDeviceAuth()
 				}
 			} else {
 				if ui.PrimaryButton(c, "验证并添加").Clicked() {
@@ -663,6 +900,9 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 	a.mu.Unlock()
 	if a.scheduler != nil && !a.useSampleFallback {
 		if !enabled {
+			if a.oauthMgr != nil {
+				a.oauthMgr.ClearMemoryToken(id)
+			}
 			go a.scheduler.StopAccount(id)
 		} else {
 			go func() { _ = a.scheduler.Reconcile() }()
@@ -713,6 +953,9 @@ func (a *PrototypeApp) deleteAccount(id string) {
 
 	if a.scheduler != nil && !a.useSampleFallback {
 		a.scheduler.StopAccount(id)
+	}
+	if a.oauthMgr != nil {
+		a.oauthMgr.ClearMemoryToken(id)
 	}
 	if a.db != nil && !a.useSampleFallback {
 		_ = a.db.DeleteAccount(id, a.secrets)

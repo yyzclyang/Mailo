@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"mailo/internal/mail"
 	"mailo/internal/render"
 	"mailo/internal/sample"
 	"mailo/internal/store"
@@ -16,10 +17,20 @@ import (
 	"mailo/internal/webview"
 )
 
-// attachSyncEngine binds the sync engine, background scheduler, and remote image fetcher.
+// attachSyncEngine binds the sync engine, OAuth manager, background scheduler, and remote image fetcher.
 func (a *PrototypeApp) initSyncComponents() {
+	if a.oauthMgr == nil {
+		a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, mail.MicrosoftOAuthConfig{})
+	}
 	if a.db != nil && a.syncEngine == nil {
 		a.syncEngine = msync.NewEngine(a.db, a.secrets, a.dialer)
+		a.syncEngine.OAuthTokenFunc = func(ctx context.Context, acc store.AccountRecord) (string, error) {
+			pol, err := a.db.EffectivePolicy(acc, a.secrets)
+			if err != nil {
+				return "", err
+			}
+			return a.oauthMgr.AccessToken(ctx, acc.ID, pol)
+		}
 		a.scheduler = msync.NewScheduler(a.syncEngine, a.db, a.handleBackgroundSyncEvent)
 	}
 	if a.imgFetcher == nil {

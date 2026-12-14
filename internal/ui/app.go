@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"mailo/internal/mail"
 	"mailo/internal/netx"
 	"mailo/internal/platform/macos"
 	"mailo/internal/render"
@@ -29,6 +30,7 @@ type PrototypeApp struct {
 	db                *store.DB
 	secrets           macos.SecretStore
 	dialer            *netx.Dialer
+	oauthMgr          *mail.OAuthTokenManager
 	syncEngine        *msync.Engine
 	scheduler         *msync.Scheduler
 	imgFetcher        *render.RemoteImageFetcher
@@ -89,9 +91,13 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 		windowActive:      true,
 	}
 	if db != nil {
+		// Production mode (Milestone 5): remove sample accounts; empty DB shows clean onboarding state.
+		app.useSampleFallback = false
+		app.state.Accounts = nil
+		app.state.SelectedAccountID = ""
+		app.state.SelectedFolder = ""
 		app.initSyncComponents()
 		if recs, err := db.ListAccounts(); err == nil && len(recs) > 0 {
-			app.useSampleFallback = false
 			app.ReloadAccountsFromDB()
 			for _, rec := range recs {
 				app.loadCachedAccountView(rec.ID)
@@ -782,23 +788,8 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 			a.savePrefs()
 		}
 
-		if ui.Button(c, "刷新").Disabled(paused).Tooltip("刷新当前账户 (⌘R)").Clicked() {
+		if ui.Button(c, "刷新").Disabled(paused || acc == nil).Tooltip("刷新当前账户 (⌘R)").Clicked() {
 			a.triggerRefreshCurrent()
-		}
-
-		// Prototype simulation controls for verifying Milestone 1 acceptance criteria.
-		if ui.Button(c, "+5新信").Disabled(paused).Tooltip("原型测试：模拟当前文件夹新增 5 封邮件").Clicked() {
-			atTop := a.listScroll.Y <= 4
-			a.mu.Lock()
-			a.state.SimulateIncomingFive(atTop)
-			a.mu.Unlock()
-			a.refreshTray()
-		}
-		if ui.Button(c, "-2移走").Tooltip("原型测试：模拟移走 2 封新邮件").Clicked() {
-			a.mu.Lock()
-			a.state.SimulateRemoveTwoPending()
-			a.mu.Unlock()
-			a.refreshTray()
 		}
 
 		ui.Spacer(c)
@@ -869,8 +860,22 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 
 	ui.Column(c).Fill().Background(p.Sidebar).Padding(10, 8).Gap(4).Children(func() {
 		ui.Row(c).Padding(4, 8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "账户（样例原型）").FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
+			ui.Text(c, "账户").FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
 		})
+
+		if len(accounts) == 0 {
+			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(16).Gap(8).Children(func() {
+				ui.Text(c, "暂无邮箱账户").FontSize(13).TextColor(p.TextMuted)
+				if ui.PrimaryButton(c, "＋ 添加邮箱").Clicked() {
+					a.mu.Lock()
+					a.settings.Tab = "accounts"
+					a.settings.AddOpen = true
+					a.state.SettingsOpen = true
+					a.mu.Unlock()
+				}
+			})
+			return
+		}
 
 		ui.Scroll(c.Key("sidebar-scroll")).Grow(1).Children(func() {
 			ui.Column(c).Gap(2).Children(func() {
@@ -950,13 +955,25 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 					if accCopy.Expanded {
 						for _, f := range accCopy.Folders {
 							fCopy := f
+							depth := strings.Count(fCopy.Name, "/")
+							indent := float32(32 + depth*12)
+							if fCopy.NoSelect {
+								// Design 0003: \Noselect parent directories (e.g. Gmail [Gmail]) are non-selectable group headers.
+								ui.Row(c.Key("f-ns-"+accCopy.ID+"-"+fCopy.Name)).
+									Padding(4, 8, 4, indent).
+									AlignItems(ui.Center).
+									Children(func() {
+										ui.Text(c, fCopy.DisplayName).FontSize(11).Bold().TextColor(p.TextMuted).NoWrap().Ellipsis("…")
+									})
+								continue
+							}
 							isSelFolder := selAccID == accCopy.ID && selFolder == fCopy.Name
 							fBg := p.Sidebar
 							if isSelFolder {
 								fBg = p.Selected
 							}
 							fRow := ui.Row(c.Key("f-"+accCopy.ID+"-"+fCopy.Name)).
-								Padding(5, 8, 5, 32).
+								Padding(5, 8, 5, indent).
 								Gap(6).
 								Radius(6).
 								AlignItems(ui.Center).
@@ -965,7 +982,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							if fRow.Hovered() && !isSelFolder {
 								fRow.Background(p.Hover)
 							}
-						if fRow.Clicked() {
+							if fRow.Clicked() {
 								a.mu.Lock()
 								changed := a.state.SelectFolder(accCopy.ID, fCopy.Name)
 								useSample := a.useSampleFallback
@@ -985,7 +1002,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							}
 							fRow.Children(func() {
 								ui.Text(c, fCopy.DisplayName).FontSize(12).TextColor(p.Text).Grow(1).NoWrap().Ellipsis("…")
-								if fCopy.Name == "INBOX" && accCopy.Enabled && fCopy.UnreadCount > 0 {
+								if fCopy.Name == "INBOX" && accCopy.Enabled && fCopy.UnreadKnown && fCopy.UnreadCount > 0 {
 									ui.Textf(c, "%d", fCopy.UnreadCount).FontSize(11).TextColor(p.TextMuted)
 								}
 							})

@@ -161,3 +161,30 @@ func TestPrototypeViewRendersCleanly(t *testing.T) {
 		t.Fatalf("expected non-nil render with cache settings modal")
 	}
 }
+
+func TestProductionEmptyStateAndFourProviderFormsRender(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	app := NewApp(store.NewPrefsStore(dir), db, nil, nil)
+	if len(app.state.Accounts) != 0 {
+		t.Fatalf("expected clean empty state on blank production DB, got %d accounts", len(app.state.Accounts))
+	}
+	if img := mygoui.Render(app.view, 1280, 800, 1); img == nil {
+		t.Fatalf("expected empty-state render to succeed")
+	}
+
+	app.state.SettingsOpen = true
+	app.settings.Tab = "accounts"
+	app.settings.AddOpen = true
+	for _, prov := range []string{"qq", "163", "gmail", "outlook"} {
+		app.settings.AddProvider = prov
+		if img := mygoui.Render(app.view, 1000, 720, 1); img == nil {
+			t.Fatalf("expected add-account render for provider %q to succeed", prov)
+		}
+	}
+}
