@@ -433,6 +433,7 @@ func (d *DB) DeleteAccount(accountID string, secrets macos.SecretStore) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	_ = d.DeleteAccountFTS(accountID)
 
 	if secrets != nil {
 		_ = secrets.Delete(macos.AccountPasswordKey(accountID))

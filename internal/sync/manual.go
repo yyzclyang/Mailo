@@ -23,6 +23,8 @@ const DefaultPageSize = 20
 // FolderSyncResult summarizes what changed during a folder sync or refresh.
 type FolderSyncResult struct {
 	UIDValidity        uint32
+	NumMessages        uint32
+	UIDNext            imap.UID
 	UIDValidityRebuilt bool
 	DroppedPendingOps  []store.PendingFlagOp
 	NewUIDs            []uint32
@@ -198,7 +200,11 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		return nil, fmt.Errorf("SELECT %s: %w", folderName, err)
 	}
 
-	res := &FolderSyncResult{UIDValidity: mbox.UIDValidity}
+	res := &FolderSyncResult{
+		UIDValidity: mbox.UIDValidity,
+		NumMessages: mbox.NumMessages,
+		UIDNext:     mbox.UIDNext,
+	}
 
 	dropped, rebuilt, err := e.db.HandleUIDValidityChange(acc.ID, folderName, mbox.UIDValidity)
 	if err != nil {

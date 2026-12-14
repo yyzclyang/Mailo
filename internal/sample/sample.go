@@ -58,6 +58,7 @@ type Folder struct {
 	DisplayName string
 	NoSelect    bool
 	UnreadCount int
+	UnreadKnown bool
 	Emails      []*Email
 }
 
@@ -279,9 +280,9 @@ func BuildSampleAccounts() []*Account {
 			NotifyBadge: true,
 			Expanded:    true,
 			Folders: []*Folder{
-				{Name: "INBOX", DisplayName: "收件箱", UnreadCount: countUnread(gmailInbox), Emails: gmailInbox},
-				{Name: "Sent", DisplayName: "已发送", UnreadCount: 0, Emails: gmailSent},
-				{Name: "Spam", DisplayName: "垃圾邮件", UnreadCount: 0, Emails: nil},
+				{Name: "INBOX", DisplayName: "收件箱", UnreadCount: countUnread(gmailInbox), UnreadKnown: true, Emails: gmailInbox},
+				{Name: "Sent", DisplayName: "已发送", UnreadCount: 0, UnreadKnown: true, Emails: gmailSent},
+				{Name: "Spam", DisplayName: "垃圾邮件", UnreadCount: 0, UnreadKnown: true, Emails: nil},
 			},
 		},
 		{
@@ -293,8 +294,8 @@ func BuildSampleAccounts() []*Account {
 			NotifyBadge: true,
 			Expanded:    false,
 			Folders: []*Folder{
-				{Name: "INBOX", DisplayName: "收件箱", UnreadCount: countUnread(qqInbox), Emails: qqInbox},
-				{Name: "Sent", DisplayName: "已发送", UnreadCount: 0, Emails: nil},
+				{Name: "INBOX", DisplayName: "收件箱", UnreadCount: countUnread(qqInbox), UnreadKnown: true, Emails: qqInbox},
+				{Name: "Sent", DisplayName: "已发送", UnreadCount: 0, UnreadKnown: true, Emails: nil},
 			},
 		},
 	}

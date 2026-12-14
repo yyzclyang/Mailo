@@ -126,6 +126,25 @@ CREATE TABLE IF NOT EXISTS pending_ops (
 );
 `,
 	},
+	{
+		version: 3,
+		name:    "fts5_search_and_cache_settings",
+		sql: `
+CREATE TABLE IF NOT EXISTS app_settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+	account_id UNINDEXED,
+	folder_name UNINDEXED,
+	uid_validity UNINDEXED,
+	uid UNINDEXED,
+	body_plain,
+	tokenize='trigram'
+);
+`,
+	},
 }
 
 // OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,

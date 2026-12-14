@@ -30,6 +30,7 @@ type PrototypeApp struct {
 	secrets           macos.SecretStore
 	dialer            *netx.Dialer
 	syncEngine        *msync.Engine
+	scheduler         *msync.Scheduler
 	imgFetcher        *render.RemoteImageFetcher
 	useSampleFallback bool
 	settings          SettingsUIState
@@ -116,7 +117,12 @@ func (a *PrototypeApp) Setup() error {
 		a.mu.Lock()
 		a.quitting = true
 		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
 		a.mu.Unlock()
+		if a.scheduler != nil {
+			a.scheduler.FlushBeforeQuit(2 * time.Second)
+			a.scheduler.Stop()
+		}
 		a.savePrefs()
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -202,6 +208,7 @@ func (a *PrototypeApp) onReady() {
 	})
 
 	a.refreshTray()
+	a.startBackgroundScheduler()
 	a.win.Invalidate()
 }
 
@@ -385,7 +392,12 @@ func (a *PrototypeApp) refreshTray() {
 		&mygo.MenuItem{
 			Label: "同步所有已启用账户",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				a.setToast("已触发所有已启用账户同步（样例模式）")
+				if a.scheduler != nil && !a.useSampleFallback {
+					a.scheduler.RefreshAllEnabled()
+					a.setToast("已触发所有已启用账户同步")
+				} else {
+					a.setToast("已触发所有已启用账户同步（样例模式）")
+				}
 			},
 		},
 		&mygo.MenuItem{
@@ -912,6 +924,10 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 
 						if !accCopy.Enabled {
 							ui.Text(c, "已暂停").FontSize(11).TextColor(p.TextMuted).Shrink(0)
+						} else if inbox := accCopy.Inbox(); inbox != nil && !inbox.UnreadKnown {
+							ui.Text(c, "待同步").FontSize(11).TextColor(p.TextMuted).Shrink(0)
+						} else if accCopy.ConnError != "" {
+							ui.Text(c, "延迟").FontSize(11).TextColor(p.Danger).Tooltip(accCopy.ConnError).Shrink(0)
 						} else if inbox := accCopy.Inbox(); inbox != nil && inbox.UnreadCount > 0 {
 							ui.Textf(c, "%d", inbox.UnreadCount).FontSize(12).Bold().TextColor(p.Accent).Shrink(0)
 						}
@@ -997,9 +1013,20 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	a.mu.Lock()
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
-	emails := a.state.VisibleEmails()
-	pendingCount := len(a.state.PendingNew)
 	query := strings.TrimSpace(a.state.SearchQuery)
+	useSample := a.useSampleFallback
+	var emails []*sample.Email
+	if !useSample && a.db != nil && acc != nil && folder != nil && query != "" {
+		if found, err := a.db.SearchFolderMessages(acc.ID, folder.Name, query, 200); err == nil {
+			emails = make([]*sample.Email, 0, len(found))
+			for _, m := range found {
+				emails = append(emails, storeMessageToUI(m))
+			}
+		}
+	} else {
+		emails = a.state.VisibleEmails()
+	}
+	pendingCount := len(a.state.PendingNew)
 	a.listSelected = a.state.SelectedIndex(emails)
 	a.mu.Unlock()
 

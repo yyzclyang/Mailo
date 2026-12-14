@@ -154,4 +154,10 @@ func TestPrototypeViewRendersCleanly(t *testing.T) {
 	if img4 == nil {
 		t.Fatalf("expected non-nil render with network settings modal")
 	}
+
+	app.settings.Tab = "cache"
+	img5 := mygoui.Render(app.view, 900, 680, 1)
+	if img5 == nil {
+		t.Fatalf("expected non-nil render with cache settings modal")
+	}
 }

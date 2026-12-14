@@ -50,6 +50,11 @@ type SettingsUIState struct {
 	// Confirm delete modal
 	ConfirmDeleteID    string
 	ConfirmDeleteEmail string
+
+	// Cache management tab state (design 0004)
+	CacheSummary          store.CacheSummary
+	CacheStatus           string
+	ConfirmClearAllPaused []store.AccountCacheStat
 }
 
 func newSettingsUIState() SettingsUIState {
@@ -308,7 +313,11 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		a.mu.Lock()
 		a.state.SelectAccount(accRec.ID)
 		a.mu.Unlock()
-		a.syncAccountManual(accRec.ID, "INBOX")
+		if a.scheduler != nil {
+			_ = a.scheduler.Reconcile()
+		} else {
+			a.syncAccountManual(accRec.ID, "INBOX")
+		}
 		a.setToast("账户已添加并开始首次同步：" + accRec.Email)
 	}()
 }
@@ -325,12 +334,19 @@ func (a *PrototypeApp) settingsModalView(c *ui.Context, p Palette) {
 					a.settings.Tab = "network"
 					a.loadNetworkFormFromDB()
 				}
+				if ui.Button(c, "缓存").Clicked() {
+					a.settings.Tab = "cache"
+					a.refreshCacheSummary()
+				}
 			})
 			ui.Divider(c)
 
-			if a.settings.Tab == "network" {
+			switch a.settings.Tab {
+			case "network":
 				a.settingsNetworkTab(c, p)
-			} else {
+			case "cache":
+				a.settingsCacheTab(c, p)
+			default:
 				a.settingsAccountsTab(c, p)
 			}
 
@@ -645,6 +661,13 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 		}
 	}
 	a.mu.Unlock()
+	if a.scheduler != nil && !a.useSampleFallback {
+		if !enabled {
+			go a.scheduler.StopAccount(id)
+		} else {
+			go func() { _ = a.scheduler.Reconcile() }()
+		}
+	}
 	a.refreshTray()
 	a.invalidate()
 }
@@ -688,11 +711,127 @@ func (a *PrototypeApp) deleteAccount(id string) {
 	a.cancelAddTestLocked()
 	a.mu.Unlock()
 
+	if a.scheduler != nil && !a.useSampleFallback {
+		a.scheduler.StopAccount(id)
+	}
 	if a.db != nil && !a.useSampleFallback {
 		_ = a.db.DeleteAccount(id, a.secrets)
 	}
 	a.ReloadAccountsFromDB()
 	a.setToast("已移除账户并清理专属凭据")
+}
+
+func (a *PrototypeApp) refreshCacheSummary() {
+	if a.db == nil {
+		return
+	}
+	if sum, err := a.db.GetCacheSummary(); err == nil {
+		a.settings.CacheSummary = sum
+	}
+}
+
+func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
+	sum := a.settings.CacheSummary
+	ui.Column(c).Gap(10).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "本地正文缓存").FontSize(14).Bold().TextColor(p.Text).Grow(1)
+			ui.Textf(c, "总占用：%s / 上限 %s", formatSize(sum.TotalBytes), formatSize(sum.LimitBytes)).
+				FontSize(12).TextColor(p.TextMuted)
+		})
+		ui.Text(c, "清理正文缓存会移除正文、内嵌图片和正文搜索索引；保留邮件头、短摘要、已读状态、待提交操作及已保存附件。").
+			FontSize(11).TextColor(p.TextMuted)
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "容量上限").Width(64).FontSize(12).TextColor(p.TextMuted)
+			for _, preset := range []struct {
+				label string
+				bytes int64
+			}{
+				{"256 MB", 256 * 1024 * 1024},
+				{"512 MB", 512 * 1024 * 1024},
+				{"1 GB", 1024 * 1024 * 1024},
+				{"2 GB", 2 * 1024 * 1024 * 1024},
+			} {
+				pr := preset
+				btn := ui.Button(c.Key("lim-"+pr.label), pr.label)
+				if sum.LimitBytes == pr.bytes {
+					btn.Background(p.Selected)
+				}
+				if btn.Clicked() && a.db != nil {
+					evicted, err := a.db.SetCacheLimitBytes(pr.bytes)
+					if err != nil {
+						a.settings.CacheStatus = "设置上限失败：" + err.Error()
+					} else {
+						a.refreshCacheSummary()
+						a.settings.CacheStatus = fmt.Sprintf("上限已更新为 %s（已自动淘汰 %d 封最久未访问正文）", pr.label, evicted)
+					}
+				}
+			}
+		})
+
+		if len(a.settings.ConfirmClearAllPaused) > 0 {
+			ui.Column(c).Padding(10).Radius(8).Background(p.BannerBg).Gap(6).Children(func() {
+				ui.Text(c, "确认清理全部正文缓存？").FontSize(13).Bold().TextColor(p.Danger)
+				var names []string
+				for _, pa := range a.settings.ConfirmClearAllPaused {
+					names = append(names, pa.Email)
+				}
+				ui.Textf(c, "以下已暂停账户将失去离线正文，需重新启用并联网后才能再次获取：%s", strings.Join(names, "、")).
+					FontSize(12).TextColor(p.Text)
+				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+					if ui.Button(c, "取消").Clicked() {
+						a.settings.ConfirmClearAllPaused = nil
+					}
+					if ui.PrimaryButton(c, "确认清理全部").Clicked() {
+						a.settings.ConfirmClearAllPaused = nil
+						if a.db != nil {
+							_ = a.db.ClearAllBodyCaches()
+							a.refreshCacheSummary()
+							a.settings.CacheStatus = "已清理全部账户的正文缓存"
+						}
+					}
+				})
+			})
+		}
+
+		ui.Scroll(c.Key("cache-acc-list")).Height(180).Children(func() {
+			ui.Column(c).Gap(6).Children(func() {
+				for _, st := range sum.Accounts {
+					stCopy := st
+					ui.Row(c.Key("cacc-"+stCopy.AccountID)).Padding(8, 10).Radius(6).Background(p.Sidebar).AlignItems(ui.Center).Gap(8).Children(func() {
+						label := stCopy.Email
+						if !stCopy.Enabled {
+							label += "（已暂停）"
+						}
+						ui.Text(c, label).FontSize(12).TextColor(p.Text).Grow(1).NoWrap().Ellipsis("…")
+						ui.Textf(c, "%s（%d 封）", formatSize(stCopy.Bytes), stCopy.CachedMsgs).FontSize(11).TextColor(p.TextMuted)
+						if a.db != nil && ui.Button(c, "清理").Disabled(stCopy.CachedMsgs == 0).Clicked() {
+							_ = a.db.ClearAccountBodyCache(stCopy.AccountID)
+							a.refreshCacheSummary()
+							a.settings.CacheStatus = "已清理 " + stCopy.Email + " 的正文缓存"
+						}
+					})
+				}
+			})
+		})
+
+		if a.settings.CacheStatus != "" {
+			ui.Text(c, a.settings.CacheStatus).FontSize(12).TextColor(p.Accent)
+		}
+
+		ui.Row(c).Justify(ui.End).Children(func() {
+			if a.db != nil && ui.Button(c, "清理全部正文缓存").Clicked() {
+				paused, _ := a.db.PausedAccountsWithCachedBodies()
+				if len(paused) > 0 {
+					a.settings.ConfirmClearAllPaused = paused
+				} else {
+					_ = a.db.ClearAllBodyCaches()
+					a.refreshCacheSummary()
+					a.settings.CacheStatus = "已清理全部账户的正文缓存"
+				}
+			}
+		})
+	})
 }
 
 func networkModeLabel(m netx.NetworkMode) string {

@@ -16,14 +16,107 @@ import (
 	"mailo/internal/webview"
 )
 
-// attachSyncEngine binds the Milestone 3 sync engine and remote image fetcher to PrototypeApp.
+// attachSyncEngine binds the sync engine, background scheduler, and remote image fetcher.
 func (a *PrototypeApp) initSyncComponents() {
 	if a.db != nil && a.syncEngine == nil {
 		a.syncEngine = msync.NewEngine(a.db, a.secrets, a.dialer)
+		a.scheduler = msync.NewScheduler(a.syncEngine, a.db, a.handleBackgroundSyncEvent)
 	}
 	if a.imgFetcher == nil {
 		a.imgFetcher = render.NewRemoteImageFetcher(a.dialer)
 	}
+}
+
+func (a *PrototypeApp) startBackgroundScheduler() {
+	if a.scheduler == nil || a.useSampleFallback {
+		return
+	}
+	_ = a.scheduler.Reconcile()
+}
+
+func (a *PrototypeApp) handleBackgroundSyncEvent(ev msync.SyncEvent) {
+	if ev.Offline {
+		msg := "同步延迟"
+		if ev.Err != nil {
+			msg = "同步延迟：" + ev.Err.Error()
+		}
+		a.setAccountConnError(ev.AccountID, msg)
+		a.refreshTray()
+		return
+	}
+	a.setAccountConnError(ev.AccountID, "")
+
+	if ev.UIDValidityRebuilt && ev.DroppedPendingOps > 0 {
+		a.setToast(fmt.Sprintf("文件夹标识变更，已重建索引（%d 条旧已读操作未回放）", ev.DroppedPendingOps))
+	}
+
+	// Preserve anti-jump behavior when the user is browsing history in the updated folder.
+	a.mu.Lock()
+	isCurrent := a.state.SelectedAccountID == ev.AccountID && a.state.SelectedFolder == ev.FolderName
+	atTop := a.listScroll.Y <= 4
+	a.mu.Unlock()
+
+	if isCurrent && !atTop && (len(ev.NewUIDs) > 0 || len(ev.RemovedUIDs) > 0) {
+		a.applyHistorySafeFolderUpdate(ev)
+		return
+	}
+	a.loadCachedAccountView(ev.AccountID)
+}
+
+func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
+	if a.db == nil {
+		return
+	}
+	newSet := make(map[uint32]bool, len(ev.NewUIDs))
+	for _, u := range ev.NewUIDs {
+		newSet[u] = true
+	}
+	remSet := make(map[uint32]bool, len(ev.RemovedUIDs))
+	for _, u := range ev.RemovedUIDs {
+		remSet[u] = true
+	}
+
+	msgs, err := a.db.ListMessages(ev.AccountID, ev.FolderName, 500)
+	if err != nil {
+		return
+	}
+	var incoming []*sample.Email
+	for _, m := range msgs {
+		if newSet[m.Identity.UID] {
+			incoming = append(incoming, storeMessageToUI(m))
+		}
+	}
+
+	a.mu.Lock()
+	if len(ev.RemovedUIDs) > 0 {
+		var keys []sample.MessageKey
+		if f := a.state.CurrentFolder(); f != nil {
+			for _, m := range a.state.PendingNew {
+				if remSet[m.Key.UID] {
+					keys = append(keys, m.Key)
+				}
+			}
+			for _, m := range f.Emails {
+				if remSet[m.Key.UID] {
+					keys = append(keys, m.Key)
+				}
+			}
+		}
+		if len(keys) > 0 {
+			a.state.RemoveEmailsByKey(ev.AccountID, ev.FolderName, keys)
+		}
+	}
+	if len(incoming) > 0 {
+		a.state.ReceiveNewEmails(ev.AccountID, ev.FolderName, incoming, false)
+	}
+	if f := a.state.CurrentFolder(); f != nil && ev.UnreadKnown {
+		f.UnreadCount = ev.UnreadCount
+		f.UnreadKnown = true
+	}
+	a.mu.Unlock()
+
+	a.refreshTray()
+	a.invalidate()
 }
 
 func (a *PrototypeApp) cancelRemoteImageFetchLocked() {
@@ -70,6 +163,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 			DisplayName: f.DisplayName,
 			NoSelect:    f.NoSelect,
 			UnreadCount: f.UnreadCount,
+			UnreadKnown: f.UnreadKnown,
 			Emails:      uiEmails,
 		})
 	}

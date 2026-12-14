@@ -113,7 +113,10 @@ func (d *DB) UpsertFolders(accountID string, folders []FolderRecord) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ListFolders returns all synced folders for accountID.
@@ -250,6 +253,7 @@ func (d *DB) HandleUIDValidityChange(accountID, folderName string, newUIDValidit
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
+	_ = d.DeleteFolderFTS(accountID, folderName)
 	return dropped, true, nil
 }
 
@@ -310,7 +314,10 @@ func (d *DB) UpsertMessageHeaders(msgs []MessageRecord) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // SaveMessageBody caches parsed body text, HTML, snippet, attachments metadata, and cid: resources.
@@ -327,7 +334,8 @@ func (d *DB) SaveMessageBody(id MessageIdentity, plain, html, snippet string, at
 		hasAtt = 1
 	}
 
-	var totalSize int64 = int64(len(plain) + len(html))
+	// Include plain-text FTS footprint estimate in body_size_bytes alongside plain + html + inlines.
+	var totalSize int64 = int64(len(plain)*2 + len(html))
 	for _, r := range inlines {
 		totalSize += int64(len(r.Data))
 	}
@@ -375,7 +383,12 @@ func (d *DB) SaveMessageBody(id MessageIdentity, plain, html, snippet string, at
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = d.UpsertMessageFTS(id, plain)
+	_, _ = d.EnforceCacheLimit(d.GetCacheLimitBytes())
+	return nil
 }
 
 // LoadMessageBody returns the cached message (including body and inline cid: resources) and touches last_accessed_at.
