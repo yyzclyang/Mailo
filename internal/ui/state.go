@@ -1,0 +1,485 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"mailo/internal/sample"
+	"mailo/internal/store"
+)
+
+// State holds all application UI state for the desktop prototype, separated from
+// MyGo rendering calls so every state transition can be deterministically unit-tested.
+type State struct {
+	Accounts          []*sample.Account
+	SelectedAccountID string
+	SelectedFolder    string
+	SelectedEmailKey  string
+	SearchQuery       string
+
+	// Layout preferences (persisted in prefs.json).
+	Prefs store.LayoutPrefs
+
+	// Pending new emails held off the top while the user is scrolled down in history.
+	PendingNew []*sample.Email
+
+	// Reader state.
+	BodyLoading       bool
+	BodyLoadGen       uint64
+	BodyHTMLMode      bool
+	BodyPlainText     string
+	BodyBlockedRemote int
+	BodyRemoteNotice  string
+	LightPaperBg      bool
+	StatusBanner      string
+
+	// Settings modal & prototype simulation counters.
+	SettingsOpen bool
+	simSeq       uint32
+
+	mu sync.Mutex
+}
+
+// NewPrototypeState initializes the Milestone 1 prototype state with sample accounts
+// and restored layout preferences.
+func NewPrototypeState(prefs store.LayoutPrefs) *State {
+	prefs.Normalize()
+	accounts := sample.BuildSampleAccounts()
+	s := &State{
+		Accounts: accounts,
+		Prefs:    prefs,
+	}
+	if len(accounts) > 0 {
+		s.SelectedAccountID = accounts[0].ID
+		if inbox := accounts[0].Inbox(); inbox != nil {
+			s.SelectedFolder = inbox.Name
+		}
+	}
+	return s
+}
+
+// CurrentAccount returns the currently selected account, or nil.
+func (s *State) CurrentAccount() *sample.Account {
+	for _, a := range s.Accounts {
+		if a.ID == s.SelectedAccountID {
+			return a
+		}
+	}
+	return nil
+}
+
+// CurrentFolder returns the currently selected folder under CurrentAccount, or nil.
+func (s *State) CurrentFolder() *sample.Folder {
+	acc := s.CurrentAccount()
+	if acc == nil {
+		return nil
+	}
+	for _, f := range acc.Folders {
+		if f.Name == s.SelectedFolder {
+			return f
+		}
+	}
+	return acc.Inbox()
+}
+
+// VisibleEmails returns emails in the current folder filtered by SearchQuery.
+func (s *State) VisibleEmails() []*sample.Email {
+	f := s.CurrentFolder()
+	if f == nil {
+		return nil
+	}
+	q := strings.TrimSpace(strings.ToLower(s.SearchQuery))
+	if q == "" {
+		return f.Emails
+	}
+	out := make([]*sample.Email, 0, len(f.Emails))
+	for _, m := range f.Emails {
+		if matchEmail(m, q) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func matchEmail(m *sample.Email, q string) bool {
+	if strings.Contains(strings.ToLower(m.Subject), q) ||
+		strings.Contains(strings.ToLower(m.FromName), q) ||
+		strings.Contains(strings.ToLower(m.FromAddr), q) {
+		return true
+	}
+	if m.BodyCached && strings.Contains(strings.ToLower(m.PlainText), q) {
+		return true
+	}
+	return false
+}
+
+// SelectedEmail returns the currently selected email in the active folder, or nil.
+func (s *State) SelectedEmail() *sample.Email {
+	if s.SelectedEmailKey == "" {
+		return nil
+	}
+	f := s.CurrentFolder()
+	if f == nil {
+		return nil
+	}
+	for _, m := range f.Emails {
+		if m.Key.String() == s.SelectedEmailKey {
+			return m
+		}
+	}
+	return nil
+}
+
+// SelectedIndex returns the index of SelectedEmailKey within VisibleEmails, or -1.
+func (s *State) SelectedIndex(emails []*sample.Email) int {
+	if s.SelectedEmailKey == "" {
+		return -1
+	}
+	for i, m := range emails {
+		if m.Key.String() == s.SelectedEmailKey {
+			return i
+		}
+	}
+	return -1
+}
+
+// SelectAccount switches to an account's inbox, clearing selection, pending banner,
+// and bumping BodyLoadGen to discard any in-flight body loads.
+func (s *State) SelectAccount(accountID string) bool {
+	for _, a := range s.Accounts {
+		if a.ID == accountID {
+			folder := ""
+			if inbox := a.Inbox(); inbox != nil {
+				folder = inbox.Name
+			}
+			if s.SelectedAccountID == accountID && s.SelectedFolder == folder {
+				return false
+			}
+			s.SelectedAccountID = accountID
+			s.SelectedFolder = folder
+			s.clearSelectionAndPending()
+			return true
+		}
+	}
+	return false
+}
+
+// SelectAccountByIndex implements ⌘1..⌘9 account inbox switching (0-based index).
+func (s *State) SelectAccountByIndex(idx int) bool {
+	if idx < 0 || idx >= len(s.Accounts) {
+		return false
+	}
+	return s.SelectAccount(s.Accounts[idx].ID)
+}
+
+// SelectFolder switches to a folder under accountID, clearing old selection and body.
+func (s *State) SelectFolder(accountID, folderName string) bool {
+	for _, a := range s.Accounts {
+		if a.ID != accountID {
+			continue
+		}
+		for _, f := range a.Folders {
+			if f.Name == folderName && !f.NoSelect {
+				if s.SelectedAccountID == accountID && s.SelectedFolder == folderName {
+					return false
+				}
+				s.SelectedAccountID = accountID
+				s.SelectedFolder = folderName
+				s.clearSelectionAndPending()
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *State) clearSelectionAndPending() {
+	s.SelectedEmailKey = ""
+	s.PendingNew = nil
+	s.SearchQuery = ""
+	s.BodyLoading = false
+	s.BodyLoadGen++
+	s.BodyHTMLMode = false
+	s.BodyPlainText = ""
+	s.BodyBlockedRemote = 0
+	s.BodyRemoteNotice = ""
+}
+
+// BeginSelectEmail sets the selected email and returns a fresh generation token so
+// delayed async responses can be verified before rendering.
+func (s *State) BeginSelectEmail(m *sample.Email) uint64 {
+	s.BodyLoadGen++
+	s.BodyBlockedRemote = 0
+	s.BodyRemoteNotice = ""
+	s.BodyHTMLMode = false
+	s.BodyPlainText = ""
+	if m == nil {
+		s.SelectedEmailKey = ""
+		s.BodyLoading = false
+		return s.BodyLoadGen
+	}
+	s.SelectedEmailKey = m.Key.String()
+	s.BodyLoading = true
+	return s.BodyLoadGen
+}
+
+// CanCommitBody reports whether an async body load still matches the active account,
+// folder, email, and generation.
+func (s *State) CanCommitBody(gen uint64, key sample.MessageKey) bool {
+	return s.BodyLoadGen == gen &&
+		s.SelectedAccountID == key.AccountID &&
+		s.SelectedFolder == key.FolderName &&
+		s.SelectedEmailKey == key.String()
+}
+
+// ToggleSelectedRead flips the read/unread state of the selected email (⌘⇧U).
+// Disabled when the current account is manually paused.
+func (s *State) ToggleSelectedRead() bool {
+	acc := s.CurrentAccount()
+	if acc == nil || !acc.Enabled {
+		return false
+	}
+	m := s.SelectedEmail()
+	if m == nil {
+		return false
+	}
+	m.Unread = !m.Unread
+	s.recalcFolderUnread(acc, s.CurrentFolder())
+	return true
+}
+
+// MarkReadIfEnabled marks an email as read only when its account is enabled.
+func (s *State) MarkReadIfEnabled(m *sample.Email) bool {
+	acc := s.accountByID(m.Key.AccountID)
+	if acc == nil || !acc.Enabled || !m.Unread {
+		return false
+	}
+	m.Unread = false
+	for _, f := range acc.Folders {
+		if f.Name == m.Key.FolderName {
+			s.recalcFolderUnread(acc, f)
+			break
+		}
+	}
+	return true
+}
+
+// MenuBarUnreadTotal sums inbox unread counts across enabled accounts with NotifyBadge on.
+func (s *State) MenuBarUnreadTotal() int {
+	total := 0
+	for _, a := range s.Accounts {
+		if !a.Enabled || !a.NotifyBadge {
+			continue
+		}
+		if inbox := a.Inbox(); inbox != nil {
+			total += inbox.UnreadCount
+		}
+	}
+	return total
+}
+
+// ReorderAccount moves the account at fromIdx to before toIdx.
+func (s *State) ReorderAccount(fromIdx, toIdx int) bool {
+	n := len(s.Accounts)
+	if fromIdx < 0 || fromIdx >= n || toIdx < 0 || toIdx > n || fromIdx == toIdx || fromIdx+1 == toIdx {
+		return false
+	}
+	acc := s.Accounts[fromIdx]
+	without := make([]*sample.Account, 0, n-1)
+	without = append(without, s.Accounts[:fromIdx]...)
+	without = append(without, s.Accounts[fromIdx+1:]...)
+	if toIdx > fromIdx {
+		toIdx--
+	}
+	out := make([]*sample.Account, 0, n)
+	out = append(out, without[:toIdx]...)
+	out = append(out, acc)
+	out = append(out, without[toIdx:]...)
+	s.Accounts = out
+	return true
+}
+
+// ReceiveNewEmails applies newly arrived emails to the current folder.
+// When atTop is true, emails are inserted directly at the top while keeping selection;
+// when atTop is false (browsing history), emails are buffered in PendingNew and unread
+// counts update immediately without shifting the list.
+func (s *State) ReceiveNewEmails(accountID, folderName string, incoming []*sample.Email, atTop bool) {
+	acc := s.accountByID(accountID)
+	if acc == nil || !acc.Enabled {
+		return
+	}
+	var target *sample.Folder
+	for _, f := range acc.Folders {
+		if f.Name == folderName {
+			target = f
+			break
+		}
+	}
+	if target == nil || len(incoming) == 0 {
+		return
+	}
+
+	isCurrent := s.SelectedAccountID == accountID && s.SelectedFolder == folderName
+	if isCurrent && !atTop {
+		s.PendingNew = append(incoming, s.PendingNew...)
+	} else {
+		target.Emails = append(incoming, target.Emails...)
+	}
+	s.recalcFolderUnread(acc, target)
+}
+
+// RemoveEmailsByKey removes emails from both the folder list and PendingNew (if buffered),
+// updating unread counts and clearing selection if the removed email was selected.
+func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.MessageKey) int {
+	removeSet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		removeSet[k.String()] = true
+	}
+
+	removed := 0
+	acc := s.accountByID(accountID)
+	if acc == nil {
+		return 0
+	}
+	var target *sample.Folder
+	for _, f := range acc.Folders {
+		if f.Name == folderName {
+			target = f
+			break
+		}
+	}
+	if target == nil {
+		return 0
+	}
+
+	if s.SelectedAccountID == accountID && s.SelectedFolder == folderName && len(s.PendingNew) > 0 {
+		keptPending := s.PendingNew[:0]
+		for _, m := range s.PendingNew {
+			if removeSet[m.Key.String()] {
+				removed++
+				continue
+			}
+			keptPending = append(keptPending, m)
+		}
+		s.PendingNew = keptPending
+	}
+
+	kept := target.Emails[:0]
+	for _, m := range target.Emails {
+		if removeSet[m.Key.String()] {
+			removed++
+			if s.SelectedEmailKey == m.Key.String() {
+				s.SelectedEmailKey = ""
+				s.BodyLoadGen++
+				s.BodyHTMLMode = false
+				s.BodyPlainText = ""
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+	target.Emails = kept
+	s.recalcFolderUnread(acc, target)
+	return removed
+}
+
+// FlushPendingNew inserts all buffered pending emails at the top of the current folder
+// and clears the pending banner.
+func (s *State) FlushPendingNew() int {
+	if len(s.PendingNew) == 0 {
+		return 0
+	}
+	f := s.CurrentFolder()
+	if f == nil {
+		s.PendingNew = nil
+		return 0
+	}
+	n := len(s.PendingNew)
+	f.Emails = append(s.PendingNew, f.Emails...)
+	s.PendingNew = nil
+	s.recalcFolderUnread(s.CurrentAccount(), f)
+	return n
+}
+
+// SimulateIncomingFive adds 5 fresh unread emails to the current folder (for Milestone 1 testing).
+func (s *State) SimulateIncomingFive(atTop bool) []*sample.Email {
+	acc := s.CurrentAccount()
+	f := s.CurrentFolder()
+	if acc == nil || f == nil || !acc.Enabled {
+		return nil
+	}
+	now := time.Now()
+	batch := make([]*sample.Email, 0, 5)
+	for i := 5; i >= 1; i-- {
+		s.simSeq++
+		uid := uint32(50000 + s.simSeq)
+		batch = append(batch, &sample.Email{
+			Key:        sample.MessageKey{AccountID: acc.ID, FolderName: f.Name, UIDValidity: 1, UID: uid},
+			FromName:   fmt.Sprintf("模拟来信 #%d", s.simSeq),
+			FromAddr:   fmt.Sprintf("new%d@example.com", s.simSeq),
+			To:         acc.Email,
+			Subject:    fmt.Sprintf("新邮件到达 #%d（防跳动验证）", s.simSeq),
+			Snippet:    "此邮件用于验证浏览历史列表时新邮件提示、移出扣减及点击回顶行为。",
+			ReceivedAt: now.Add(-time.Duration(i) * time.Second),
+			Unread:     true,
+			BodyCached: true,
+			PlainText:  fmt.Sprintf("这是第 #%d 封模拟新邮件的正文。", s.simSeq),
+		})
+	}
+	s.ReceiveNewEmails(acc.ID, f.Name, batch, atTop)
+	return batch
+}
+
+// SimulateRemoveTwoPending removes up to 2 emails from PendingNew (or top of folder)
+// to verify the "新增 5 封，再移走其中 2 封 -> 提示变为 3 封" acceptance scenario.
+func (s *State) SimulateRemoveTwoPending() int {
+	acc := s.CurrentAccount()
+	f := s.CurrentFolder()
+	if acc == nil || f == nil {
+		return 0
+	}
+	var keys []sample.MessageKey
+	for i := 0; i < len(s.PendingNew) && len(keys) < 2; i++ {
+		keys = append(keys, s.PendingNew[i].Key)
+	}
+	if len(keys) == 0 {
+		for i := 0; i < len(f.Emails) && len(keys) < 2; i++ {
+			keys = append(keys, f.Emails[i].Key)
+		}
+	}
+	if len(keys) == 0 {
+		return 0
+	}
+	return s.RemoveEmailsByKey(acc.ID, f.Name, keys)
+}
+
+func (s *State) accountByID(id string) *sample.Account {
+	for _, a := range s.Accounts {
+		if a.ID == id {
+			return a
+		}
+	}
+	return nil
+}
+
+func (s *State) recalcFolderUnread(acc *sample.Account, f *sample.Folder) {
+	if acc == nil || f == nil {
+		return
+	}
+	n := 0
+	for _, m := range f.Emails {
+		if m.Unread {
+			n++
+		}
+	}
+	if s.SelectedAccountID == acc.ID && s.SelectedFolder == f.Name {
+		for _, m := range s.PendingNew {
+			if m.Unread {
+				n++
+			}
+		}
+	}
+	f.UnreadCount = n
+}
