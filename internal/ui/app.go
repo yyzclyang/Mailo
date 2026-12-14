@@ -400,7 +400,7 @@ func (a *PrototypeApp) installAppMenu() {
 
 func (a *PrototypeApp) setupTray() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		Icon:           TrayEnvelopePNG(),
+		Icon:           trayMonogramPNG(),
 		IconIsTemplate: true,
 		ToolTip:        "Mailo",
 	})

@@ -2,42 +2,18 @@ package ui
 
 import (
 	"bytes"
-	"image"
-	"image/color"
 	"image/png"
 )
 
-// TrayEnvelopePNG renders a crisp 36x36 monochrome template envelope icon
-// (black on transparent) that macOS automatically tints for light/dark menu bars.
-func TrayEnvelopePNG() []byte {
-	const size = 36
-	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	black := color.NRGBA{R: 0, G: 0, B: 0, A: 255}
-
-	// Envelope outer border: x=[4..31], y=[8..27], stroke=2px
-	for x := 4; x <= 31; x++ {
-		for t := 0; t < 2; t++ {
-			img.SetNRGBA(x, 8+t, black)
-			img.SetNRGBA(x, 26+t, black)
-		}
-	}
-	for y := 8; y <= 27; y++ {
-		for t := 0; t < 2; t++ {
-			img.SetNRGBA(4+t, y, black)
-			img.SetNRGBA(30+t, y, black)
-		}
-	}
-	// Envelope V flap from (5,9) -> (18,19) -> (30,9)
-	for i := 0; i <= 13; i++ {
-		y := 9 + (i*10)/13
-		for t := 0; t < 2; t++ {
-			img.SetNRGBA(5+i, y+t, black)
-			img.SetNRGBA(30-i, y+t, black)
-		}
-	}
-
+// 实心圆角轮廓在小尺寸下保留辨识度，交由系统按菜单栏背景着色。
+func trayMonogramPNG() []byte {
+	mark := mustSVG(`<svg viewBox="0 0 36 36" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+		<path d="M3 28V10C3 5 8.5 4 11.5 7.4L18 15L24.5 7.4C27.5 4 33 5 33 10V28
+			Q33 30 31 30H27Q25 30 25 28V18L19.6 24Q18 25.8 16.4 24L11 18V28
+			Q11 30 9 30H5Q3 30 3 28Z"/>
+	</svg>`)
 	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
+	_ = png.Encode(&buf, mark.Image(36, 36, nil))
 	return buf.Bytes()
 }
 
