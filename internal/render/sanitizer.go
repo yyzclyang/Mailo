@@ -186,6 +186,8 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 		}
 	}
 
+	applyDark := opts.DarkMode && !opts.LightBackground
+
 	// Collect safe <style> blocks first (stripped of @import/url()/expression),
 	// then sanitize the body subtree.
 	var collectStyles func(*xhtml.Node)
@@ -198,6 +200,9 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 				}
 			}
 			if cleaned := sanitizeCSS(sb.String()); cleaned != "" {
+				if applyDark {
+					cleaned = adaptCSSBlockForDark(cleaned)
+				}
 				styles = append(styles, cleaned)
 			}
 			return
@@ -288,9 +293,28 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 
 				case "style":
 					cleaned := sanitizeInlineStyle(val, &blockedCount, recordRemote)
+					if applyDark && cleaned != "" {
+						cleaned = adaptInlineStyleForDark(cleaned)
+					}
 					if cleaned != "" {
 						out.Attr = append(out.Attr, xhtml.Attribute{Key: "style", Val: cleaned})
 					}
+
+				case "bgcolor":
+					if applyDark {
+						if adapted, ok := adaptDarkBgColor(val); ok {
+							val = adapted
+						}
+					}
+					out.Attr = append(out.Attr, xhtml.Attribute{Key: "bgcolor", Val: val})
+
+				case "color":
+					if applyDark {
+						if adapted, ok := adaptDarkTextColor(val); ok {
+							val = adapted
+						}
+					}
+					out.Attr = append(out.Attr, xhtml.Attribute{Key: "color", Val: val})
 
 				default:
 					if allowedAttrs[key] {
@@ -395,17 +419,25 @@ func sanitizeInlineStyle(style string, blockedCount *int, recordRemote func(stri
 
 func wrapDocument(innerHTML string, opts SanitizeOptions) string {
 	bg := "#ffffff"
-	fg := "#202124"
+	fg := "#1c1d21"
+	linkCol := "#456fe8"
+	quoteBorder := "#d0d3da"
+	scheme := "light"
 	if opts.DarkMode && !opts.LightBackground {
-		bg = "#1d1e21"
-		fg = "#f0f0f2"
+		bg = "#131417"
+		fg = "#f0f1f4"
+		linkCol = "#7aa2ff"
+		quoteBorder = "#323640"
+		scheme = "dark"
 	}
 	return fmt.Sprintf(`<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="%s">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src mailo-msg:; style-src 'unsafe-inline'; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';">
 <style>
+  :root { color-scheme: %s; }
   html, body {
     margin: 0;
     padding: 0;
@@ -434,15 +466,15 @@ func wrapDocument(innerHTML string, opts SanitizeOptions) string {
   blockquote {
     margin: 8px 0;
     padding-left: 12px;
-    border-left: 3px solid #d0d3da;
+    border-left: 3px solid %s;
     opacity: 0.85;
   }
-  a { color: #526de8; }
+  a { color: %s; }
   a[data-blocked-href="1"] { color: inherit; text-decoration: line-through; cursor: not-allowed; }
 </style>
 </head>
 <body>%s</body>
-</html>`, bg, fg, innerHTML)
+</html>`, scheme, scheme, bg, fg, quoteBorder, linkCol, innerHTML)
 }
 
 func findElement(n *xhtml.Node, tag string) *xhtml.Node {

@@ -105,3 +105,53 @@ func TestSanitizeFilename(t *testing.T) {
 		}
 	}
 }
+
+func TestSmartDarkModeAdaptationAndLightPaperBypass(t *testing.T) {
+	raw := `<html><head><style>.card { background-color: #ffffff; color: #333333; border: 1px solid #eeeeee; }</style></head>
+<body>
+  <table bgcolor="#ffffff"><tr><td>
+    <div class="card" style="background:#f5f5f5; color:#222222; border-bottom:1px solid #dddddd;">
+      <font color="#000000">验证码 123456</font>
+      <a href="https://example.com" style="background-color:#1677ff; color:#ffffff;">立即验证</a>
+    </div>
+  </td></tr></table>
+</body></html>`
+
+	darkRes := SanitizeHTML(raw, SanitizeOptions{DarkMode: true, LightBackground: false})
+	doc := darkRes.Document
+	if !strings.Contains(doc, `<meta name="color-scheme" content="dark">`) {
+		t.Errorf("expected dark color-scheme meta")
+	}
+	if strings.Contains(doc, `bgcolor="#ffffff"`) {
+		t.Errorf("expected hardcoded white bgcolor to be adapted for dark mode\n%s", doc)
+	}
+	if !strings.Contains(doc, `bgcolor="#131417"`) {
+		t.Errorf("expected white bgcolor remapped to obsidian #131417\n%s", doc)
+	}
+	if strings.Contains(doc, `#222222`) || strings.Contains(doc, `#333333`) || strings.Contains(doc, `color="#000000"`) {
+		t.Errorf("expected dark text colors to be lifted in dark mode\n%s", doc)
+	}
+	if !strings.Contains(doc, `background-color: #1677ff`) {
+		t.Errorf("expected vibrant brand CTA button color #1677ff preserved\n%s", doc)
+	}
+	if !strings.Contains(doc, `#2c2f38`) {
+		t.Errorf("expected harsh light border #eeeeee/#dddddd softened to dark border\n%s", doc)
+	}
+
+	// Clicking the sun icon (LightBackground: true) must preserve original light colors completely.
+	lightPaperRes := SanitizeHTML(raw, SanitizeOptions{DarkMode: true, LightBackground: true})
+	lp := lightPaperRes.Document
+	if !strings.Contains(lp, `<meta name="color-scheme" content="light">`) {
+		t.Errorf("expected light color-scheme meta when LightBackground is enabled")
+	}
+	if !strings.Contains(lp, `bgcolor="#ffffff"`) || !strings.Contains(lp, `#222222`) {
+		t.Errorf("expected original light colors preserved when LightBackground is enabled\n%s", lp)
+	}
+
+	// Emails that already ship @media (prefers-color-scheme: dark) keep their style block untouched.
+	nativeDark := `<html><head><style>@media (prefers-color-scheme: dark) { .box { background: #101010; color: #fafafa; } } .box { background: #ffffff; }</style></head><body><div class="box">Native</div></body></html>`
+	ndRes := SanitizeHTML(nativeDark, SanitizeOptions{DarkMode: true})
+	if !strings.Contains(ndRes.Document, `prefers-color-scheme: dark`) || !strings.Contains(ndRes.Document, `.box { background: #ffffff; }`) {
+		t.Errorf("expected author dark-mode stylesheet preserved verbatim\n%s", ndRes.Document)
+	}
+}
