@@ -1,7 +1,10 @@
 package macos
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 )
 
@@ -26,6 +29,14 @@ func AccountRefreshTokenKey(accountID string) string {
 
 func ProxyPasswordKey(proxyID string) string {
 	return "proxy:" + proxyID + ":password"
+}
+
+// ProxyEndpointPasswordKey binds a proxy password to both proxyID and normalized endpoint URL
+// so changing a proxy's host/port/scheme can never leak the previous proxy's password.
+func ProxyEndpointPasswordKey(proxyID, rawURL string) string {
+	norm := strings.ToLower(strings.TrimSpace(rawURL))
+	sum := sha256.Sum256([]byte(norm))
+	return "proxy:" + proxyID + ":" + hex.EncodeToString(sum[:8]) + ":password"
 }
 
 // MemorySecretStore is an in-memory SecretStore used by unit tests.

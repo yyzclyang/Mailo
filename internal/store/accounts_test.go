@@ -44,7 +44,7 @@ func TestAccountsAndProxiesPersistenceIsolationAndReset(t *testing.T) {
 		t.Fatalf("expected AllowRemoteImages=true on initial save")
 	}
 
-	// Changing global proxy URL must automatically reset AllowRemoteImages to false!
+	// Changing global proxy URL with blank password must reset AllowRemoteImages AND clear old password.
 	gp2, urlChanged, err := db.SaveProxy(ProxyRecord{
 		ID:                GlobalProxyID,
 		Scope:             "global",
@@ -58,6 +58,24 @@ func TestAccountsAndProxiesPersistenceIsolationAndReset(t *testing.T) {
 	}
 	if !urlChanged || gp2.AllowRemoteImages {
 		t.Fatalf("expected URL change to reset AllowRemoteImages=false, got changed=%v allow=%v", urlChanged, gp2.AllowRemoteImages)
+	}
+	gpCfgAfterURLChange, err := db.LoadProxyConfig(GlobalProxyID, secrets)
+	if err != nil {
+		t.Fatalf("LoadProxyConfig after URL change: %v", err)
+	}
+	if gpCfgAfterURLChange.Password != "" {
+		t.Fatalf("expected old proxy password cleared on URL change, got %q", gpCfgAfterURLChange.Password)
+	}
+
+	// Now set a fresh password for the new global proxy endpoint.
+	if _, _, err := db.SaveProxy(ProxyRecord{
+		ID:       GlobalProxyID,
+		Scope:    "global",
+		Name:     "本地代理",
+		URL:      "http://127.0.0.1:7890",
+		Username: "puser",
+	}, "new-global-secret-pw", true, secrets); err != nil {
+		t.Fatalf("SaveProxy new global password: %v", err)
 	}
 
 	// Create custom proxy for account 2.
@@ -123,7 +141,7 @@ func TestAccountsAndProxiesPersistenceIsolationAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"global-secret-pw", "custom-secret-pw", "qq-auth-code", "163-auth-code"} {
+	for _, secret := range []string{"global-secret-pw", "new-global-secret-pw", "custom-secret-pw", "qq-auth-code", "163-auth-code"} {
 		if strings.Contains(string(rawDB), secret) {
 			t.Fatalf("SQLite database leaked secret %q!", secret)
 		}
@@ -157,13 +175,91 @@ func TestAccountsAndProxiesPersistenceIsolationAndReset(t *testing.T) {
 	if _, err := secrets.Get(macos.AccountPasswordKey(acc2.ID)); !errors.Is(err, macos.ErrSecretNotFound) {
 		t.Fatalf("expected acc2 password deleted from keychain, got %v", err)
 	}
-	if _, err := secrets.Get(macos.ProxyPasswordKey(cp.ID)); !errors.Is(err, macos.ErrSecretNotFound) {
-		t.Fatalf("expected acc2 custom proxy password deleted from keychain, got %v", err)
+	if _, err := secrets.Get(macos.ProxyEndpointPasswordKey(cp.ID, "socks5://127.0.0.1:2080")); !errors.Is(err, macos.ErrSecretNotFound) {
+		t.Fatalf("expected acc2 custom proxy endpoint password deleted from keychain, got %v", err)
 	}
-	if pw, err := secrets.Get(macos.ProxyPasswordKey(GlobalProxyID)); err != nil || pw != "global-secret-pw" {
-		t.Fatalf("expected shared global proxy password preserved, got %q err=%v", pw, err)
+	if _, err := secrets.Get(macos.ProxyPasswordKey(cp.ID)); !errors.Is(err, macos.ErrSecretNotFound) {
+		t.Fatalf("expected acc2 custom proxy legacy password deleted from keychain, got %v", err)
+	}
+	gpCfgPreserved, err := db2.LoadProxyConfig(GlobalProxyID, secrets)
+	if err != nil || gpCfgPreserved == nil || gpCfgPreserved.Password != "new-global-secret-pw" {
+		t.Fatalf("expected shared global proxy password preserved, got %+v err=%v", gpCfgPreserved, err)
 	}
 	if gpAfter, err := db2.GetGlobalProxy(); err != nil || gpAfter == nil {
 		t.Fatalf("expected shared global proxy record preserved, got %+v err=%v", gpAfter, err)
+	}
+}
+
+type failingSecretStore struct {
+	macos.SecretStore
+	failSet    error
+	failDelete error
+}
+
+func (f *failingSecretStore) Set(key, value string) error {
+	if f.failSet != nil {
+		return f.failSet
+	}
+	return f.SecretStore.Set(key, value)
+}
+
+func (f *failingSecretStore) Delete(key string) error {
+	if f.failDelete != nil {
+		return f.failDelete
+	}
+	return f.SecretStore.Delete(key)
+}
+
+func TestProxyKeychainErrorPreventsDBDivergence(t *testing.T) {
+	dir := t.TempDir()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mem := macos.NewMemorySecretStore()
+	// Seed legacy key to ensure URL change clears legacy key too.
+	if _, _, err := db.SaveProxy(ProxyRecord{
+		ID: GlobalProxyID, Scope: "global", Name: "初始代理", URL: "http://127.0.0.1:8080", Username: "u1",
+	}, "pw1", true, mem); err != nil {
+		t.Fatal(err)
+	}
+	_ = mem.Set(macos.ProxyPasswordKey(GlobalProxyID), "legacy-pw")
+
+	// Failing Keychain Set must fail SaveProxy and leave old DB record intact.
+	failSetStore := &failingSecretStore{SecretStore: mem, failSet: errors.New("keychain locked")}
+	if _, _, err := db.SaveProxy(ProxyRecord{
+		ID: GlobalProxyID, Scope: "global", Name: "新代理", URL: "http://127.0.0.1:9090", Username: "u2",
+	}, "pw2", true, failSetStore); err == nil {
+		t.Fatalf("expected SaveProxy to fail when Keychain Set fails")
+	}
+	gp, _ := db.GetGlobalProxy()
+	if gp == nil || gp.URL != "http://127.0.0.1:8080" {
+		t.Fatalf("expected old global proxy preserved after Keychain Set failure, got %+v", gp)
+	}
+
+	// Failing Keychain Delete must fail DeleteGlobalProxy and preserve DB record.
+	failDelStore := &failingSecretStore{SecretStore: mem, failDelete: errors.New("keychain denied")}
+	if err := db.DeleteGlobalProxy(failDelStore); err == nil {
+		t.Fatalf("expected DeleteGlobalProxy to fail when Keychain Delete fails")
+	}
+	gp, _ = db.GetGlobalProxy()
+	if gp == nil {
+		t.Fatalf("expected global proxy row preserved when Keychain Delete fails")
+	}
+
+	// Changing URL with blank password when Keychain works must clear both endpoint and legacy keys.
+	if _, changed, err := db.SaveProxy(ProxyRecord{
+		ID: GlobalProxyID, Scope: "global", Name: "无密代理", URL: "http://127.0.0.1:9090",
+	}, "", false, mem); err != nil || !changed {
+		t.Fatalf("SaveProxy url change: changed=%v err=%v", changed, err)
+	}
+	cfg, err := db.LoadProxyConfig(GlobalProxyID, mem)
+	if err != nil {
+		t.Fatalf("LoadProxyConfig: %v", err)
+	}
+	if cfg.Password != "" {
+		t.Fatalf("expected legacy and old endpoint passwords cleared on URL change, got %q", cfg.Password)
 	}
 }

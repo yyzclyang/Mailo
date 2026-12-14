@@ -64,10 +64,14 @@ type MessageRecord struct {
 	BodySizeBytes  int64
 }
 
+// ErrUIDValidityMismatch indicates a folder's persisted UIDVALIDITY differs from the caller's generation.
+var ErrUIDValidityMismatch = errors.New("folder uid_validity mismatch")
+
 // PendingFlagOp represents one persisted offline/pending \Seen flag intent per message.
 type PendingFlagOp struct {
 	Identity   MessageIdentity
 	TargetSeen bool
+	OpVersion  int64
 	UpdatedAt  time.Time
 }
 
@@ -100,7 +104,7 @@ func (d *DB) UpsertFolders(accountID string, folders []FolderRecord) error {
 				display_name = excluded.display_name,
 				special_use = excluded.special_use,
 				no_select = excluded.no_select,
-				uid_validity = CASE WHEN excluded.uid_validity > 0 THEN excluded.uid_validity ELSE folders.uid_validity END,
+				uid_validity = CASE WHEN folders.uid_validity = 0 AND excluded.uid_validity > 0 THEN excluded.uid_validity ELSE folders.uid_validity END,
 				unread_count = CASE WHEN excluded.unread_known = 1 THEN excluded.unread_count ELSE folders.unread_count END,
 				unread_known = CASE WHEN excluded.unread_known = 1 THEN 1 ELSE folders.unread_known END,
 				oldest_loaded_uid = CASE WHEN excluded.oldest_loaded_uid > 0 THEN excluded.oldest_loaded_uid ELSE folders.oldest_loaded_uid END,
@@ -191,7 +195,9 @@ func (d *DB) GetFolder(accountID, folderName string) (*FolderRecord, error) {
 	return &f, nil
 }
 
-// UpdateFolderSyncState updates UIDVALIDITY, unread count, pagination cursor, and sync timestamp.
+// UpdateFolderSyncState updates UIDVALIDITY (only when previously unset), unread count,
+// pagination cursor, and sync timestamp. It refuses to silently overwrite an existing non-zero
+// UIDVALIDITY with a different generation.
 func (d *DB) UpdateFolderSyncState(accountID, folderName string, uidValidity uint32, unreadCount int, unreadKnown bool, oldestUID uint32, hasMore bool) error {
 	uk, hm := 0, 0
 	if unreadKnown {
@@ -200,46 +206,90 @@ func (d *DB) UpdateFolderSyncState(accountID, folderName string, uidValidity uin
 	if hasMore {
 		hm = 1
 	}
-	_, err := d.sql.Exec(`
+	res, err := d.sql.Exec(`
 		UPDATE folders
-		SET uid_validity = ?,
+		SET uid_validity = CASE WHEN uid_validity = 0 AND ? > 0 THEN ? ELSE uid_validity END,
 		    unread_count = CASE WHEN ? = 1 THEN ? ELSE unread_count END,
 		    unread_known = CASE WHEN ? = 1 THEN 1 ELSE unread_known END,
 		    oldest_loaded_uid = ?,
 		    has_more = ?,
 		    synced_at = ?
-		WHERE account_id = ? AND name = ?
-	`, uidValidity, uk, unreadCount, uk, oldestUID, hm, time.Now().Unix(), accountID, folderName)
-	return err
+		WHERE account_id = ? AND name = ? AND (uid_validity = 0 OR uid_validity = ?)
+	`, uidValidity, uidValidity, uk, unreadCount, uk, oldestUID, hm, time.Now().Unix(), accountID, folderName, uidValidity)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		var cur uint32
+		if qErr := d.sql.QueryRow(`SELECT uid_validity FROM folders WHERE account_id = ? AND name = ?`, accountID, folderName).Scan(&cur); qErr == nil && cur != 0 && cur != uidValidity {
+			return ErrUIDValidityMismatch
+		}
+	}
+	return nil
 }
 
-// HandleUIDValidityChange checks whether folder's UIDVALIDITY changed. If it changed from a
-// non-zero value, it drops stale messages/inline resources/pending_ops for that folder,
-// resets the pagination cursor, and returns the dropped pending ops so the caller can notify the user.
+// HandleUIDValidityChange checks whether folder's UIDVALIDITY changed inside a single transaction.
+// If previously 0, it initializes uid_validity to newUIDValidity without rebuilding.
+// If it changed from a non-zero value, it atomically drops stale messages/inline resources/pending_ops/FTS
+// for that folder, resets the pagination cursor, and returns the dropped pending ops so the caller can notify the user.
 func (d *DB) HandleUIDValidityChange(accountID, folderName string, newUIDValidity uint32) ([]PendingFlagOp, bool, error) {
-	f, err := d.GetFolder(accountID, folderName)
-	if err != nil || f == nil {
-		return nil, false, err
-	}
-	if f.UIDValidity == 0 || f.UIDValidity == newUIDValidity {
+	if newUIDValidity == 0 {
 		return nil, false, nil
 	}
-
-	dropped, err := d.ListPendingFlagOpsByFolder(accountID, folderName)
-	if err != nil {
-		return nil, false, err
-	}
-
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return nil, false, err
 	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var curUIDValidity uint32
+	err = tx.QueryRow(`SELECT uid_validity FROM folders WHERE account_id = ? AND name = ?`, accountID, folderName).Scan(&curUIDValidity)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if curUIDValidity == newUIDValidity {
+		return nil, false, nil
+	}
+	if curUIDValidity == 0 {
+		if _, err := tx.Exec(`UPDATE folders SET uid_validity = ? WHERE account_id = ? AND name = ?`, newUIDValidity, accountID, folderName); err != nil {
+			return nil, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		tx = nil
+		return nil, false, nil
+	}
+
+	rows, err := tx.Query(`
+		SELECT account_id, folder_name, uid_validity, uid, target_seen, op_version, updated_at
+		FROM pending_ops
+		WHERE account_id = ? AND folder_name = ?
+		ORDER BY updated_at ASC
+	`, accountID, folderName)
+	if err != nil {
+		return nil, false, err
+	}
+	dropped, scanErr := scanPendingOps(rows)
+	rows.Close()
+	if scanErr != nil {
+		return nil, false, scanErr
+	}
+
 	if _, err := tx.Exec(`DELETE FROM messages WHERE account_id = ? AND folder_name = ?`, accountID, folderName); err != nil {
-		_ = tx.Rollback()
 		return nil, false, err
 	}
 	if _, err := tx.Exec(`DELETE FROM pending_ops WHERE account_id = ? AND folder_name = ?`, accountID, folderName); err != nil {
-		_ = tx.Rollback()
+		return nil, false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM message_fts WHERE account_id = ? AND folder_name = ?`, accountID, folderName); err != nil {
 		return nil, false, err
 	}
 	if _, err := tx.Exec(`
@@ -247,13 +297,12 @@ func (d *DB) HandleUIDValidityChange(accountID, folderName string, newUIDValidit
 		SET uid_validity = ?, oldest_loaded_uid = 0, has_more = 0, synced_at = ?
 		WHERE account_id = ? AND name = ?
 	`, newUIDValidity, time.Now().Unix(), accountID, folderName); err != nil {
-		_ = tx.Rollback()
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
-	_ = d.DeleteFolderFTS(accountID, folderName)
+	tx = nil
 	return dropped, true, nil
 }
 
@@ -581,10 +630,11 @@ func (d *DB) QueuePendingFlagOp(id MessageIdentity, targetSeen bool) (bool, erro
 		seenInt = 1
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO pending_ops (account_id, folder_name, uid_validity, uid, target_seen, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO pending_ops (account_id, folder_name, uid_validity, uid, target_seen, op_version, updated_at)
+		VALUES (?, ?, ?, ?, ?, 1, ?)
 		ON CONFLICT(account_id, folder_name, uid_validity, uid) DO UPDATE SET
 			target_seen = excluded.target_seen,
+			op_version = pending_ops.op_version + 1,
 			updated_at = excluded.updated_at
 	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID, seenInt, time.Now().Unix()); err != nil {
 		_ = tx.Rollback()
@@ -622,7 +672,7 @@ func (d *DB) QueuePendingFlagOp(id MessageIdentity, targetSeen bool) (bool, erro
 // ListPendingFlagOps returns all pending flag operations for accountID ordered oldest-first.
 func (d *DB) ListPendingFlagOps(accountID string) ([]PendingFlagOp, error) {
 	rows, err := d.sql.Query(`
-		SELECT account_id, folder_name, uid_validity, uid, target_seen, updated_at
+		SELECT account_id, folder_name, uid_validity, uid, target_seen, op_version, updated_at
 		FROM pending_ops
 		WHERE account_id = ?
 		ORDER BY updated_at ASC
@@ -637,7 +687,7 @@ func (d *DB) ListPendingFlagOps(accountID string) ([]PendingFlagOp, error) {
 // ListPendingFlagOpsByFolder returns pending flag ops for a single folder.
 func (d *DB) ListPendingFlagOpsByFolder(accountID, folderName string) ([]PendingFlagOp, error) {
 	rows, err := d.sql.Query(`
-		SELECT account_id, folder_name, uid_validity, uid, target_seen, updated_at
+		SELECT account_id, folder_name, uid_validity, uid, target_seen, op_version, updated_at
 		FROM pending_ops
 		WHERE account_id = ? AND folder_name = ?
 		ORDER BY updated_at ASC
@@ -657,7 +707,7 @@ func scanPendingOps(rows *sql.Rows) ([]PendingFlagOp, error) {
 		var updated int64
 		if err := rows.Scan(
 			&op.Identity.AccountID, &op.Identity.FolderName, &op.Identity.UIDValidity, &op.Identity.UID,
-			&seenInt, &updated,
+			&seenInt, &op.OpVersion, &updated,
 		); err != nil {
 			return nil, err
 		}
@@ -668,7 +718,7 @@ func scanPendingOps(rows *sql.Rows) ([]PendingFlagOp, error) {
 	return out, rows.Err()
 }
 
-// RemovePendingFlagOp deletes a confirmed/superseded pending flag operation.
+// RemovePendingFlagOp deletes a pending flag operation unconditionally (used in cleanup/tests).
 func (d *DB) RemovePendingFlagOp(id MessageIdentity) error {
 	_, err := d.sql.Exec(`
 		DELETE FROM pending_ops
@@ -677,7 +727,64 @@ func (d *DB) RemovePendingFlagOp(id MessageIdentity) error {
 	return err
 }
 
-// UpdateMessageUnreadFromServer applies server's authoritative unread state (when no pending op exists).
+// RemovePendingFlagOpVersion deletes a pending flag operation only if its op_version still matches.
+// Returns true if the row was deleted, false if a newer local intent has already superseded it.
+func (d *DB) RemovePendingFlagOpVersion(id MessageIdentity, opVersion int64) (bool, error) {
+	res, err := d.sql.Exec(`
+		DELETE FROM pending_ops
+		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ? AND op_version = ?
+	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID, opVersion)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ConfirmPendingFlagOp atomically removes a synced pending op ONLY when its op_version matches,
+// and updates messages.unread to match targetSeen. If a newer user toggle incremented op_version
+// while the network request was in flight, it leaves both pending_ops and messages.unread untouched
+// and returns (false, nil).
+func (d *DB) ConfirmPendingFlagOp(id MessageIdentity, opVersion int64, targetSeen bool) (bool, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return false, err
+	}
+	res, err := tx.Exec(`
+		DELETE FROM pending_ops
+		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ? AND op_version = ?
+	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID, opVersion)
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if n == 0 {
+		_ = tx.Rollback()
+		return false, nil
+	}
+	unreadInt := 1
+	if targetSeen {
+		unreadInt = 0
+	}
+	if _, err := tx.Exec(`
+		UPDATE messages SET unread = ?
+		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
+	`, unreadInt, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// UpdateMessageUnreadFromServer applies server's authoritative unread state only when no pending op exists.
 func (d *DB) UpdateMessageUnreadFromServer(id MessageIdentity, unread bool) error {
 	u := 0
 	if unread {
@@ -686,6 +793,12 @@ func (d *DB) UpdateMessageUnreadFromServer(id MessageIdentity, unread bool) erro
 	_, err := d.sql.Exec(`
 		UPDATE messages SET unread = ?
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
-	`, u, id.AccountID, id.FolderName, id.UIDValidity, id.UID)
+		  AND NOT EXISTS (
+			SELECT 1 FROM pending_ops
+			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
+		  )
+	`, u,
+		id.AccountID, id.FolderName, id.UIDValidity, id.UID,
+		id.AccountID, id.FolderName, id.UIDValidity, id.UID)
 	return err
 }

@@ -961,7 +961,7 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 						a.mu.Lock()
 						a.cancelRemoteImageFetchLocked()
 						a.mu.Unlock()
-						a.settings.GlobalStatus = "已保存全局代理（地址变更，已重置远程图片许可）"
+						a.settings.GlobalStatus = "已保存全局代理（地址变更，已重置代理密码与远程图片许可）"
 					} else {
 						a.settings.GlobalStatus = "已保存全局代理"
 					}

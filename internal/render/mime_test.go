@@ -77,3 +77,36 @@ func TestParseMIMEChineseGBKInlineAndSanitizedAttachment(t *testing.T) {
 		t.Fatalf("expected non-empty snippet")
 	}
 }
+
+func TestParseMIMEOversizedAttachmentFlaggedTooLarge(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("From: sender@example.com\r\n")
+	buf.WriteString("To: user@example.com\r\n")
+	buf.WriteString("Subject: Oversized Attachment\r\n")
+	buf.WriteString("MIME-Version: 1.0\r\n")
+	buf.WriteString("Content-Type: multipart/mixed; boundary=\"big\"\r\n\r\n")
+	buf.WriteString("--big\r\n")
+	buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+	buf.WriteString("Body text\r\n")
+	buf.WriteString("--big\r\n")
+	buf.WriteString("Content-Type: application/octet-stream\r\n")
+	buf.WriteString("Content-Disposition: attachment; filename=\"huge.bin\"\r\n")
+	buf.WriteString("Content-Transfer-Encoding: binary\r\n\r\n")
+	buf.Write(bytes.Repeat([]byte{'A'}, maxMIMEPartBytes+16))
+	buf.WriteString("\r\n--big--\r\n")
+
+	parsed, err := ParseMIME(buf.Bytes())
+	if err != nil {
+		t.Fatalf("ParseMIME: %v", err)
+	}
+	if len(parsed.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(parsed.Attachments))
+	}
+	att := parsed.Attachments[0]
+	if !att.TooLarge {
+		t.Fatalf("expected oversized attachment to be flagged TooLarge=true")
+	}
+	if len(att.Data) != 0 {
+		t.Fatalf("expected oversized attachment Data to be nil/empty instead of silently truncated, got %d bytes", len(att.Data))
+	}
+}

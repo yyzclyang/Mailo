@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -61,12 +62,16 @@ type ParsedInline struct {
 	Data        []byte
 }
 
+// ErrAttachmentTooLarge is returned when an attachment exceeds MaxMIMEPartBytes.
+var ErrAttachmentTooLarge = errors.New("attachment exceeds maximum size limit")
+
 // ParsedAttachment holds an attachment extracted from a MIME message.
 type ParsedAttachment struct {
 	ID          string
 	Filename    string
 	ContentType string
 	Size        int64
+	TooLarge    bool
 	Data        []byte
 }
 
@@ -124,18 +129,20 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 			cid := NormalizeCID(h.Get("Content-ID"))
 			disp, dispParams, _ := h.ContentDisposition()
 
-			data, rErr := readLimited(p.Body, maxMIMEPartBytes)
+			data, exceeded, rErr := readLimited(p.Body, maxMIMEPartBytes)
 			if rErr != nil && len(data) == 0 {
 				continue
 			}
 
 			// Inline image or CID-referenced asset.
 			if cid != "" && !strings.HasPrefix(ct, "text/") {
-				out.Inlines = append(out.Inlines, ParsedInline{
-					CID:         cid,
-					ContentType: ct,
-					Data:        data,
-				})
+				if !exceeded {
+					out.Inlines = append(out.Inlines, ParsedInline{
+						CID:         cid,
+						ContentType: ct,
+						Data:        data,
+					})
+				}
 				continue
 			}
 			if disp == "attachment" {
@@ -144,13 +151,19 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				if name == "" {
 					name = params["name"]
 				}
-				out.Attachments = append(out.Attachments, ParsedAttachment{
+				att := ParsedAttachment{
 					ID:          fmt.Sprintf("att-%d", attIdx),
 					Filename:    SanitizeFilename(DecodeHeader(name)),
 					ContentType: ct,
 					Size:        int64(len(data)),
-					Data:        data,
-				})
+					TooLarge:    exceeded,
+				}
+				if !exceeded {
+					att.Data = data
+				} else {
+					att.Size = maxMIMEPartBytes + 1
+				}
+				out.Attachments = append(out.Attachments, att)
 				continue
 			}
 
@@ -167,13 +180,19 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				if name == "" {
 					name = params["name"]
 				}
-				out.Attachments = append(out.Attachments, ParsedAttachment{
+				att := ParsedAttachment{
 					ID:          fmt.Sprintf("att-%d", attIdx),
 					Filename:    SanitizeFilename(DecodeHeader(name)),
 					ContentType: ct,
 					Size:        int64(len(data)),
-					Data:        data,
-				})
+					TooLarge:    exceeded,
+				}
+				if !exceeded {
+					att.Data = data
+				} else {
+					att.Size = maxMIMEPartBytes + 1
+				}
+				out.Attachments = append(out.Attachments, att)
 			}
 
 		case *gomail.AttachmentHeader:
@@ -183,11 +202,11 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				name = params["name"]
 			}
 			cid := NormalizeCID(h.Get("Content-ID"))
-			data, rErr := readLimited(p.Body, maxMIMEPartBytes)
+			data, exceeded, rErr := readLimited(p.Body, maxMIMEPartBytes)
 			if rErr != nil && len(data) == 0 {
 				continue
 			}
-			if cid != "" && strings.HasPrefix(strings.ToLower(ct), "image/") {
+			if cid != "" && strings.HasPrefix(strings.ToLower(ct), "image/") && !exceeded {
 				out.Inlines = append(out.Inlines, ParsedInline{
 					CID:         cid,
 					ContentType: strings.ToLower(strings.TrimSpace(ct)),
@@ -195,13 +214,19 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				})
 			}
 			attIdx++
-			out.Attachments = append(out.Attachments, ParsedAttachment{
+			att := ParsedAttachment{
 				ID:          fmt.Sprintf("att-%d", attIdx),
 				Filename:    SanitizeFilename(DecodeHeader(name)),
 				ContentType: strings.ToLower(strings.TrimSpace(ct)),
 				Size:        int64(len(data)),
-				Data:        data,
-			})
+				TooLarge:    exceeded,
+			}
+			if !exceeded {
+				att.Data = data
+			} else {
+				att.Size = maxMIMEPartBytes + 1
+			}
+			out.Attachments = append(out.Attachments, att)
 		}
 	}
 
@@ -217,8 +242,12 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 	return out, nil
 }
 
-func readLimited(r io.Reader, limit int64) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(r, limit))
+func readLimited(r io.Reader, limit int64) ([]byte, bool, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(b)) > limit {
+		return b[:limit], true, err
+	}
+	return b, false, err
 }
 
 func decodeCharsetIfNeeded(data []byte, cs string) string {

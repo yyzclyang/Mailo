@@ -180,14 +180,11 @@ func (e *Engine) SyncFolders(ctx context.Context, acc store.AccountRecord) ([]st
 }
 
 // SyncFolder performs initial load (newest pageSize messages) or incremental refresh on folderName:
-// checks UIDVALIDITY, submits pending ops first, reconciles new/removed/flag changes, and updates unread count.
+// checks UIDVALIDITY first, submits remaining pending ops, reconciles new/removed/flag changes, and updates unread count.
 func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folderName string, pageSize int) (*FolderSyncResult, error) {
 	if pageSize <= 0 {
 		pageSize = DefaultPageSize
 	}
-
-	// First submit any pending local flag changes so we never overwrite them with stale server flags.
-	_, _ = e.SyncPendingOps(ctx, acc)
 
 	sess, err := e.OpenSession(ctx, acc)
 	if err != nil {
@@ -206,12 +203,18 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		UIDNext:     mbox.UIDNext,
 	}
 
+	// Handle UIDVALIDITY change BEFORE flushing pending ops so stale ops are atomically dropped and reported.
 	dropped, rebuilt, err := e.db.HandleUIDValidityChange(acc.ID, folderName, mbox.UIDValidity)
 	if err != nil {
 		return nil, err
 	}
 	res.UIDValidityRebuilt = rebuilt
 	res.DroppedPendingOps = dropped
+
+	// Flush remaining pending local flag ops before reading server flags so we never overwrite local intent.
+	if pending, pErr := e.db.ListPendingFlagOps(acc.ID); pErr == nil && len(pending) > 0 {
+		_, _ = e.SyncPendingOps(ctx, acc)
+	}
 
 	// Fetch authoritative unread count for the folder (especially INBOX).
 	unreadCount := 0
@@ -481,6 +484,9 @@ func (e *Engine) FetchAttachment(ctx context.Context, acc store.AccountRecord, i
 	}
 	for _, a := range parsed.Attachments {
 		if a.ID == attachmentID {
+			if a.TooLarge {
+				return "", nil, fmt.Errorf("附件 %s 超过 25 MiB 大小限制: %w", render.SanitizeFilename(a.Filename), render.ErrAttachmentTooLarge)
+			}
 			return render.SanitizeFilename(a.Filename), a.Data, nil
 		}
 	}
@@ -536,8 +542,8 @@ func (e *Engine) SetSeen(ctx context.Context, acc store.AccountRecord, id store.
 }
 
 // SyncPendingOps flushes persisted \Seen operations for acc in serialized order.
-// Verifies UIDVALIDITY and current server flags before writing, removes already-satisfied ops,
-// and leaves unconfirmed ops queued on transient failure.
+// Verifies UIDVALIDITY and current server flags before writing, confirms ops by op_version so
+// concurrent toggles are never swallowed, and leaves unconfirmed ops queued on transient failure.
 func (e *Engine) SyncPendingOps(ctx context.Context, acc store.AccountRecord) (int, error) {
 	if !acc.Enabled {
 		return 0, nil
@@ -551,11 +557,6 @@ func (e *Engine) SyncPendingOps(ctx context.Context, acc store.AccountRecord) (i
 		return 0, err
 	}
 
-	byFolder := make(map[string][]store.PendingFlagOp)
-	for _, op := range ops {
-		byFolder[op.Identity.FolderName] = append(byFolder[op.Identity.FolderName], op)
-	}
-
 	sess, err := e.OpenSession(ctx, acc)
 	if err != nil {
 		return 0, err
@@ -563,63 +564,114 @@ func (e *Engine) SyncPendingOps(ctx context.Context, acc store.AccountRecord) (i
 	defer sess.Close()
 
 	confirmed := 0
-	for folder, folderOps := range byFolder {
-		mbox, err := sess.Client.Select(folder, nil).Wait()
-		if err != nil {
-			return confirmed, fmt.Errorf("SELECT %s for flag sync: %w", folder, err)
+	const maxPasses = 5
+	for pass := 0; pass < maxPasses && len(ops) > 0; pass++ {
+		byFolder := make(map[string][]store.PendingFlagOp)
+		for _, op := range ops {
+			byFolder[op.Identity.FolderName] = append(byFolder[op.Identity.FolderName], op)
 		}
 
-		for _, op := range folderOps {
-			// Never replay an op against a different UIDVALIDITY!
-			if mbox.UIDValidity != op.Identity.UIDValidity {
-				_ = e.db.RemovePendingFlagOp(op.Identity)
-				continue
-			}
+		progress := false
+		superseded := false
 
-			var uidSet imap.UIDSet
-			uidSet.AddNum(imap.UID(op.Identity.UID))
-
-			// Check if message still exists and whether server already reached target state.
-			msgs, err := sess.Client.Fetch(uidSet, &imap.FetchOptions{UID: true, Flags: true}).Collect()
+		for folder, folderOps := range byFolder {
+			mbox, err := sess.Client.Select(folder, nil).Wait()
 			if err != nil {
-				return confirmed, err
+				return confirmed, fmt.Errorf("SELECT %s for flag sync: %w", folder, err)
 			}
-			if len(msgs) == 0 {
-				// Message moved or deleted on server: drop obsolete op.
-				_ = e.db.RemovePendingFlagOp(op.Identity)
+
+			// If folder's persisted UIDVALIDITY differs from server, leave rebuild & dropped-op notification
+			// to SyncFolder/HandleUIDValidityChange instead of silently deleting ops or overwriting uid_validity.
+			fRec, _ := e.db.GetFolder(acc.ID, folder)
+			if fRec != nil && fRec.UIDValidity != 0 && fRec.UIDValidity != mbox.UIDValidity {
 				continue
 			}
 
-			serverSeen := slices.Contains(msgs[0].Flags, imap.FlagSeen)
-			if serverSeen == op.TargetSeen {
-				_ = e.db.RemovePendingFlagOp(op.Identity)
-				confirmed++
-				continue
+			folderSuperseded := false
+			for _, op := range folderOps {
+				// Never replay an op against a different UIDVALIDITY!
+				if mbox.UIDValidity != op.Identity.UIDValidity {
+					if removed, _ := e.db.RemovePendingFlagOpVersion(op.Identity, op.OpVersion); removed {
+						progress = true
+					}
+					continue
+				}
+
+				var uidSet imap.UIDSet
+				uidSet.AddNum(imap.UID(op.Identity.UID))
+
+				// Check if message still exists and whether server already reached target state.
+				msgs, err := sess.Client.Fetch(uidSet, &imap.FetchOptions{UID: true, Flags: true}).Collect()
+				if err != nil {
+					return confirmed, err
+				}
+				if len(msgs) == 0 {
+					// Message moved or deleted on server: drop obsolete op if version unchanged.
+					if removed, _ := e.db.RemovePendingFlagOpVersion(op.Identity, op.OpVersion); removed {
+						progress = true
+					}
+					continue
+				}
+
+				serverSeen := slices.Contains(msgs[0].Flags, imap.FlagSeen)
+				if serverSeen == op.TargetSeen {
+					ok, cErr := e.db.ConfirmPendingFlagOp(op.Identity, op.OpVersion, op.TargetSeen)
+					if cErr != nil {
+						return confirmed, cErr
+					}
+					if ok {
+						confirmed++
+						progress = true
+					} else {
+						superseded = true
+						folderSuperseded = true
+					}
+					continue
+				}
+
+				storeOp := imap.StoreFlagsAdd
+				if !op.TargetSeen {
+					storeOp = imap.StoreFlagsDel
+				}
+				storeCmd := sess.Client.Store(uidSet, &imap.StoreFlags{
+					Op:     storeOp,
+					Silent: true,
+					Flags:  []imap.Flag{imap.FlagSeen},
+				}, nil)
+				if err := storeCmd.Close(); err != nil {
+					return confirmed, err
+				}
+
+				ok, cErr := e.db.ConfirmPendingFlagOp(op.Identity, op.OpVersion, op.TargetSeen)
+				if cErr != nil {
+					return confirmed, cErr
+				}
+				if ok {
+					confirmed++
+					progress = true
+				} else {
+					// A newer local read/unread toggle arrived while STORE was in flight; re-sync on next pass.
+					superseded = true
+					folderSuperseded = true
+				}
 			}
 
-			storeOp := imap.StoreFlagsAdd
-			if !op.TargetSeen {
-				storeOp = imap.StoreFlagsDel
+			// Re-calibrate server unread count only when no newer local toggle is still pending in this folder.
+			if !folderSuperseded {
+				if st, err := sess.Client.Status(folder, &imap.StatusOptions{NumUnseen: true}).Wait(); err == nil && st != nil && st.NumUnseen != nil {
+					if f, _ := e.db.GetFolder(acc.ID, folder); f != nil {
+						_ = e.db.UpdateFolderSyncState(acc.ID, folder, mbox.UIDValidity, int(*st.NumUnseen), true, f.OldestLoadedUID, f.HasMore)
+					}
+				}
 			}
-			storeCmd := sess.Client.Store(uidSet, &imap.StoreFlags{
-				Op:     storeOp,
-				Silent: true,
-				Flags:  []imap.Flag{imap.FlagSeen},
-			}, nil)
-			if err := storeCmd.Close(); err != nil {
-				return confirmed, err
-			}
-
-			_ = e.db.RemovePendingFlagOp(op.Identity)
-			_ = e.db.UpdateMessageUnreadFromServer(op.Identity, !op.TargetSeen)
-			confirmed++
 		}
 
-		// Re-calibrate server unread count after flag writes so local count never double-decrements.
-		if st, err := sess.Client.Status(folder, &imap.StatusOptions{NumUnseen: true}).Wait(); err == nil && st != nil && st.NumUnseen != nil {
-			if f, _ := e.db.GetFolder(acc.ID, folder); f != nil {
-				_ = e.db.UpdateFolderSyncState(acc.ID, folder, mbox.UIDValidity, int(*st.NumUnseen), true, f.OldestLoadedUID, f.HasMore)
-			}
+		if !progress && !superseded {
+			break
+		}
+		ops, err = e.db.ListPendingFlagOps(acc.ID)
+		if err != nil {
+			return confirmed, err
 		}
 	}
 

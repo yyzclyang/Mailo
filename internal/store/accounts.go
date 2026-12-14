@@ -86,6 +86,13 @@ func (d *DB) GetProxy(id string) (*ProxyRecord, error) {
 	return &rec, nil
 }
 
+func normalizedProxyEndpoint(rawURL string) string {
+	if s, h, p, err := netx.ParseProxyURL(rawURL); err == nil {
+		return fmt.Sprintf("%s://%s:%d", strings.ToLower(string(s)), strings.ToLower(h), p)
+	}
+	return strings.ToLower(strings.TrimSpace(rawURL))
+}
+
 // SaveProxy inserts or updates a proxy record and stores its optional password in secrets.
 // Per design 0003, changing the proxy URL automatically resets AllowRemoteImages to false.
 func (d *DB) SaveProxy(rec ProxyRecord, password string, updatePassword bool, secrets macos.SecretStore) (ProxyRecord, bool, error) {
@@ -117,10 +124,62 @@ func (d *DB) SaveProxy(rec ProxyRecord, password string, updatePassword bool, se
 	if err != nil {
 		return rec, false, err
 	}
-	urlChanged := existing != nil && !strings.EqualFold(strings.TrimSpace(existing.URL), rec.URL)
+	normNew := normalizedProxyEndpoint(rec.URL)
+	normOld := ""
+	if existing != nil {
+		normOld = normalizedProxyEndpoint(existing.URL)
+	}
+	urlChanged := existing != nil && normOld != normNew
 	if urlChanged {
 		// Design 0003: changing proxy address automatically resets remote-image permission.
 		rec.AllowRemoteImages = false
+	}
+
+	// Update Keychain BEFORE committing DB changes so Keychain failures never leave DB/secret diverged,
+	// and isolate credentials by proxy endpoint so changing URL with blank password never sends old credentials.
+	newKey := macos.ProxyEndpointPasswordKey(rec.ID, normNew)
+	legacyKey := macos.ProxyPasswordKey(rec.ID)
+	wroteNewKey := false
+	if secrets != nil {
+		if urlChanged {
+			if updatePassword && password != "" {
+				if err := secrets.Set(newKey, password); err != nil {
+					return rec, urlChanged, fmt.Errorf("保存新代理密码失败: %w", err)
+				}
+				wroteNewKey = true
+			} else {
+				if err := secrets.Delete(newKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+					return rec, urlChanged, fmt.Errorf("清理代理密码失败: %w", err)
+				}
+			}
+			// Remove old endpoint & legacy keys so legacy fallback can never leak old credentials to the new host.
+			oldKey := macos.ProxyEndpointPasswordKey(rec.ID, normOld)
+			if oldKey != newKey {
+				if err := secrets.Delete(oldKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+					return rec, urlChanged, fmt.Errorf("清理旧代理密码失败: %w", err)
+				}
+			}
+			if err := secrets.Delete(legacyKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+				return rec, urlChanged, fmt.Errorf("清理旧代理密码失败: %w", err)
+			}
+		} else if updatePassword {
+			if password == "" {
+				if err := secrets.Delete(newKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+					return rec, urlChanged, fmt.Errorf("删除代理密码失败: %w", err)
+				}
+				if err := secrets.Delete(legacyKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+					return rec, urlChanged, fmt.Errorf("删除代理密码失败: %w", err)
+				}
+			} else {
+				if err := secrets.Set(newKey, password); err != nil {
+					return rec, urlChanged, fmt.Errorf("保存代理密码失败: %w", err)
+				}
+				wroteNewKey = true
+				if err := secrets.Delete(legacyKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+					return rec, urlChanged, fmt.Errorf("清理旧代理密码失败: %w", err)
+				}
+			}
+		}
 	}
 
 	now := time.Now()
@@ -141,21 +200,12 @@ func (d *DB) SaveProxy(rec ProxyRecord, password string, updatePassword bool, se
 			updated_at = excluded.updated_at
 	`, rec.ID, rec.Scope, rec.Name, rec.URL, rec.Username, allowInt, now.Unix())
 	if err != nil {
+		if wroteNewKey && secrets != nil && urlChanged {
+			_ = secrets.Delete(newKey)
+		}
 		return rec, false, err
 	}
 
-	if updatePassword && secrets != nil {
-		key := macos.ProxyPasswordKey(rec.ID)
-		if password == "" {
-			if err := secrets.Delete(key); err != nil {
-				return rec, urlChanged, err
-			}
-		} else {
-			if err := secrets.Set(key, password); err != nil {
-				return rec, urlChanged, err
-			}
-		}
-	}
 	return rec, urlChanged, nil
 }
 
@@ -171,11 +221,23 @@ func (d *DB) SetProxyRemoteImages(proxyID string, allow bool) error {
 
 // DeleteGlobalProxy deletes the global proxy record and its Keychain password.
 func (d *DB) DeleteGlobalProxy(secrets macos.SecretStore) error {
-	if _, err := d.sql.Exec(`DELETE FROM proxies WHERE id = ?`, GlobalProxyID); err != nil {
+	existing, err := d.GetProxy(GlobalProxyID)
+	if err != nil {
 		return err
 	}
 	if secrets != nil {
-		_ = secrets.Delete(macos.ProxyPasswordKey(GlobalProxyID))
+		if existing != nil {
+			norm := normalizedProxyEndpoint(existing.URL)
+			if err := secrets.Delete(macos.ProxyEndpointPasswordKey(GlobalProxyID, norm)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+				return fmt.Errorf("删除全局代理密码失败: %w", err)
+			}
+		}
+		if err := secrets.Delete(macos.ProxyPasswordKey(GlobalProxyID)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+			return fmt.Errorf("删除全局代理密码失败: %w", err)
+		}
+	}
+	if _, err := d.sql.Exec(`DELETE FROM proxies WHERE id = ?`, GlobalProxyID); err != nil {
+		return err
 	}
 	return nil
 }
@@ -190,10 +252,21 @@ func (d *DB) LoadProxyConfig(proxyID string, secrets macos.SecretStore) (*netx.P
 	if err != nil {
 		return nil, err
 	}
+	norm := normalizedProxyEndpoint(rec.URL)
 	var pw string
 	if secrets != nil {
-		if v, err := secrets.Get(macos.ProxyPasswordKey(rec.ID)); err == nil {
+		v, err := secrets.Get(macos.ProxyEndpointPasswordKey(rec.ID, norm))
+		if err == nil {
 			pw = v
+		} else if errors.Is(err, macos.ErrSecretNotFound) {
+			// Fallback to legacy key only for records persisted before endpoint-scoped keys.
+			if legacy, lErr := secrets.Get(macos.ProxyPasswordKey(rec.ID)); lErr == nil {
+				pw = legacy
+			} else if !errors.Is(lErr, macos.ErrSecretNotFound) {
+				return nil, fmt.Errorf("读取代理密码失败: %w", lErr)
+			}
+		} else {
+			return nil, fmt.Errorf("读取代理密码失败: %w", err)
 		}
 	}
 	return &netx.ProxyConfig{
@@ -416,6 +489,14 @@ func (d *DB) DeleteAccount(accountID string, secrets macos.SecretStore) error {
 		return err
 	}
 
+	var customProxy *ProxyRecord
+	if customProxyID.Valid && customProxyID.String != "" && customProxyID.String != GlobalProxyID {
+		customProxy, err = d.GetProxy(customProxyID.String)
+		if err != nil {
+			return err
+		}
+	}
+
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return err
@@ -436,10 +517,26 @@ func (d *DB) DeleteAccount(accountID string, secrets macos.SecretStore) error {
 	_ = d.DeleteAccountFTS(accountID)
 
 	if secrets != nil {
-		_ = secrets.Delete(macos.AccountPasswordKey(accountID))
-		_ = secrets.Delete(macos.AccountRefreshTokenKey(accountID))
+		var secretErrs []error
+		if err := secrets.Delete(macos.AccountPasswordKey(accountID)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+			secretErrs = append(secretErrs, err)
+		}
+		if err := secrets.Delete(macos.AccountRefreshTokenKey(accountID)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+			secretErrs = append(secretErrs, err)
+		}
 		if customProxyID.Valid && customProxyID.String != "" && customProxyID.String != GlobalProxyID {
-			_ = secrets.Delete(macos.ProxyPasswordKey(customProxyID.String))
+			if customProxy != nil {
+				norm := normalizedProxyEndpoint(customProxy.URL)
+				if err := secrets.Delete(macos.ProxyEndpointPasswordKey(customProxyID.String, norm)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+					secretErrs = append(secretErrs, err)
+				}
+			}
+			if err := secrets.Delete(macos.ProxyPasswordKey(customProxyID.String)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
+				secretErrs = append(secretErrs, err)
+			}
+		}
+		if len(secretErrs) > 0 {
+			return fmt.Errorf("清理账户钥匙串凭据失败: %w", errors.Join(secretErrs...))
 		}
 	}
 	return nil

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -95,5 +96,114 @@ func TestMessagesCascadeUIDValidityAndPendingOps(t *testing.T) {
 	msgs2, _ := db.ListMessages(acc2.ID, "INBOX", 50)
 	if len(msgs2) != 1 || msgs2[0].Subject != "Keep Me" {
 		t.Fatalf("acc2 messages should remain intact after acc1 deletion: %+v", msgs2)
+	}
+}
+
+func TestUIDValidityProtectionAndVersionedPendingOps(t *testing.T) {
+	dir := t.TempDir()
+	secrets := macos.NewMemorySecretStore()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "ver@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.UpsertFolders(acc.ID, []FolderRecord{{
+		AccountID: acc.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 100, UnreadCount: 3, UnreadKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// UpsertFolders must NOT silently overwrite an existing non-zero UIDVALIDITY (e.g. during SyncFolders).
+	if err := db.UpsertFolders(acc.ID, []FolderRecord{{
+		AccountID: acc.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 200, UnreadCount: 3, UnreadKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := db.GetFolder(acc.ID, "INBOX")
+	if f == nil || f.UIDValidity != 100 {
+		t.Fatalf("expected UpsertFolders to preserve existing UIDValidity=100, got %+v", f)
+	}
+
+	// UpdateFolderSyncState must reject a mismatched UIDVALIDITY instead of silently flipping generations.
+	if err := db.UpdateFolderSyncState(acc.ID, "INBOX", 200, 3, true, 1, false); !errors.Is(err, ErrUIDValidityMismatch) {
+		t.Fatalf("expected ErrUIDValidityMismatch, got %v", err)
+	}
+
+	id := MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 100, UID: 42}
+	if err := db.UpsertMessageHeaders([]MessageRecord{
+		{Identity: id, FromName: "Alice", Subject: "Toggle Race", ReceivedAt: time.Now(), Unread: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// User marks message read (op_version=1).
+	if _, err := db.QueuePendingFlagOp(id, true); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := db.ListPendingFlagOps(acc.ID)
+	if err != nil || len(ops) != 1 || ops[0].OpVersion != 1 || !ops[0].TargetSeen {
+		t.Fatalf("expected op_version=1 target_seen=true, got %+v err=%v", ops, err)
+	}
+
+	// While STORE +FLAGS (\Seen) is in flight, user immediately marks message unread (op_version=2).
+	if _, err := db.QueuePendingFlagOp(id, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Slow worker finishes v1 and attempts to confirm it: must NOT delete v2 or overwrite unread=true!
+	confirmed, err := db.ConfirmPendingFlagOp(id, 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if confirmed {
+		t.Fatalf("expected stale op_version=1 confirmation to return confirmed=false")
+	}
+	ops, _ = db.ListPendingFlagOps(acc.ID)
+	if len(ops) != 1 || ops[0].OpVersion != 2 || ops[0].TargetSeen {
+		t.Fatalf("expected v2 unread op preserved, got %+v", ops)
+	}
+	msg, _, _ := db.LoadMessageBody(id)
+	if msg == nil || !msg.Unread {
+		t.Fatalf("expected local message unread=true preserved after stale confirmation, got %+v", msg)
+	}
+
+	// Server flag reconciliation must also not overwrite unread while v2 pending op exists.
+	if err := db.UpdateMessageUnreadFromServer(id, false); err != nil {
+		t.Fatal(err)
+	}
+	msg, _, _ = db.LoadMessageBody(id)
+	if msg == nil || !msg.Unread {
+		t.Fatalf("expected UpdateMessageUnreadFromServer to skip message with pending op")
+	}
+
+	// Confirming v2 succeeds and clears pending_ops.
+	confirmed, err = db.ConfirmPendingFlagOp(id, 2, false)
+	if err != nil || !confirmed {
+		t.Fatalf("expected op_version=2 confirmation to succeed, confirmed=%v err=%v", confirmed, err)
+	}
+	ops, _ = db.ListPendingFlagOps(acc.ID)
+	if len(ops) != 0 {
+		t.Fatalf("expected pending_ops empty after v2 confirm, got %+v", ops)
+	}
+
+	// Re-queue an op and trigger HandleUIDValidityChange -> must atomically clear messages, pending_ops, FTS.
+	if _, err := db.QueuePendingFlagOp(id, true); err != nil {
+		t.Fatal(err)
+	}
+	dropped, rebuilt, err := db.HandleUIDValidityChange(acc.ID, "INBOX", 200)
+	if err != nil || !rebuilt || len(dropped) != 1 || dropped[0].Identity != id {
+		t.Fatalf("HandleUIDValidityChange: rebuilt=%v dropped=%+v err=%v", rebuilt, dropped, err)
+	}
+	fAfter, _ := db.GetFolder(acc.ID, "INBOX")
+	if fAfter == nil || fAfter.UIDValidity != 200 {
+		t.Fatalf("expected folder UIDValidity updated to 200, got %+v", fAfter)
 	}
 }
