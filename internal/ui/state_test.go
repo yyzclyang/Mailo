@@ -5,6 +5,7 @@ import (
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"mailo/internal/sample"
 	"mailo/internal/store"
 )
 
@@ -347,5 +348,57 @@ func TestProductionEmptyStateAndFourProviderFormsRender(t *testing.T) {
 	}
 	if mailItems[5].Label != "切换到 c@qq.com" || mailItems[5].Accelerator != "CmdOrCtrl+2" {
 		t.Fatalf("unexpected second account menu item: %q (%q)", mailItems[5].Label, mailItems[5].Accelerator)
+	}
+}
+
+func TestServerUnreadTotalPreservedAcrossLocalReadAndRefresh(t *testing.T) {
+	st := NewPrototypeState(store.DefaultLayoutPrefs())
+	inbox := st.CurrentFolder()
+	if inbox == nil || len(inbox.Emails) < 2 {
+		t.Fatalf("expected non-empty prototype inbox")
+	}
+
+	// Simulate authoritative server total (120 unread) when only a partial page is loaded locally.
+	inbox.UnreadKnown = true
+	inbox.UnreadCount = 120
+	var firstUnread *sample.Email
+	for _, m := range inbox.Emails {
+		if m.Unread {
+			firstUnread = m
+			break
+		}
+	}
+	if firstUnread == nil {
+		t.Fatalf("expected an unread email in sample inbox")
+	}
+
+	if !st.MarkReadIfEnabled(firstUnread) {
+		t.Fatalf("expected MarkReadIfEnabled to succeed")
+	}
+	if inbox.UnreadCount != 119 {
+		t.Fatalf("expected authoritative server unread 120 -> 119 (not local page count), got %d", inbox.UnreadCount)
+	}
+
+	st.BeginSelectEmail(firstUnread)
+	if !st.ToggleSelectedRead() {
+		t.Fatalf("expected ToggleSelectedRead to succeed")
+	}
+	if inbox.UnreadCount != 120 {
+		t.Fatalf("expected unread 119 -> 120 after toggling back unread, got %d", inbox.UnreadCount)
+	}
+
+	// Incoming 5 unread emails while browsing history bumps 120 -> 125; removing 2 drops 125 -> 123;
+	// flushing pending banner into visible list keeps 123 unchanged.
+	st.SimulateIncomingFive(false)
+	if inbox.UnreadCount != 125 {
+		t.Fatalf("expected unread 125 after 5 incoming, got %d", inbox.UnreadCount)
+	}
+	st.SimulateRemoveTwoPending()
+	if inbox.UnreadCount != 123 {
+		t.Fatalf("expected unread 123 after removing 2 pending, got %d", inbox.UnreadCount)
+	}
+	st.FlushPendingNew()
+	if inbox.UnreadCount != 123 {
+		t.Fatalf("expected unread 123 preserved after FlushPendingNew, got %d", inbox.UnreadCount)
 	}
 }

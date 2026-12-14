@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"fmt"
 	"math/big"
 	"net"
@@ -295,5 +296,100 @@ func TestEngineCancelAccountClosesActiveSessionAndContext(t *testing.T) {
 	freshCtx := eng.AccountContext(acc.ID)
 	if freshCtx.Err() != nil {
 		t.Fatalf("expected fresh AccountContext after CancelAccount, got %v", freshCtx.Err())
+	}
+}
+
+func TestSelectiveBodyPeekAndOnDemandPartAttachmentFetch(t *testing.T) {
+	srvAddr, rootPool, user := startTestIMAPMemServer(t, "part@qq.com", "pw-part")
+	host, portStr, _ := net.SplitHostPort(srvAddr)
+	port, _ := strconv.Atoi(portStr)
+
+	pdfPayload := []byte("%PDF-1.7 ON-DEMAND-ATTACHMENT-CONTENT-OK")
+	raw := fmt.Sprintf(
+		"From: Alice <alice@example.com>\r\n"+
+			"To: part@qq.com\r\n"+
+			"Subject: Multipart Attachment Test\r\n"+
+			"Date: %s\r\n"+
+			"MIME-Version: 1.0\r\n"+
+			"Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n"+
+			"--bnd\r\n"+
+			"Content-Type: text/plain; charset=utf-8\r\n\r\n"+
+			"纯文本正文内容\r\n"+
+			"--bnd\r\n"+
+			"Content-Type: text/html; charset=utf-8\r\n\r\n"+
+			"<p>HTML 正文内容</p>\r\n"+
+			"--bnd\r\n"+
+			"Content-Type: application/pdf\r\n"+
+			"Content-Disposition: attachment; filename=\"report.pdf\"\r\n"+
+			"Content-Transfer-Encoding: base64\r\n\r\n"+
+			"%s\r\n"+
+			"--bnd--\r\n",
+		time.Now().Format(time.RFC1123Z),
+		base64.StdEncoding.EncodeToString(pdfPayload),
+	)
+	uSess := imapmemserver.NewUserSession(user)
+	if _, err := uSess.Append("INBOX", bytes.NewReader([]byte(raw)), &imap.AppendOptions{Time: time.Now()}); err != nil {
+		t.Fatalf("append multipart msg: %v", err)
+	}
+	_ = uSess.Close()
+
+	dir := t.TempDir()
+	db, err := store.OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "qq", Email: "part@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw-part", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(db, secrets, netx.NewDialer())
+	eng.ConnectOptionsFunc = func(store.AccountRecord) *mail.ConnectOptions {
+		return &mail.ConnectOptions{
+			HostOverride: host,
+			PortOverride: port,
+			TLSConfig:    &tls.Config{RootCAs: rootPool, ServerName: "127.0.0.1"},
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if _, err := eng.SyncFolders(ctx, acc); err != nil {
+		if strings.Contains(err.Error(), "operation not permitted") {
+			t.Skip("sandbox blocks local TCP connect")
+		}
+		t.Fatalf("SyncFolders: %v", err)
+	}
+	if _, err := eng.SyncFolder(ctx, acc, "INBOX", 20); err != nil {
+		t.Fatalf("SyncFolder: %v", err)
+	}
+	msgs, err := db.ListMessages(acc.ID, "INBOX", 0)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d err=%v", len(msgs), err)
+	}
+
+	bodyRec, _, err := eng.FetchBody(ctx, acc, msgs[0].Identity)
+	if err != nil {
+		t.Fatalf("FetchBody: %v", err)
+	}
+	if !strings.Contains(bodyRec.BodyPlain, "纯文本正文内容") || !strings.Contains(bodyRec.BodyHTML, "HTML 正文内容") {
+		t.Fatalf("unexpected selective body result: plain=%q html=%q", bodyRec.BodyPlain, bodyRec.BodyHTML)
+	}
+	if len(bodyRec.Attachments) != 1 || bodyRec.Attachments[0].Filename != "report.pdf" || bodyRec.Attachments[0].PartID == "" {
+		t.Fatalf("expected attachment metadata with PartID recorded without full download, got %+v", bodyRec.Attachments)
+	}
+
+	name, data, err := eng.FetchAttachment(ctx, acc, msgs[0].Identity, bodyRec.Attachments[0].ID)
+	if err != nil {
+		t.Fatalf("FetchAttachment: %v", err)
+	}
+	if name != "report.pdf" || !bytes.Equal(data, pdfPayload) {
+		t.Fatalf("unexpected attachment download: name=%q data=%q", name, string(data))
 	}
 }

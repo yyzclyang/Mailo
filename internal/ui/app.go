@@ -25,6 +25,7 @@ import (
 // isolated WebView reader, settings, sync engine, and layout persistence.
 type PrototypeApp struct {
 	mu                sync.Mutex
+	readerMu          sync.Mutex // serializes WebView Clear/Show; always acquire BEFORE mu
 	state             *State
 	prefsStore        *store.PrefsStore
 	db                *store.DB
@@ -452,11 +453,12 @@ func (a *PrototypeApp) refreshTray() {
 				if changed {
 					a.resetListScrollLocked()
 					a.cancelDwellLocked()
+					a.cancelRemoteImageFetchLocked()
 				}
 				dark := a.darkMode
 				a.mu.Unlock()
-				if changed && a.reader != nil {
-					a.reader.Clear(dark)
+				if changed {
+					a.clearReader(dark)
 				}
 				a.ShowMainWindow()
 			},
@@ -538,13 +540,12 @@ func (a *PrototypeApp) switchAccountByIndex(idx int) {
 	if changed {
 		a.resetListScrollLocked()
 		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
 	}
 	dark := a.darkMode
 	a.mu.Unlock()
 	if changed {
-		if a.reader != nil {
-			a.reader.Clear(dark)
-		}
+		a.clearReader(dark)
 		a.invalidate()
 	}
 }
@@ -794,9 +795,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 	useSample := a.useSampleFallback
 	a.mu.Unlock()
 
-	if a.reader != nil {
-		a.reader.Clear(dark)
-	}
+	a.clearReader(dark)
 	a.plainScroll.Y = 0
 	if m == nil {
 		a.invalidate()
@@ -836,28 +835,32 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		a.state.BodyLoading = false
 		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyHTMLMode = useHTML
-		if !useHTML {
+		if useHTML {
+			a.state.BodyHTML = m.HTML
+			a.state.BodyInlines = m.InlineResources
+		} else {
 			a.state.BodyPlainText = m.PlainText
 		}
 		active := a.windowActive
 		enabled := acc != nil && acc.Enabled
 		a.mu.Unlock()
 
-		if useHTML && a.reader != nil {
-			res := a.reader.Show(webview.RenderInput{
+		if useHTML {
+			if res, shown := a.showHTMLIfCurrent(gen, m.Key, webview.RenderInput{
 				RawHTML:         m.HTML,
 				InlineResources: m.InlineResources,
 				DarkMode:        dark,
 				LightBackground: lightPaper,
-			})
-			a.mu.Lock()
-			if a.state.CanCommitBody(gen, m.Key) {
-				a.state.BodyBlockedRemote = res.BlockedRemoteCount
-				if m.Snippet == "" && res.PlainText != "" {
-					m.Snippet = truncateRunes(res.PlainText, 64)
+			}); shown {
+				a.mu.Lock()
+				if a.state.CanCommitBody(gen, m.Key) {
+					a.state.BodyBlockedRemote = res.BlockedRemoteCount
+					if m.Snippet == "" && res.PlainText != "" {
+						m.Snippet = truncateRunes(res.PlainText, 64)
+					}
 				}
+				a.mu.Unlock()
 			}
-			a.mu.Unlock()
 		}
 
 		// Start 500ms dwell timer only for enabled accounts while window is foreground active.
@@ -982,17 +985,58 @@ func (a *PrototypeApp) view(c *ui.Context) {
 	a.addAccountModalView(c, p)
 }
 
+func (a *PrototypeApp) clearReader(dark bool) {
+	if a.reader == nil {
+		return
+	}
+	a.readerMu.Lock()
+	defer a.readerMu.Unlock()
+	a.reader.Clear(dark)
+}
+
+// showHTMLIfCurrent serializes WebView updates with readerMu and re-verifies generation/selection
+// right before calling a.reader.Show so slow async loads can never overwrite a newer selection.
+func (a *PrototypeApp) showHTMLIfCurrent(gen uint64, key sample.MessageKey, input webview.RenderInput) (render.SanitizeResult, bool) {
+	if a.reader == nil {
+		return render.SanitizeResult{}, false
+	}
+	a.readerMu.Lock()
+	defer a.readerMu.Unlock()
+	a.mu.Lock()
+	ok := a.state.CanCommitBody(gen, key)
+	a.mu.Unlock()
+	if !ok {
+		return render.SanitizeResult{}, false
+	}
+	return a.reader.Show(input), true
+}
+
 func (a *PrototypeApp) rerenderActiveHTML() {
 	a.mu.Lock()
 	m := a.state.SelectedEmail()
 	htmlMode := a.state.BodyHTMLMode
+	gen := a.state.BodyLoadGen
+	rawHTML := a.state.BodyHTML
+	inlines := a.state.BodyInlines
+	remotes := a.state.BodyRemoteResources
+	if rawHTML == "" && m != nil {
+		rawHTML = m.HTML
+	}
+	if len(inlines) == 0 && m != nil {
+		inlines = m.InlineResources
+	}
 	dark := a.darkMode
 	lightPaper := a.state.LightPaperBg
+	var key sample.MessageKey
+	if m != nil {
+		key = m.Key
+	}
 	a.mu.Unlock()
-	if m != nil && htmlMode && a.reader != nil {
-		a.reader.Show(webview.RenderInput{
-			RawHTML:         m.HTML,
-			InlineResources: m.InlineResources,
+	if m != nil && htmlMode && strings.TrimSpace(rawHTML) != "" {
+		a.showHTMLIfCurrent(gen, key, webview.RenderInput{
+			RawHTML:         rawHTML,
+			InlineResources: inlines,
+			RemoteResources: remotes,
 			DarkMode:        dark,
 			LightBackground: lightPaper,
 		})
@@ -1304,8 +1348,8 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							}
 							dark := a.darkMode
 							a.mu.Unlock()
-							if changed && a.reader != nil {
-								a.reader.Clear(dark)
+							if changed {
+								a.clearReader(dark)
 							}
 						}
 
@@ -1346,8 +1390,8 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 									}
 									dark := a.darkMode
 									a.mu.Unlock()
-									if changed && a.reader != nil {
-										a.reader.Clear(dark)
+									if changed {
+										a.clearReader(dark)
 									}
 									if changed && !useSample && accCopy.Enabled && len(fCopy.Emails) == 0 {
 										a.syncAccountManual(accCopy.ID, fCopy.Name)

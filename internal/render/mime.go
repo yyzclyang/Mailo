@@ -2,10 +2,12 @@ package render
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"mime/quotedprintable"
 	"strings"
 
 	"github.com/emersion/go-message"
@@ -84,7 +86,10 @@ type ParsedMessage struct {
 	Attachments []ParsedAttachment
 }
 
-const maxMIMEPartBytes = 25 * 1024 * 1024 // 25 MiB safety cap per part
+// MaxAttachmentBytes is the per-part safety limit (25 MiB) enforced on decoded attachments.
+const MaxAttachmentBytes = 25 * 1024 * 1024
+
+const maxMIMEPartBytes = MaxAttachmentBytes // 25 MiB safety cap per part
 
 // ParseMIME parses a raw RFC 5322 email into plain text, HTML, inline cid: resources,
 // attachments (with sanitized filenames), and a clean snippet.
@@ -248,6 +253,46 @@ func readLimited(r io.Reader, limit int64) ([]byte, bool, error) {
 		return b[:limit], true, err
 	}
 	return b, false, err
+}
+
+// DecodeTransferEncoding decodes a raw IMAP BODY.PEEK[part] payload according to its
+// Content-Transfer-Encoding while enforcing maxBytes without silent truncation.
+func DecodeTransferEncoding(raw []byte, encoding string, maxBytes int64) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxAttachmentBytes
+	}
+	var reader io.Reader = bytes.NewReader(raw)
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "base64":
+		reader = base64.NewDecoder(base64.StdEncoding, bytes.NewReader(raw))
+	case "quoted-printable":
+		reader = quotedprintable.NewReader(bytes.NewReader(raw))
+	}
+	data, exceeded, err := readLimited(reader, maxBytes)
+	if exceeded {
+		return nil, true, nil
+	}
+	if err != nil && strings.EqualFold(strings.TrimSpace(encoding), "base64") {
+		// Retry with non-padded base64 for lenient senders.
+		r2 := base64.NewDecoder(base64.RawStdEncoding, bytes.NewReader(bytes.TrimRight(bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte("\r"), nil), []byte("\n"), nil), "=")))
+		if d2, ex2, err2 := readLimited(r2, maxBytes); err2 == nil {
+			if ex2 {
+				return nil, true, nil
+			}
+			return d2, false, nil
+		}
+	}
+	return data, false, err
+}
+
+// DecodeTextCharset decodes raw part bytes into UTF-8 using the declared MIME charset.
+func DecodeTextCharset(data []byte, cs string) string {
+	return decodeCharsetIfNeeded(data, cs)
+}
+
+// MakeSnippet creates a normalized short plain-text preview up to maxRunes runes.
+func MakeSnippet(plain string, maxRunes int) string {
+	return makeSnippet(plain, maxRunes)
 }
 
 func decodeCharsetIfNeeded(data []byte, cs string) string {

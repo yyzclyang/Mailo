@@ -33,6 +33,8 @@ type FolderRecord struct {
 // AttachmentMeta stores attachment descriptors in messages.attachments_json (bytes downloaded on demand).
 type AttachmentMeta struct {
 	ID          string `json:"id"`
+	PartID      string `json:"part_id,omitempty"`
+	Encoding    string `json:"encoding,omitempty"`
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type"`
 	Size        int64  `json:"size"`
@@ -505,19 +507,30 @@ func (d *DB) LoadMessageBody(id MessageIdentity) (*MessageRecord, []InlineResour
 }
 
 // ListMessages returns cached message headers in folder ordered newest-first.
+// When limit <= 0, all cached messages in the folder are returned without an artificial ceiling.
 func (d *DB) ListMessages(accountID, folderName string, limit int) ([]MessageRecord, error) {
-	if limit <= 0 {
-		limit = 500
+	var rows *sql.Rows
+	var err error
+	if limit > 0 {
+		rows, err = d.sql.Query(`
+			SELECT account_id, folder_name, uid_validity, uid,
+			       from_name, from_addr, to_addr, subject, snippet,
+			       received_at, unread, has_attachments, body_cached, attachments_json
+			FROM messages
+			WHERE account_id = ? AND folder_name = ?
+			ORDER BY received_at DESC, uid DESC
+			LIMIT ?
+		`, accountID, folderName, limit)
+	} else {
+		rows, err = d.sql.Query(`
+			SELECT account_id, folder_name, uid_validity, uid,
+			       from_name, from_addr, to_addr, subject, snippet,
+			       received_at, unread, has_attachments, body_cached, attachments_json
+			FROM messages
+			WHERE account_id = ? AND folder_name = ?
+			ORDER BY received_at DESC, uid DESC
+		`, accountID, folderName)
 	}
-	rows, err := d.sql.Query(`
-		SELECT account_id, folder_name, uid_validity, uid,
-		       from_name, from_addr, to_addr, subject, snippet,
-		       received_at, unread, has_attachments, body_cached, attachments_json
-		FROM messages
-		WHERE account_id = ? AND folder_name = ?
-		ORDER BY received_at DESC, uid DESC
-		LIMIT ?
-	`, accountID, folderName, limit)
 	if err != nil {
 		return nil, err
 	}

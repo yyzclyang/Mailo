@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -340,7 +341,7 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		return res, nil
 	}
 
-	existingMsgs, err := e.db.ListMessages(acc.ID, folderName, 5000)
+	existingMsgs, err := e.db.ListMessages(acc.ID, folderName, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -413,15 +414,14 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		}
 	}
 
-	// Reconcile server \Seen flags on existing window messages (respecting pending_ops).
+	// Reconcile server \Seen flags across all existing cached messages in the loaded window (batched in chunks).
 	if len(existingWindowUIDs) > 0 {
-		// Limit flag check per refresh to newest 100 cached messages in window for speed on servers without CONDSTORE.
-		checkUIDs := existingWindowUIDs
-		if len(checkUIDs) > 100 {
-			checkUIDs = checkUIDs[len(checkUIDs)-100:]
-		}
-		if err := e.reconcileWindowFlags(sess, acc.ID, folderName, mbox.UIDValidity, checkUIDs); err != nil {
-			return nil, err
+		const chunkSize = 200
+		for i := 0; i < len(existingWindowUIDs); i += chunkSize {
+			end := min(len(existingWindowUIDs), i+chunkSize)
+			if err := e.reconcileWindowFlags(sess, acc.ID, folderName, mbox.UIDValidity, existingWindowUIDs[i:end]); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -520,8 +520,9 @@ func (e *Engine) LoadOlderPage(ctx context.Context, acc store.AccountRecord, fol
 	return len(fetched), hasMore, nil
 }
 
-// FetchBody loads a message's body from local SQLite cache, or fetches it via BODY.PEEK[]
-// (preserving \Seen) when uncached and account is enabled.
+// FetchBody loads a message's body from local SQLite cache, or inspects BODYSTRUCTURE and
+// fetches ONLY text/HTML/inline cid: parts via BODY.PEEK[<part>] (never downloading attachments
+// or marking \Seen), falling back to BODY.PEEK[] only when BODYSTRUCTURE is unavailable.
 func (e *Engine) FetchBody(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity) (*store.MessageRecord, []store.InlineResourceRecord, error) {
 	cached, inlines, err := e.db.LoadMessageBody(id)
 	if err != nil {
@@ -534,44 +535,79 @@ func (e *Engine) FetchBody(ctx context.Context, acc store.AccountRecord, id stor
 		return nil, nil, errors.New("账户已暂停，启用后可加载正文")
 	}
 
-	raw, err := e.fetchRawMessagePeek(ctx, acc, id)
+	plain, html, snippet, atts, inl, ok, err := e.fetchSelectiveBodyPeek(ctx, acc, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	parsed, err := render.ParseMIME(raw)
-	if err != nil {
-		return nil, nil, err
+	if !ok {
+		raw, err := e.fetchRawMessagePeek(ctx, acc, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		parsed, err := render.ParseMIME(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		plain = parsed.PlainText
+		html = parsed.HTML
+		snippet = parsed.Snippet
+		atts = make([]store.AttachmentMeta, 0, len(parsed.Attachments))
+		for _, a := range parsed.Attachments {
+			atts = append(atts, store.AttachmentMeta{
+				ID:          a.ID,
+				Filename:    a.Filename,
+				ContentType: a.ContentType,
+				Size:        a.Size,
+			})
+		}
+		inl = make([]store.InlineResourceRecord, 0, len(parsed.Inlines))
+		for _, r := range parsed.Inlines {
+			inl = append(inl, store.InlineResourceRecord{
+				CID:         r.CID,
+				ContentType: r.ContentType,
+				Data:        r.Data,
+			})
+		}
 	}
 
-	atts := make([]store.AttachmentMeta, 0, len(parsed.Attachments))
-	for _, a := range parsed.Attachments {
-		atts = append(atts, store.AttachmentMeta{
-			ID:          a.ID,
-			Filename:    a.Filename,
-			ContentType: a.ContentType,
-			Size:        a.Size,
-		})
-	}
-	inl := make([]store.InlineResourceRecord, 0, len(parsed.Inlines))
-	for _, r := range parsed.Inlines {
-		inl = append(inl, store.InlineResourceRecord{
-			CID:         r.CID,
-			ContentType: r.ContentType,
-			Data:        r.Data,
-		})
-	}
-
-	if err := e.db.SaveMessageBody(id, parsed.PlainText, parsed.HTML, parsed.Snippet, atts, inl); err != nil {
+	if err := e.db.SaveMessageBody(id, plain, html, snippet, atts, inl); err != nil {
 		return nil, nil, err
 	}
 	return e.db.LoadMessageBody(id)
 }
 
-// FetchAttachment fetches a specific attachment's sanitized filename and bytes on demand via BODY.PEEK[].
+// FetchAttachment fetches a specific attachment's sanitized filename and bytes on demand via
+// BODY.PEEK[<PartID>] (avoiding full-message download) with a strict 25 MiB decoded limit.
 func (e *Engine) FetchAttachment(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity, attachmentID string) (string, []byte, error) {
 	if !acc.Enabled {
 		return "", nil, errors.New("账户已暂停，启用后可下载附件")
 	}
+
+	// Fast path: fetch ONLY the target MIME part via BODY.PEEK[<PartID>] when recorded in metadata.
+	if cached, _, err := e.db.LoadMessageBody(id); err == nil && cached != nil {
+		for _, meta := range cached.Attachments {
+			if meta.ID == attachmentID && meta.PartID != "" {
+				partNums, pErr := parsePartPath(meta.PartID)
+				if pErr != nil {
+					break
+				}
+				rawPart, fErr := e.fetchPartPeek(ctx, acc, id, partNums)
+				if fErr != nil {
+					return "", nil, fErr
+				}
+				decoded, exceeded, dErr := render.DecodeTransferEncoding(rawPart, meta.Encoding, render.MaxAttachmentBytes)
+				if exceeded {
+					return "", nil, fmt.Errorf("附件 %s 超过 25 MiB 大小限制: %w", render.SanitizeFilename(meta.Filename), render.ErrAttachmentTooLarge)
+				}
+				if dErr != nil {
+					return "", nil, fmt.Errorf("解码附件失败: %w", dErr)
+				}
+				return render.SanitizeFilename(meta.Filename), decoded, nil
+			}
+		}
+	}
+
+	// Fallback for legacy cached messages lacking PartID: fetch raw RFC 5322 message via BODY.PEEK[].
 	raw, err := e.fetchRawMessagePeek(ctx, acc, id)
 	if err != nil {
 		return "", nil, err
@@ -589,6 +625,300 @@ func (e *Engine) FetchAttachment(ctx context.Context, acc store.AccountRecord, i
 		}
 	}
 	return "", nil, errors.New("未找到指定附件")
+}
+
+type mimePartTarget struct {
+	Part        []int
+	ContentType string
+	Charset     string
+	Encoding    string
+	CID         string
+	Size        uint32
+}
+
+type bodyStructurePlan struct {
+	TextParts   []mimePartTarget
+	HTMLParts   []mimePartTarget
+	Inlines     []mimePartTarget
+	Attachments []store.AttachmentMeta
+}
+
+const maxInlinePartBytes = 10 * 1024 * 1024 // 10 MiB cap for automatic inline cid: resources
+
+func inspectBodyStructure(bs imap.BodyStructure) bodyStructurePlan {
+	var plan bodyStructurePlan
+	if bs == nil {
+		return plan
+	}
+	attIdx := 0
+	bs.Walk(func(path []int, part imap.BodyStructure) bool {
+		sp, ok := part.(*imap.BodyStructureSinglePart)
+		if !ok {
+			return true
+		}
+		if sp.MessageRFC822 != nil {
+			// Expose embedded RFC822 message as an attachment rather than flattening nested parts.
+			partNums := append([]int(nil), path...)
+			if len(partNums) == 0 {
+				partNums = []int{1}
+			}
+			attIdx++
+			name := sp.Filename()
+			if name == "" {
+				name = fmt.Sprintf("message-%d.eml", attIdx)
+			}
+			plan.Attachments = append(plan.Attachments, store.AttachmentMeta{
+				ID:          fmt.Sprintf("att-%d", attIdx),
+				PartID:      formatPartPath(partNums),
+				Encoding:    strings.TrimSpace(sp.Encoding),
+				Filename:    render.SanitizeFilename(render.DecodeHeader(name)),
+				ContentType: "message/rfc822",
+				Size:        int64(sp.Size),
+			})
+			return false
+		}
+
+		partNums := append([]int(nil), path...)
+		if len(partNums) == 0 {
+			partNums = []int{1}
+		}
+		ct := strings.ToLower(strings.TrimSpace(sp.MediaType()))
+		cid := render.NormalizeCID(sp.ID)
+		disp := ""
+		if d := sp.Disposition(); d != nil {
+			disp = strings.ToLower(strings.TrimSpace(d.Value))
+		}
+		charset := ""
+		if sp.Params != nil {
+			for k, v := range sp.Params {
+				if strings.EqualFold(k, "charset") {
+					charset = v
+					break
+				}
+			}
+		}
+
+		// Inline CID-referenced non-text asset (e.g. cid:logo.png).
+		if cid != "" && !strings.HasPrefix(ct, "text/") {
+			if sp.Size <= maxInlinePartBytes {
+				plan.Inlines = append(plan.Inlines, mimePartTarget{
+					Part:        partNums,
+					ContentType: ct,
+					Encoding:    strings.TrimSpace(sp.Encoding),
+					CID:         cid,
+					Size:        sp.Size,
+				})
+			}
+			if disp == "attachment" {
+				attIdx++
+				plan.Attachments = append(plan.Attachments, store.AttachmentMeta{
+					ID:          fmt.Sprintf("att-%d", attIdx),
+					PartID:      formatPartPath(partNums),
+					Encoding:    strings.TrimSpace(sp.Encoding),
+					Filename:    render.SanitizeFilename(render.DecodeHeader(sp.Filename())),
+					ContentType: ct,
+					Size:        int64(sp.Size),
+				})
+			}
+			return true
+		}
+
+		if disp == "attachment" || (ct != "text/plain" && ct != "text/html") {
+			attIdx++
+			plan.Attachments = append(plan.Attachments, store.AttachmentMeta{
+				ID:          fmt.Sprintf("att-%d", attIdx),
+				PartID:      formatPartPath(partNums),
+				Encoding:    strings.TrimSpace(sp.Encoding),
+				Filename:    render.SanitizeFilename(render.DecodeHeader(sp.Filename())),
+				ContentType: ct,
+				Size:        int64(sp.Size),
+			})
+			return true
+		}
+
+		target := mimePartTarget{
+			Part:        partNums,
+			ContentType: ct,
+			Charset:     charset,
+			Encoding:    strings.TrimSpace(sp.Encoding),
+			Size:        sp.Size,
+		}
+		if ct == "text/html" {
+			plan.HTMLParts = append(plan.HTMLParts, target)
+		} else {
+			plan.TextParts = append(plan.TextParts, target)
+		}
+		return true
+	})
+	return plan
+}
+
+func formatPartPath(parts []int) string {
+	ss := make([]string, len(parts))
+	for i, n := range parts {
+		ss[i] = strconv.Itoa(n)
+	}
+	return strings.Join(ss, ".")
+}
+
+func parsePartPath(s string) ([]int, error) {
+	if s == "" {
+		return nil, errors.New("empty part path")
+	}
+	segs := strings.Split(s, ".")
+	out := make([]int, 0, len(segs))
+	for _, seg := range segs {
+		n, err := strconv.Atoi(strings.TrimSpace(seg))
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("invalid part path %q", s)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func (e *Engine) fetchSelectiveBodyPeek(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity) (string, string, string, []store.AttachmentMeta, []store.InlineResourceRecord, bool, error) {
+	sess, err := e.OpenSession(ctx, acc)
+	if err != nil {
+		return "", "", "", nil, nil, false, err
+	}
+	defer sess.Close()
+
+	mbox, err := sess.Client.Select(id.FolderName, &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
+		return "", "", "", nil, nil, false, fmt.Errorf("SELECT %s: %w", id.FolderName, err)
+	}
+	if mbox.UIDValidity != id.UIDValidity {
+		return "", "", "", nil, nil, false, errors.New("文件夹标识已变化，无法读取旧邮件，请刷新")
+	}
+
+	var uidSet imap.UIDSet
+	uidSet.AddNum(imap.UID(id.UID))
+	bsMsgs, err := sess.Client.Fetch(uidSet, &imap.FetchOptions{
+		UID:           true,
+		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+	}).Collect()
+	if err != nil {
+		return "", "", "", nil, nil, false, err
+	}
+	if len(bsMsgs) == 0 {
+		return "", "", "", nil, nil, false, errors.New("邮件已从服务器移走或删除")
+	}
+
+	plan := inspectBodyStructure(bsMsgs[0].BodyStructure)
+	if len(plan.TextParts) == 0 && len(plan.HTMLParts) == 0 && len(plan.Attachments) == 0 {
+		return "", "", "", nil, nil, false, nil
+	}
+
+	// Build selective BODY.PEEK[<part>] list ONLY for text, HTML, and inline cid: resources.
+	type sectionBinding struct {
+		section *imap.FetchItemBodySection
+		target  mimePartTarget
+		kind    string // "plain" | "html" | "inline"
+	}
+	var bindings []sectionBinding
+	var sections []*imap.FetchItemBodySection
+	addTarget := func(t mimePartTarget, kind string) {
+		sec := &imap.FetchItemBodySection{Part: t.Part, Peek: true}
+		bindings = append(bindings, sectionBinding{section: sec, target: t, kind: kind})
+		sections = append(sections, sec)
+	}
+	for _, t := range plan.TextParts {
+		addTarget(t, "plain")
+	}
+	for _, t := range plan.HTMLParts {
+		addTarget(t, "html")
+	}
+	for _, t := range plan.Inlines {
+		addTarget(t, "inline")
+	}
+
+	var plainParts []string
+	var htmlParts []string
+	var inlines []store.InlineResourceRecord
+
+	if len(sections) > 0 {
+		partMsgs, err := sess.Client.Fetch(uidSet, &imap.FetchOptions{
+			UID:         true,
+			BodySection: sections,
+		}).Collect()
+		if err != nil {
+			return "", "", "", nil, nil, false, err
+		}
+		if len(partMsgs) == 0 {
+			return "", "", "", nil, nil, false, errors.New("邮件已从服务器移走或删除")
+		}
+		msgBuf := partMsgs[0]
+		for _, b := range bindings {
+			rawPart := msgBuf.FindBodySection(b.section)
+			if len(rawPart) == 0 {
+				continue
+			}
+			decoded, exceeded, dErr := render.DecodeTransferEncoding(rawPart, b.target.Encoding, render.MaxAttachmentBytes)
+			if exceeded || (dErr != nil && len(decoded) == 0) {
+				continue
+			}
+			switch b.kind {
+			case "plain":
+				plainParts = append(plainParts, render.DecodeTextCharset(decoded, b.target.Charset))
+			case "html":
+				htmlParts = append(htmlParts, render.DecodeTextCharset(decoded, b.target.Charset))
+			case "inline":
+				inlines = append(inlines, store.InlineResourceRecord{
+					CID:         b.target.CID,
+					ContentType: b.target.ContentType,
+					Data:        decoded,
+				})
+			}
+		}
+	}
+
+	plain := strings.TrimSpace(strings.Join(plainParts, "\n\n"))
+	html := strings.TrimSpace(strings.Join(htmlParts, "\n"))
+	if plain == "" && html == "" && len(plan.Attachments) == 0 {
+		return "", "", "", nil, nil, false, nil
+	}
+	if plain == "" && html != "" {
+		san := render.SanitizeHTML(html, render.SanitizeOptions{})
+		plain = san.PlainText
+	}
+	snippet := render.MakeSnippet(plain, 80)
+	return plain, html, snippet, plan.Attachments, inlines, true, nil
+}
+
+func (e *Engine) fetchPartPeek(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity, partNums []int) ([]byte, error) {
+	sess, err := e.OpenSession(ctx, acc)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.Close()
+
+	mbox, err := sess.Client.Select(id.FolderName, &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
+		return nil, fmt.Errorf("SELECT %s: %w", id.FolderName, err)
+	}
+	if mbox.UIDValidity != id.UIDValidity {
+		return nil, errors.New("文件夹标识已变化，无法下载旧附件，请刷新")
+	}
+
+	var uidSet imap.UIDSet
+	uidSet.AddNum(imap.UID(id.UID))
+	section := &imap.FetchItemBodySection{Part: partNums, Peek: true}
+	msgs, err := sess.Client.Fetch(uidSet, &imap.FetchOptions{
+		UID:         true,
+		BodySection: []*imap.FetchItemBodySection{section},
+	}).Collect()
+	if err != nil {
+		return nil, err
+	}
+	if len(msgs) == 0 {
+		return nil, errors.New("邮件已从服务器移走或删除")
+	}
+	raw := msgs[0].FindBodySection(section)
+	if len(raw) == 0 {
+		return nil, errors.New("未获取到附件内容")
+	}
+	return raw, nil
 }
 
 func (e *Engine) fetchRawMessagePeek(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity) ([]byte, error) {

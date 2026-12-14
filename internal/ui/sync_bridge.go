@@ -94,7 +94,7 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		remSet[u] = true
 	}
 
-	msgs, err := a.db.ListMessages(ev.AccountID, ev.FolderName, 500)
+	msgs, err := a.db.ListMessages(ev.AccountID, ev.FolderName, 0)
 	if err != nil {
 		return
 	}
@@ -169,12 +169,37 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		return
 	}
 
+	prevEmails := make(map[string]*sample.Email)
+	for _, oldFolder := range acc.Folders {
+		for _, oldEmail := range oldFolder.Emails {
+			if oldEmail.BodyCached {
+				prevEmails[oldEmail.Key.String()] = oldEmail
+			}
+		}
+	}
+
 	uiFolders := make([]*sample.Folder, 0, len(folders))
 	for _, f := range folders {
-		msgs, _ := a.db.ListMessages(accountID, f.Name, 2000)
+		msgs, _ := a.db.ListMessages(accountID, f.Name, 0)
 		uiEmails := make([]*sample.Email, 0, len(msgs))
 		for _, m := range msgs {
-			uiEmails = append(uiEmails, storeMessageToUI(m))
+			em := storeMessageToUI(m)
+			// Preserve already-loaded in-memory body/HTML/inline resources across header refreshes
+			// so switching Dark/Light theme never re-renders blank HTML.
+			if em.BodyCached {
+				if prev, ok := prevEmails[em.Key.String()]; ok {
+					if em.PlainText == "" {
+						em.PlainText = prev.PlainText
+					}
+					if em.HTML == "" {
+						em.HTML = prev.HTML
+					}
+					if len(em.InlineResources) == 0 && len(prev.InlineResources) > 0 {
+						em.InlineResources = prev.InlineResources
+					}
+				}
+			}
+			uiEmails = append(uiEmails, em)
 		}
 		uiFolders = append(uiFolders, &sample.Folder{
 			Name:        f.Name,
@@ -405,31 +430,38 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyLoading = false
 		a.state.BodyHTMLMode = useHTML
-		if !useHTML {
+		if useHTML {
+			a.state.BodyHTML = m.HTML
+			a.state.BodyInlines = m.InlineResources
+		} else {
 			a.state.BodyPlainText = m.PlainText
 		}
+		rawHTML := m.HTML
+		inlinesCopy := m.InlineResources
 		dark := a.darkMode
 		lightPaper := a.state.LightPaperBg
 		active := a.windowActive
 		enabled := rec.Enabled
+		isUnread := m.Unread
 		a.mu.Unlock()
 
-		if useHTML && a.reader != nil {
-			res := a.reader.Show(webview.RenderInput{
-				RawHTML:         m.HTML,
-				InlineResources: m.InlineResources,
+		if useHTML {
+			if res, shown := a.showHTMLIfCurrent(gen, m.Key, webview.RenderInput{
+				RawHTML:         rawHTML,
+				InlineResources: inlinesCopy,
 				DarkMode:        dark,
 				LightBackground: lightPaper,
-			})
-			a.mu.Lock()
-			if a.state.CanCommitBody(gen, m.Key) {
-				a.state.BodyBlockedRemote = res.BlockedRemoteCount
-				a.state.BodyRemoteURLs = res.RemoteImageURLs
+			}); shown {
+				a.mu.Lock()
+				if a.state.CanCommitBody(gen, m.Key) {
+					a.state.BodyBlockedRemote = res.BlockedRemoteCount
+					a.state.BodyRemoteURLs = res.RemoteImageURLs
+				}
+				a.mu.Unlock()
 			}
-			a.mu.Unlock()
 		}
 
-		if enabled && active && m.Unread {
+		if enabled && active && isUnread {
 			a.startDwellMarkRead(rec, m, gen)
 		}
 		a.invalidate()
@@ -488,11 +520,17 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 	m := a.state.SelectedEmail()
 	urls := append([]string(nil), a.state.BodyRemoteURLs...)
 	bodyGen := a.state.BodyLoadGen
-	dark := a.darkMode
-	lightPaper := a.state.LightPaperBg
 	if acc == nil || !acc.Enabled || m == nil || len(urls) == 0 {
 		a.mu.Unlock()
 		return
+	}
+	rawHTML := a.state.BodyHTML
+	inlines := a.state.BodyInlines
+	if rawHTML == "" && m != nil {
+		rawHTML = m.HTML
+	}
+	if len(inlines) == 0 && m != nil {
+		inlines = m.InlineResources
 	}
 	ctx, cancel := context.WithTimeout(a.accountContext(acc.ID), 25*time.Second)
 	a.remoteImgCancel = cancel
@@ -500,9 +538,20 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 	imgGen := a.remoteImgGen
 	a.mu.Unlock()
 
+	resetLoading := func() {
+		a.mu.Lock()
+		if a.remoteImgGen == imgGen {
+			a.remoteImgLoading = false
+			a.remoteImgCancel = nil
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}
+
 	recs, err := a.db.ListAccounts()
 	if err != nil {
 		cancel()
+		resetLoading()
 		return
 	}
 	var accRec *store.AccountRecord
@@ -514,17 +563,21 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 	}
 	if accRec == nil {
 		cancel()
+		resetLoading()
 		return
 	}
 	policy, err := a.db.EffectivePolicy(*accRec, a.secrets)
 	if err != nil {
 		cancel()
+		resetLoading()
 		a.setToast("读取网络策略失败：" + err.Error())
 		return
 	}
 
-	go func(pol store.AccountRecord, target *sample.Email) {
+	go func(pol store.AccountRecord, targetKey sample.MessageKey) {
 		defer cancel()
+		defer resetLoading()
+
 		fetched := make(map[string]webview.Resource, len(urls))
 		var firstErr error
 		for _, u := range urls {
@@ -545,33 +598,36 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 		}
 
 		a.mu.Lock()
-		if a.remoteImgGen != imgGen || !a.state.CanCommitBody(bodyGen, target.Key) {
+		if a.remoteImgGen != imgGen || !a.state.CanCommitBody(bodyGen, targetKey) {
 			a.mu.Unlock()
 			return
 		}
-		a.remoteImgLoading = false
-		a.remoteImgCancel = nil
+		if len(fetched) > 0 {
+			a.state.BodyRemoteResources = fetched
+		}
+		darkNow := a.darkMode
+		lightPaperNow := a.state.LightPaperBg
 		a.mu.Unlock()
 
-		if len(fetched) > 0 && a.reader != nil {
-			res := a.reader.Show(webview.RenderInput{
-				RawHTML:         target.HTML,
-				InlineResources: target.InlineResources,
+		if len(fetched) > 0 {
+			if res, shown := a.showHTMLIfCurrent(bodyGen, targetKey, webview.RenderInput{
+				RawHTML:         rawHTML,
+				InlineResources: inlines,
 				RemoteResources: fetched,
-				DarkMode:        dark,
-				LightBackground: lightPaper,
-			})
-			a.mu.Lock()
-			if a.state.CanCommitBody(bodyGen, target.Key) {
-				a.state.BodyBlockedRemote = res.BlockedRemoteCount
+				DarkMode:        darkNow,
+				LightBackground: lightPaperNow,
+			}); shown {
+				a.mu.Lock()
+				if a.state.CanCommitBody(bodyGen, targetKey) {
+					a.state.BodyBlockedRemote = res.BlockedRemoteCount
+				}
+				a.mu.Unlock()
 			}
-			a.mu.Unlock()
 		}
 		if firstErr != nil {
 			a.setToast("部分或全部远程图片未加载：" + firstErr.Error())
 		}
-		a.invalidate()
-	}(*accRec, m)
+	}(*accRec, m.Key)
 }
 
 func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment) {

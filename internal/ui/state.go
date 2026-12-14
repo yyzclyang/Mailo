@@ -8,6 +8,7 @@ import (
 
 	"mailo/internal/sample"
 	"mailo/internal/store"
+	"mailo/internal/webview"
 )
 
 // State holds all application UI state for the desktop prototype, separated from
@@ -27,15 +28,18 @@ type State struct {
 	PendingNew []*sample.Email
 
 	// Reader state.
-	BodyLoading       bool
-	BodyLoadGen       uint64
-	BodyHTMLMode      bool
-	BodyPlainText     string
-	BodyBlockedRemote int
-	BodyRemoteURLs    []string
-	BodyRemoteNotice  string
-	LightPaperBg      bool
-	StatusBanner      string
+	BodyLoading         bool
+	BodyLoadGen         uint64
+	BodyHTMLMode        bool
+	BodyPlainText       string
+	BodyHTML            string
+	BodyInlines         map[string]webview.Resource
+	BodyRemoteResources map[string]webview.Resource
+	BodyBlockedRemote   int
+	BodyRemoteURLs      []string
+	BodyRemoteNotice    string
+	LightPaperBg        bool
+	StatusBanner        string
 
 	// Settings modal & prototype simulation counters.
 	SettingsOpen bool
@@ -210,6 +214,9 @@ func (s *State) clearSelectionAndPending() {
 	s.BodyLoadGen++
 	s.BodyHTMLMode = false
 	s.BodyPlainText = ""
+	s.BodyHTML = ""
+	s.BodyInlines = nil
+	s.BodyRemoteResources = nil
 	s.BodyBlockedRemote = 0
 	s.BodyRemoteURLs = nil
 	s.BodyRemoteNotice = ""
@@ -224,6 +231,9 @@ func (s *State) BeginSelectEmail(m *sample.Email) uint64 {
 	s.BodyRemoteNotice = ""
 	s.BodyHTMLMode = false
 	s.BodyPlainText = ""
+	s.BodyHTML = ""
+	s.BodyInlines = nil
+	s.BodyRemoteResources = nil
 	if m == nil {
 		s.SelectedEmailKey = ""
 		s.BodyLoading = false
@@ -255,7 +265,11 @@ func (s *State) ToggleSelectedRead() bool {
 		return false
 	}
 	m.Unread = !m.Unread
-	s.recalcFolderUnread(acc, s.CurrentFolder())
+	delta := -1
+	if m.Unread {
+		delta = 1
+	}
+	s.adjustFolderUnread(acc, s.CurrentFolder(), delta)
 	return true
 }
 
@@ -268,7 +282,7 @@ func (s *State) MarkReadIfEnabled(m *sample.Email) bool {
 	m.Unread = false
 	for _, f := range acc.Folders {
 		if f.Name == m.Key.FolderName {
-			s.recalcFolderUnread(acc, f)
+			s.adjustFolderUnread(acc, f, -1)
 			break
 		}
 	}
@@ -336,7 +350,13 @@ func (s *State) ReceiveNewEmails(accountID, folderName string, incoming []*sampl
 	} else {
 		target.Emails = append(incoming, target.Emails...)
 	}
-	s.recalcFolderUnread(acc, target)
+	addedUnread := 0
+	for _, m := range incoming {
+		if m.Unread {
+			addedUnread++
+		}
+	}
+	s.adjustFolderUnread(acc, target, addedUnread)
 }
 
 // RemoveEmailsByKey removes emails from both the folder list and PendingNew (if buffered),
@@ -363,11 +383,15 @@ func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.Me
 		return 0
 	}
 
+	removedUnread := 0
 	if s.SelectedAccountID == accountID && s.SelectedFolder == folderName && len(s.PendingNew) > 0 {
 		keptPending := s.PendingNew[:0]
 		for _, m := range s.PendingNew {
 			if removeSet[m.Key.String()] {
 				removed++
+				if m.Unread {
+					removedUnread++
+				}
 				continue
 			}
 			keptPending = append(keptPending, m)
@@ -379,18 +403,24 @@ func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.Me
 	for _, m := range target.Emails {
 		if removeSet[m.Key.String()] {
 			removed++
+			if m.Unread {
+				removedUnread++
+			}
 			if s.SelectedEmailKey == m.Key.String() {
 				s.SelectedEmailKey = ""
 				s.BodyLoadGen++
 				s.BodyHTMLMode = false
 				s.BodyPlainText = ""
+				s.BodyHTML = ""
+				s.BodyInlines = nil
+				s.BodyRemoteResources = nil
 			}
 			continue
 		}
 		kept = append(kept, m)
 	}
 	target.Emails = kept
-	s.recalcFolderUnread(acc, target)
+	s.adjustFolderUnread(acc, target, -removedUnread)
 	return removed
 }
 
@@ -408,7 +438,6 @@ func (s *State) FlushPendingNew() int {
 	n := len(s.PendingNew)
 	f.Emails = append(s.PendingNew, f.Emails...)
 	s.PendingNew = nil
-	s.recalcFolderUnread(s.CurrentAccount(), f)
 	return n
 }
 
@@ -473,8 +502,18 @@ func (s *State) accountByID(id string) *sample.Account {
 	return nil
 }
 
-func (s *State) recalcFolderUnread(acc *sample.Account, f *sample.Folder) {
+// adjustFolderUnread updates a folder's unread count by delta when its authoritative server total
+// is known, preventing partial loaded pages from overwriting full server unread totals.
+func (s *State) adjustFolderUnread(acc *sample.Account, f *sample.Folder, delta int) {
 	if acc == nil || f == nil {
+		return
+	}
+	if f.UnreadKnown {
+		next := f.UnreadCount + delta
+		if next < 0 {
+			next = 0
+		}
+		f.UnreadCount = next
 		return
 	}
 	n := 0

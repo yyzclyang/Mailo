@@ -207,3 +207,52 @@ func TestUIDValidityProtectionAndVersionedPendingOps(t *testing.T) {
 		t.Fatalf("expected folder UIDValidity updated to 200, got %+v", fAfter)
 	}
 }
+
+func TestListMessagesUnlimitedWhenLimitZero(t *testing.T) {
+	dir := t.TempDir()
+	secrets := macos.NewMemorySecretStore()
+	db, err := OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "many@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertFolders(acc.ID, []FolderRecord{{
+		AccountID: acc.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 1, UnreadCount: 0, UnreadKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	const total = 520
+	batch := make([]MessageRecord, 0, total)
+	base := time.Now()
+	for i := 1; i <= total; i++ {
+		batch = append(batch, MessageRecord{
+			Identity:   MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 1, UID: uint32(i)},
+			FromName:   "Sender",
+			Subject:    "Msg",
+			ReceivedAt: base.Add(time.Duration(i) * time.Second),
+		})
+	}
+	if err := db.UpsertMessageHeaders(batch); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := db.ListMessages(acc.ID, "INBOX", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != total {
+		t.Fatalf("expected ListMessages(limit=0) to return all %d messages, got %d", total, len(all))
+	}
+	limited, err := db.ListMessages(acc.ID, "INBOX", 10)
+	if err != nil || len(limited) != 10 {
+		t.Fatalf("expected ListMessages(limit=10) to return 10 messages, got %d err=%v", len(limited), err)
+	}
+}
