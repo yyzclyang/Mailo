@@ -9,8 +9,9 @@ package macos
 #include <stdlib.h>
 #include <string.h>
 
-static OSStatus mailoKeychainSet(const char *service, const char *account, const char *secret, int secretLen) {
+static OSStatus mailoKeychainSet(const char *service, const char *label, const char *account, const char *secret, int secretLen) {
 	CFStringRef svcRef = CFStringCreateWithCString(kCFAllocatorDefault, service, kCFStringEncodingUTF8);
+	CFStringRef lblRef = CFStringCreateWithCString(kCFAllocatorDefault, label, kCFStringEncodingUTF8);
 	CFStringRef accRef = CFStringCreateWithCString(kCFAllocatorDefault, account, kCFStringEncodingUTF8);
 	CFDataRef dataRef = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)secret, secretLen);
 
@@ -22,9 +23,9 @@ static OSStatus mailoKeychainSet(const char *service, const char *account, const
 	// Delete existing entry first to avoid duplicate item errors and keep updates atomic.
 	SecItemDelete(query);
 
-	const void *addKeys[4] = { kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData };
-	const void *addVals[4] = { kSecClassGenericPassword, svcRef, accRef, dataRef };
-	CFDictionaryRef addDict = CFDictionaryCreate(kCFAllocatorDefault, addKeys, addVals, 4,
+	const void *addKeys[5] = { kSecClass, kSecAttrService, kSecAttrLabel, kSecAttrAccount, kSecValueData };
+	const void *addVals[5] = { kSecClassGenericPassword, svcRef, lblRef, accRef, dataRef };
+	CFDictionaryRef addDict = CFDictionaryCreate(kCFAllocatorDefault, addKeys, addVals, 5,
 		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
 	OSStatus status = SecItemAdd(addDict, NULL);
@@ -33,6 +34,7 @@ static OSStatus mailoKeychainSet(const char *service, const char *account, const
 	CFRelease(query);
 	CFRelease(dataRef);
 	CFRelease(accRef);
+	CFRelease(lblRef);
 	CFRelease(svcRef);
 	return status;
 }
@@ -98,7 +100,10 @@ import (
 	"unsafe"
 )
 
-const defaultKeychainService = "com.mailo.desktop"
+const (
+	defaultKeychainService = "io.github.yyzclyang.mailo"
+	defaultKeychainLabel   = "Mailo"
+)
 
 // KeychainStore persists sensitive credentials in the macOS Keychain via Security.framework
 // (never passing secrets through command-line arguments). Successfully read/written secrets
@@ -123,12 +128,14 @@ func NewKeychainStore(service string) *KeychainStore {
 func (k *KeychainStore) Set(account, secret string) error {
 	cSvc := C.CString(k.service)
 	defer C.free(unsafe.Pointer(cSvc))
+	cLbl := C.CString(defaultKeychainLabel)
+	defer C.free(unsafe.Pointer(cLbl))
 	cAcc := C.CString(account)
 	defer C.free(unsafe.Pointer(cAcc))
 	cSec := C.CString(secret)
 	defer C.free(unsafe.Pointer(cSec))
 
-	status := C.mailoKeychainSet(cSvc, cAcc, cSec, C.int(len(secret)))
+	status := C.mailoKeychainSet(cSvc, cLbl, cAcc, cSec, C.int(len(secret)))
 	if status != C.errSecSuccess {
 		return fmt.Errorf("keychain set failed (OSStatus=%d)", int(status))
 	}

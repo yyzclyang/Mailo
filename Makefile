@@ -1,5 +1,5 @@
 APP_NAME := Mailo
-BUNDLE_ID := com.mailo.desktop
+BUNDLE_ID := io.github.yyzclyang.mailo
 BIN_DIR := dist
 APP_BUNDLE := $(BIN_DIR)/$(APP_NAME).app
 APP_VERSION ?= 0.1.0
