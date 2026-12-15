@@ -18,6 +18,9 @@ import (
 	"mailo/internal/netx"
 )
 
+// 直接使用 Go 工具构建时保留默认版本，打包时由链接器注入应用版本。
+var clientVersion = "0.1.0"
+
 // ProviderSpec describes connection defaults for each supported email provider (design 0003).
 type ProviderSpec struct {
 	ID             string
@@ -180,7 +183,7 @@ func (s *Session) SendIMAPID() error {
 	}
 	_, err := s.Client.ID(&imap.IDData{
 		Name:    "Mailo",
-		Version: "0.1.0",
+		Version: clientVersion,
 		Vendor:  "Mailo",
 	}).Wait()
 	return err

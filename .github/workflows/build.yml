@@ -1,0 +1,144 @@
+name: 构建 Mailo 磁盘映像
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    name: 打包 Mailo（Apple 芯片）
+    runs-on: macos-15
+    outputs:
+      filename: ${{ steps.package.outputs.filename }}
+      commit: ${{ steps.package.outputs.commit }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 确定文件名并检查标签所属分支
+        id: package
+        shell: bash
+        run: |
+          commit=$(git rev-parse --verify HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if ! git merge-base --is-ancestor HEAD origin/master; then
+              echo "标签指向的提交不在 master 上，跳过打包。"
+              exit 0
+            fi
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+(\.[0-9]+){0,2})(-[A-Za-z0-9.-]+)?([+][A-Za-z0-9.-]+)?$ ]]; then
+              echo "版本标签格式无效，请使用 v1.2.3 或 v1.2.3-beta.1 等格式。"
+              exit 1
+            fi
+            echo "APP_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+            suffix="${GITHUB_REF_NAME#v}"
+          else
+            suffix="${commit:0:6}"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "DMG_SUFFIX=$suffix" >> "$GITHUB_ENV"
+          echo "filename=Mailo-$suffix.dmg" >> "$GITHUB_OUTPUT"
+      - name: 安装项目指定的 Go 版本
+        if: steps.package.outputs.filename != ''
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: 使用临时签名构建并校验磁盘映像
+        if: steps.package.outputs.filename != ''
+        run: make dmg SIGN_IDENTITY=-
+      - name: 上传磁盘映像
+        if: steps.package.outputs.filename != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ steps.package.outputs.filename }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: 发布到 GitHub Releases
+    needs: dmg
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.dmg.outputs.filename != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: mailo-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: 下载已校验的磁盘映像
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.dmg.outputs.filename }}
+      - name: 发布版本或更新同名附件
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DMG: ${{ needs.dmg.outputs.filename }}
+          BUILD_COMMIT: ${{ needs.dmg.outputs.commit }}
+        run: |
+          test -s "$DMG"
+          repo="repos/$GH_REPO"
+          assets="$repo/releases/assets"
+          verify_tag() {
+            local current
+            current=$(gh api "$repo/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
+            if [[ "$current" != "$BUILD_COMMIT" ]]; then
+              echo "标签当前指向 $current，与构建提交 $BUILD_COMMIT 不一致，停止发布。"
+              exit 1
+            fi
+          }
+          rename_asset() {
+            gh api --method PATCH "$assets/$1" -f name="$2" --silent
+          }
+
+          verify_tag
+          if ! release=$(gh api "$repo/releases/tags/$GITHUB_REF_NAME"); then
+            flags=(--verify-tag --generate-notes --title "Mailo $GITHUB_REF_NAME")
+            if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            verify_tag
+            gh release create "$GITHUB_REF_NAME" "$DMG" "${flags[@]}"
+            exit 0
+          fi
+
+          id=$(jq -er '.id' <<< "$release")
+          old=$(jq -r '.assets[] | select(.name == env.DMG) | .id' <<< "$release")
+          if [[ -z "$old" ]]; then
+            verify_tag
+            gh release upload "$GITHUB_REF_NAME" "$DMG"
+            exit 0
+          fi
+
+          # 先校验临时附件，再保留旧包作为回滚副本。
+          suffix="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          staged="Mailo-pending-$suffix.dmg"
+          digest=$(sha256sum "$DMG" | cut -d' ' -f1)
+          uploaded=$(gh api --method POST "https://uploads.github.com/$repo/releases/$id/assets?name=$staged" \
+            -H 'Content-Type: application/octet-stream' --input "$DMG")
+          new=$(jq -er '.id' <<< "$uploaded")
+          backup="Mailo-backup-$suffix.dmg"
+          rollback() {
+            # 请求超时时服务器可能已完成改名，只清理仍使用临时名称的附件。
+            local name
+            name=$(gh api "$assets/$new" --jq .name) || return 1
+            [[ "$name" == "$staged" ]] || return 0
+            name=$(gh api "$assets/$old" --jq .name) || return 1
+            if [[ "$name" == "$backup" ]]; then
+              rename_asset "$old" "$DMG" || return 1
+            fi
+            gh api --method DELETE "$assets/$new" --silent
+          }
+          trap rollback EXIT
+          jq -e --arg hash "sha256:$digest" '.state == "uploaded" and .digest == $hash' <<< "$uploaded" >/dev/null
+          verify_tag
+          rename_asset "$old" "$backup"
+          rename_asset "$new" "$DMG"
+          trap - EXIT
+          gh api --method DELETE "$assets/$old" --silent
