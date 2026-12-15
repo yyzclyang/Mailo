@@ -154,6 +154,31 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 					})
 
 					ui.Column(c).Gap(12).Children(func() {
+						if a.settings.AddTesting {
+							ui.Text(c, emailTrim).FontSize(13).TextColor(p.Text)
+							if a.settings.AddSaving != nil {
+								ui.Text(c, "正在保存账户…").FontSize(13).TextColor(p.TextMuted)
+								return
+							}
+							if authURL := a.settings.AddOAuthURL; authURL != "" {
+								ui.Column(c).Padding(10).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(6).Children(func() {
+									ui.Text(c, "正在等待浏览器完成微软授权…").FontSize(13).Bold().TextColor(p.Accent)
+									ui.Text(c, "请在打开的系统浏览器中登录并同意 IMAP 权限，完成后将自动返回 Mailo 并校验收件箱。").FontSize(11.5).TextColor(p.Text)
+									ui.Row(c).Gap(8).Children(func() {
+										if pillButton(c, "open-ms-login", "重新打开浏览器", "primary", false, p) {
+											_ = mygo.Shell.OpenExternal(authURL)
+										}
+										if pillButton(c, "copy-ms-url", "复制授权链接", "secondary", false, p) {
+											mygo.Clipboard.WriteText(authURL)
+											a.setToast("已复制微软授权链接")
+										}
+									})
+								})
+							} else {
+								ui.Text(c, "正在验证收件箱访问权限…").FontSize(13).TextColor(p.TextMuted)
+							}
+							return
+						}
 						ui.Column(c).Gap(5).Children(func() {
 							ui.Text(c, "电子邮件地址").FontSize(12).Bold().TextColor(p.Text)
 							ph := "user@qq.com"
@@ -168,29 +193,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							ui.TextInput(c.Key("add-email-step2"), &a.settings.AddEmail).Placeholder(ph)
 						})
 
-						if spec.ID == "outlook" {
-							ui.Column(c).Gap(5).Children(func() {
-								ui.Text(c, "微软客户端 ID").FontSize(12).Bold().TextColor(p.Text)
-								ui.TextInput(c.Key("add-ms-cid"), &a.settings.AddMSClientID).
-									Placeholder("公共客户端 Application ID（或 MAILO_MS_CLIENT_ID）")
-							})
-							if ch := a.settings.AddDeviceCode; ch != nil {
-								ui.Column(c).Padding(10).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(6).Children(func() {
-									ui.Textf(c, "一次性代码：%s", ch.UserCode).FontSize(15).Bold().TextColor(p.Accent)
-									ui.Textf(c, "请在浏览器打开 %s 输入上方代码完成登录（剩余 %d 秒）",
-										ch.VerificationURI, max(0, int(time.Until(ch.ExpiresAt).Seconds()))).FontSize(11.5).TextColor(p.Text)
-									ui.Row(c).Gap(8).Children(func() {
-										if pillButton(c, "copy-ms-code", "复制代码", "secondary", false, p) {
-											mygo.Clipboard.WriteText(ch.UserCode)
-											a.setToast("已复制一次性代码")
-										}
-										if pillButton(c, "open-ms-login", "打开微软登录页", "primary", false, p) {
-											_ = mygo.Shell.OpenExternal(ch.VerificationURI)
-										}
-									})
-								})
-							}
-						} else {
+						if spec.ID != "outlook" {
 							passLabel := "授权码"
 							passPH := "网页邮箱生成的 IMAP 授权码"
 							if spec.ID == "gmail" {
@@ -367,7 +370,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 								ui.Text(c, "支持自动识别的邮箱类型").FontSize(12).Bold().TextColor(p.Text)
 								ui.Text(c, "• QQ / Foxmail、163：请在网页邮箱设置中开启 IMAP 并生成授权码。").FontSize(11.5).TextColor(p.TextMuted)
 								ui.Text(c, "• Gmail：开启两步验证后生成 Google 应用专用密码，默认走全局代理。").FontSize(11.5).TextColor(p.TextMuted)
-								ui.Text(c, "• Outlook / Hotmail：采用微软 OAuth 2.0 浏览器设备码安全登录。").FontSize(11.5).TextColor(p.TextMuted)
+								ui.Text(c, "• Outlook / Hotmail：采用微软 OAuth 2.0（PKCE）浏览器安全登录。").FontSize(11.5).TextColor(p.TextMuted)
 							})
 						}
 					})
@@ -408,6 +411,9 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 
 				ui.Spacer(c)
 
+				if a.settings.AddSaving != nil {
+					return
+				}
 				if sheetBtn("add-cancel", "取消", false, false) {
 					closeAdd()
 				}
@@ -424,12 +430,12 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							a.settings.AddError = "已取消操作"
 							a.mu.Unlock()
 						}
-					} else if a.settings.AddProvider == "outlook" {
-						if sheetBtn("add-ms-auth", "获取设备代码", true, false) {
-							a.startMicrosoftDeviceAuth()
-						}
 					} else {
-						if sheetBtn("add-submit", "登录", true, false) {
+						key, label := "add-submit", "登录"
+						if a.settings.AddProvider == "outlook" {
+							key, label = "add-ms-auth", "在浏览器中登录"
+						}
+						if sheetBtn(key, label, true, false) {
 							a.startAddAccountTestAndSave()
 						}
 					}
@@ -438,6 +444,10 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		})
 	})
 	if dlg.Dismissed() {
+		if a.settings.AddSaving != nil {
+			a.settings.AddOpen = true
+			return
+		}
 		a.mu.Lock()
 		a.cancelAddTestLocked()
 		a.settings.AddStep = "email"
@@ -448,12 +458,15 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 }
 
 func (a *PrototypeApp) cancelAddTestLocked() {
+	if a.settings.AddSaving != nil {
+		return
+	}
 	if a.settings.AddCancel != nil {
 		a.settings.AddCancel()
 		a.settings.AddCancel = nil
 	}
 	a.settings.AddTesting = false
-	a.settings.AddDeviceCode = nil
+	a.settings.AddOAuthURL = ""
 	a.settings.AddTestGen++
 }
 
@@ -490,385 +503,192 @@ func (a *PrototypeApp) buildPendingPolicy(mode netx.NetworkMode, customName, cus
 	return policy, nil
 }
 
-func (a *PrototypeApp) startMicrosoftDeviceAuth() {
-	if a.db == nil {
-		a.setToast("当前为纯内存原型模式，未挂载数据库")
-		return
-	}
-
-	a.mu.Lock()
-	a.cancelAddTestLocked()
-	email := strings.TrimSpace(a.settings.AddEmail)
-	mode := netx.NetworkMode(a.settings.AddMode)
-	clientID := strings.TrimSpace(a.settings.AddMSClientID)
-	customName := strings.TrimSpace(a.settings.AddCustomName)
-	customURL := strings.TrimSpace(a.settings.AddCustomURL)
-	customUser := strings.TrimSpace(a.settings.AddCustomUser)
-	customPass := a.settings.AddCustomPass
-	a.settings.AddError = ""
-	a.settings.AddSuccess = ""
-
-	if email == "" {
-		a.settings.AddError = "请填写微软邮箱地址（Outlook / Hotmail）"
-		a.mu.Unlock()
-		return
-	}
-	cfg := mail.MicrosoftOAuthConfig{ClientID: clientID}
-	if cfg.EffectiveClientID() == "" {
-		a.settings.AddError = "请填写微软公共客户端 ID（或设置环境变量 MAILO_MS_CLIENT_ID）"
-		a.mu.Unlock()
-		return
-	}
-	gen := a.settings.AddTestGen
-	a.mu.Unlock()
-
-	// Perform SQLite & Keychain lookups outside a.mu so UI frames never block on I/O.
-	if existingID, dup, err := a.db.FindDuplicateAccount("outlook", email); err == nil && dup {
-		a.mu.Lock()
-		a.settings.AddError = "该邮箱账户已添加，已定位到现有账户"
-		a.state.SelectAccount(existingID)
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
-	policy, err := a.buildPendingPolicy(mode, customName, customURL, customUser, customPass)
-	if err != nil {
-		a.mu.Lock()
-		a.settings.AddError = err.Error()
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	a.mu.Lock()
-	if a.settings.AddTestGen != gen {
-		a.mu.Unlock()
-		cancel()
-		return
-	}
-	a.settings.AddTesting = true
-	a.settings.AddCancel = cancel
-	a.mu.Unlock()
-
-	go func() {
-		defer cancel()
-		ch, err := mail.StartDeviceCodeFlow(ctx, a.dialer, policy, cfg)
-		a.mu.Lock()
-		if a.settings.AddTestGen != gen {
-			a.mu.Unlock()
-			return
-		}
-		if err != nil {
-			a.settings.AddTesting = false
-			a.settings.AddCancel = nil
-			a.settings.AddError = err.Error()
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-		a.settings.AddDeviceCode = ch
-		a.mu.Unlock()
-		a.invalidate()
-
-		tok, err := mail.PollDeviceCodeToken(ctx, a.dialer, policy, cfg, ch)
-		if err != nil {
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				a.settings.AddDeviceCode = nil
-				a.settings.AddError = err.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		// Verify IMAP XOAUTH2 + SELECT INBOX before persisting the account or refresh token.
-		if _, err := mail.TestOAuthLogin(ctx, a.dialer, policy, "outlook", email, tok.AccessToken, nil); err != nil {
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				a.settings.AddDeviceCode = nil
-				a.settings.AddError = err.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		a.mu.Lock()
-		if a.settings.AddTestGen != gen {
-			a.mu.Unlock()
-			return
-		}
-		a.mu.Unlock()
-
-		// Persist custom proxy, account, and Keychain refresh token outside a.mu.
-		customProxyID := ""
-		if mode == netx.ModeCustom {
-			if customName == "" {
-				customName = "自定义代理"
-			}
-			cp, _, pErr := a.db.SaveProxy(store.ProxyRecord{
-				Scope:    "custom",
-				Name:     customName,
-				URL:      customURL,
-				Username: customUser,
-			}, customPass, true, a.secrets)
-			if pErr != nil {
-				a.mu.Lock()
-				if a.settings.AddTestGen == gen {
-					a.settings.AddTesting = false
-					a.settings.AddCancel = nil
-					a.settings.AddDeviceCode = nil
-					a.settings.AddError = "保存自定义代理失败：" + pErr.Error()
-				}
-				a.mu.Unlock()
-				a.invalidate()
-				return
-			}
-			customProxyID = cp.ID
-		}
-
-		accRec, dupID, saveErr := a.db.AddAccount(store.AccountRecord{
-			Provider:      "outlook",
-			Email:         email,
-			Enabled:       true,
-			NotifyBadge:   true,
-			NetworkMode:   mode,
-			CustomProxyID: customProxyID,
-			OAuthClientID: cfg.EffectiveClientID(),
-		}, "", a.secrets)
-		if saveErr != nil {
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				a.settings.AddDeviceCode = nil
-				if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
-					a.settings.AddError = "该邮箱账户已存在，已定位到现有账户"
-					a.state.SelectAccount(dupID)
-				} else {
-					a.settings.AddError = "保存账户失败：" + saveErr.Error()
-				}
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		a.mu.Lock()
-		if a.oauthMgr == nil {
-			a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, mail.MicrosoftOAuthConfig{})
-		}
-		oauthMgr := a.oauthMgr
-		a.mu.Unlock()
-
-		if tokErr := oauthMgr.SetInitialTokens(accRec.ID, *tok); tokErr != nil {
-			_ = a.db.DeleteAccount(accRec.ID, a.secrets)
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				a.settings.AddDeviceCode = nil
-				a.settings.AddError = "保存微软刷新令牌失败：" + tokErr.Error()
-			}
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-
-		a.mu.Lock()
-		a.settings.AddTesting = false
-		a.settings.AddCancel = nil
-		a.settings.AddDeviceCode = nil
-		a.useSampleFallback = false
-		a.settings.AddOpen = false
-		a.settings.AddEmail = ""
-		a.settings.AddSuccess = fmt.Sprintf("已授权并添加微软账户 %s", accRec.Email)
-		a.mu.Unlock()
-
-		a.ReloadAccountsFromDB()
-		a.mu.Lock()
-		a.state.SelectAccount(accRec.ID)
-		a.mu.Unlock()
-		if a.scheduler != nil {
-			if err := a.scheduler.Reconcile(); err != nil {
-				a.setToast("启动账户同步失败：" + err.Error())
-				return
-			}
-		}
-		a.setToast("微软账户已授权并开始同步：" + accRec.Email)
-	}()
-}
-
 func (a *PrototypeApp) startAddAccountTestAndSave() {
 	if a.db == nil {
 		a.setToast("当前为纯内存原型模式，未挂载数据库")
 		return
 	}
+	form := &a.settings
+	if form.AddTesting || a.quitting {
+		return
+	}
+	form.AddError, form.AddSuccess = "", ""
+	email := strings.TrimSpace(form.AddEmail)
+	spec, err := mail.ProviderByID(form.AddProvider)
+	if err != nil || email == "" {
+		form.AddError = "请填写邮箱地址并选择服务商"
+		return
+	}
+	password := form.AddPassword
+	if spec.ID == "outlook" {
+		password = ""
+	} else if password == "" {
+		form.AddError = "请填写" + spec.AuthLabel
+		return
+	}
+	if id, dup, err := a.db.FindDuplicateAccount(spec.ID, email); err != nil {
+		form.AddError = "检查已有账户失败：" + err.Error()
+		return
+	} else if dup {
+		form.AddError = "该邮箱账户已添加，已定位到现有账户"
+		a.mu.Lock()
+		a.state.SelectAccount(id)
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+	mode := netx.NetworkMode(form.AddMode)
+	policy, err := a.buildPendingPolicy(mode, strings.TrimSpace(form.AddCustomName), strings.TrimSpace(form.AddCustomURL), strings.TrimSpace(form.AddCustomUser), form.AddCustomPass)
+	if err != nil {
+		form.AddError = err.Error()
+		return
+	}
 
-	a.mu.Lock()
-	a.cancelAddTestLocked()
-
-	email := strings.TrimSpace(a.settings.AddEmail)
-	spec, ok := mail.DetectProviderFromEmail(email)
-	if !ok && a.settings.AddProvider != "" {
-		if fallback, err := mail.ProviderByID(a.settings.AddProvider); err == nil {
-			spec, ok = fallback, true
+	rec := store.AccountRecord{Provider: spec.ID, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
+	timeout := 20 * time.Second
+	var sess *mail.PKCEAuthSession
+	if spec.ID == "outlook" {
+		sess, err = mail.StartPKCEAuthSession(mail.MicrosoftOAuthConfig{}, email)
+		if err != nil {
+			form.AddError = err.Error()
+			return
+		}
+		timeout = 10 * time.Minute
+		form.AddOAuthURL = sess.AuthURL
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	form.AddTestGen++
+	gen := form.AddTestGen
+	form.AddCancel = cancel
+	form.AddTesting = true
+	if sess != nil {
+		if err := mygo.Shell.OpenExternal(sess.AuthURL); err != nil {
+			a.setToast("自动打开浏览器失败，请点击「复制授权链接」手动打开")
 		}
 	}
-	if !ok {
-		a.settings.AddError = "请输入支持的邮箱地址（QQ / Foxmail、163、Gmail、Outlook）"
-		a.mu.Unlock()
-		return
-	}
-	provider := spec.ID
-	a.settings.AddProvider = provider
-	password := a.settings.AddPassword
-	mode := netx.NetworkMode(a.settings.AddMode)
-	customName := strings.TrimSpace(a.settings.AddCustomName)
-	customURL := strings.TrimSpace(a.settings.AddCustomURL)
-	customUser := strings.TrimSpace(a.settings.AddCustomUser)
-	customPass := a.settings.AddCustomPass
-
-	a.settings.AddError = ""
-	a.settings.AddSuccess = ""
-
-	if email == "" || password == "" {
-		a.settings.AddError = "请填写邮箱地址和" + spec.AuthLabel
-		a.mu.Unlock()
-		return
-	}
-	gen := a.settings.AddTestGen
-	a.mu.Unlock()
-
-	// Perform SQLite & Keychain lookups outside a.mu.
-	if existingID, dup, err := a.db.FindDuplicateAccount(provider, email); err == nil && dup {
-		a.mu.Lock()
-		a.settings.AddError = "该邮箱账户已添加，已定位到现有账户"
-		a.state.SelectAccount(existingID)
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
-	policy, err := a.buildPendingPolicy(mode, customName, customURL, customUser, customPass)
-	if err != nil {
-		a.mu.Lock()
-		a.settings.AddError = err.Error()
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	a.mu.Lock()
-	if a.settings.AddTestGen != gen {
-		a.mu.Unlock()
-		cancel()
-		return
-	}
-	a.settings.AddTesting = true
-	a.settings.AddCancel = cancel
-	a.mu.Unlock()
+	a.invalidate()
 
 	go func() {
 		defer cancel()
-		_, err := mail.TestPasswordLogin(ctx, a.dialer, policy, provider, email, password, nil)
-
-		a.mu.Lock()
-		if a.settings.AddTestGen != gen {
-			// Canceled or superseded: discard late result and never persist orphan credentials.
-			a.mu.Unlock()
-			return
-		}
-		if err != nil {
-			a.settings.AddTesting = false
-			a.settings.AddCancel = nil
-			a.settings.AddError = err.Error()
-			a.mu.Unlock()
-			a.invalidate()
-			return
-		}
-		a.mu.Unlock()
-
-		// Persist custom proxy & account outside a.mu.
-		customProxyID := ""
-		if mode == netx.ModeCustom {
-			if customName == "" {
-				customName = "自定义代理"
-			}
-			cp, _, pErr := a.db.SaveProxy(store.ProxyRecord{
-				Scope:    "custom",
-				Name:     customName,
-				URL:      customURL,
-				Username: customUser,
-			}, customPass, true, a.secrets)
-			if pErr != nil {
-				a.mu.Lock()
-				if a.settings.AddTestGen == gen {
-					a.settings.AddTesting = false
-					a.settings.AddCancel = nil
-					a.settings.AddError = "保存自定义代理失败：" + pErr.Error()
+		var tok *mail.OAuthTokenSet
+		var loginErr error
+		if sess != nil {
+			tok, loginErr = sess.WaitAndExchange(ctx, a.dialer, policy)
+			if loginErr == nil {
+				mygo.RunOnMain(func() {
+					if form.AddTestGen == gen {
+						form.AddOAuthURL = ""
+						a.invalidate()
+					}
+				})
+				if loginErr = ctx.Err(); loginErr == nil {
+					_, loginErr = mail.TestOAuthLogin(ctx, a.dialer, policy, rec.Provider, email, tok.AccessToken, nil)
 				}
-				a.mu.Unlock()
+			}
+		} else {
+			_, loginErr = mail.TestPasswordLogin(ctx, a.dialer, policy, rec.Provider, email, password, nil)
+		}
+
+		var done chan struct{}
+		// 表单只在主线程更新，取消和进入保存阶段在同一线程上互斥。
+		mygo.RunOnMain(func() {
+			if a.quitting || form.AddTestGen != gen {
+				return
+			}
+			form.AddOAuthURL = ""
+			form.AddCancel = nil
+			if loginErr == nil {
+				loginErr = ctx.Err()
+			}
+			if loginErr != nil {
+				form.AddTesting = false
+				form.AddError = loginErr.Error()
 				a.invalidate()
 				return
 			}
-			customProxyID = cp.ID
-		}
-
-		accRec, dupID, saveErr := a.db.AddAccount(store.AccountRecord{
-			Provider:      provider,
-			Email:         email,
-			Enabled:       true,
-			NotifyBadge:   true,
-			NetworkMode:   mode,
-			CustomProxyID: customProxyID,
-		}, password, a.secrets)
-		if saveErr != nil {
-			a.mu.Lock()
-			if a.settings.AddTestGen == gen {
-				a.settings.AddTesting = false
-				a.settings.AddCancel = nil
-				if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
-					a.settings.AddError = "该邮箱账户已存在，已定位到现有账户"
-					a.state.SelectAccount(dupID)
-				} else {
-					a.settings.AddError = "保存账户失败：" + saveErr.Error()
-				}
-			}
-			a.mu.Unlock()
+			done = make(chan struct{})
+			form.AddSaving = done
 			a.invalidate()
+		})
+		if done == nil {
 			return
 		}
-
-		a.mu.Lock()
-		a.settings.AddTesting = false
-		a.settings.AddCancel = nil
-		a.useSampleFallback = false
-		a.settings.AddOpen = false
-		a.settings.AddEmail = ""
-		a.settings.AddPassword = ""
-		a.settings.AddCustomPass = ""
-		a.settings.AddSuccess = fmt.Sprintf("已添加账户 %s", accRec.Email)
-		a.mu.Unlock()
-
-		a.ReloadAccountsFromDB()
-		a.mu.Lock()
-		a.state.SelectAccount(accRec.ID)
-		a.mu.Unlock()
-		if a.scheduler != nil {
-			if err := a.scheduler.Reconcile(); err != nil {
-				a.setToast("启动账户同步失败：" + err.Error())
+		acc, dupID, saveErr := a.saveVerifiedAccount(rec, policy, password, tok)
+		// 退出只等待落盘，主线程回调不得参与等待。
+		close(done)
+		mygo.RunOnMain(func() {
+			if a.quitting || form.AddTestGen != gen || form.AddSaving != done {
 				return
 			}
-		} else {
-			a.syncAccountManual(accRec.ID, "INBOX")
-		}
-		a.setToast("账户已添加并开始首次同步：" + accRec.Email)
+			a.finishAddAccount(acc, dupID, saveErr)
+		})
 	}()
+}
+
+func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, saveErr error) {
+	form := &a.settings
+	form.AddSaving = nil
+	form.AddTesting = false
+	if saveErr != nil {
+		form.AddError = saveErr.Error()
+		if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
+			form.AddError = "该邮箱账户已存在，已定位到现有账户"
+			a.mu.Lock()
+			a.state.SelectAccount(dupID)
+			a.mu.Unlock()
+		}
+		a.invalidate()
+		return
+	}
+	form.AddOpen = false
+	form.AddEmail, form.AddPassword, form.AddCustomPass = "", "", ""
+	a.mu.Lock()
+	a.useSampleFallback = false
+	a.mu.Unlock()
+	a.ReloadAccountsFromDB()
+	a.mu.Lock()
+	a.state.SelectAccount(acc.ID)
+	a.mu.Unlock()
+	if a.scheduler != nil {
+		go func() {
+			if err := a.scheduler.Reconcile(); err != nil {
+				a.setToast("启动账户同步失败：" + err.Error())
+			}
+		}()
+	} else {
+		a.syncAccountManual(acc.ID, "INBOX")
+	}
+	a.setToast("已添加账户：" + acc.Email)
+}
+
+func (a *PrototypeApp) saveVerifiedAccount(rec store.AccountRecord, policy netx.Policy, password string, tok *mail.OAuthTokenSet) (store.AccountRecord, string, error) {
+	if rec.NetworkMode == netx.ModeCustom {
+		cfg := policy.Proxy
+		cp, _, err := a.db.SaveProxy(store.ProxyRecord{
+			Scope: "custom", Name: cfg.Name, URL: cfg.RawURL, Username: cfg.Username,
+		}, cfg.Password, true, a.secrets)
+		if err != nil {
+			return rec, "", fmt.Errorf("保存自定义代理失败：%w", err)
+		}
+		rec.CustomProxyID = cp.ID
+	}
+	acc, dupID, err := a.db.AddAccount(rec, password, a.secrets)
+	if err != nil {
+		if rec.CustomProxyID != "" {
+			err = errors.Join(err, a.db.DeleteUnusedCustomProxy(rec.CustomProxyID, a.secrets))
+		}
+		return rec, dupID, fmt.Errorf("保存账户失败：%w", err)
+	}
+	if tok != nil {
+		a.mu.Lock()
+		if a.oauthMgr == nil {
+			a.oauthMgr = mail.NewOAuthTokenManager(a.dialer, a.secrets, mail.MicrosoftOAuthConfig{})
+		}
+		mgr := a.oauthMgr
+		a.mu.Unlock()
+		if err := mgr.SetInitialTokens(acc.ID, *tok); err != nil {
+			return rec, "", fmt.Errorf("保存微软刷新令牌失败：%w", errors.Join(err, a.db.DeleteAccount(acc.ID, a.secrets)))
+		}
+	}
+	return acc, "", nil
 }

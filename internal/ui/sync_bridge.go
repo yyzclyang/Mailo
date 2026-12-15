@@ -29,7 +29,7 @@ func (a *PrototypeApp) initSyncComponents() {
 			if err != nil {
 				return "", err
 			}
-			return a.oauthMgr.AccessTokenForClient(ctx, acc.ID, pol, acc.OAuthClientID)
+			return a.oauthMgr.AccessToken(ctx, acc.ID, pol)
 		}
 		a.scheduler = msync.NewScheduler(a.syncEngine, a.db, a.handleBackgroundSyncEvent)
 	}

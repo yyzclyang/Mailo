@@ -41,7 +41,6 @@ type AccountRecord struct {
 	NotifyBadge     bool
 	NetworkMode     netx.NetworkMode
 	CustomProxyID   string
-	OAuthClientID   string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -313,7 +312,7 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 	rows, err := d.sql.Query(`
 		SELECT id, provider, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
-		       COALESCE(oauth_client_id, ''), created_at, updated_at
+		       created_at, updated_at
 		FROM accounts
 		ORDER BY sort_order ASC, created_at ASC
 	`)
@@ -331,7 +330,7 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 		if err := rows.Scan(
 			&a.ID, &a.Provider, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 			&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
-			&a.OAuthClientID, &created, &updated,
+			&created, &updated,
 		); err != nil {
 			return nil, err
 		}
@@ -354,12 +353,12 @@ func (d *DB) GetAccount(accountID string) (*AccountRecord, error) {
 	err := d.sql.QueryRow(`
 		SELECT id, provider, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
-		       COALESCE(oauth_client_id, ''), created_at, updated_at
+		       created_at, updated_at
 		FROM accounts WHERE id = ?
 	`, accountID).Scan(
 		&a.ID, &a.Provider, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 		&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
-		&a.OAuthClientID, &created, &updated,
+		&created, &updated,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -438,14 +437,13 @@ func (d *DB) AddAccount(acc AccountRecord, secret string, secrets macos.SecretSt
 		}
 	}
 
-	acc.OAuthClientID = strings.TrimSpace(acc.OAuthClientID)
 	_, err := d.sql.Exec(`
 		INSERT INTO accounts (
 			id, provider, email, normalized_email, display_name, sort_order,
-			enabled, notify_badge, network_mode, custom_proxy_id, oauth_client_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			enabled, notify_badge, network_mode, custom_proxy_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, acc.ID, acc.Provider, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
-		enabledInt, notifyInt, string(acc.NetworkMode), customProxy, acc.OAuthClientID, now.Unix(), now.Unix())
+		enabledInt, notifyInt, string(acc.NetworkMode), customProxy, now.Unix(), now.Unix())
 	if err != nil {
 		if secret != "" && secrets != nil {
 			_ = secrets.Delete(macos.AccountPasswordKey(acc.ID))
@@ -586,6 +584,24 @@ func (d *DB) SaveAccountOrder(orderedIDs []string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// DeleteUnusedCustomProxy 回收添加账户失败时创建的独立代理及其凭据。
+func (d *DB) DeleteUnusedCustomProxy(id string, secrets macos.SecretStore) error {
+	var raw string
+	err := d.sql.QueryRow(`DELETE FROM proxies WHERE id = ? AND scope = 'custom'
+		AND NOT EXISTS (SELECT 1 FROM accounts WHERE custom_proxy_id = ?) RETURNING url`, id, id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || secrets == nil {
+		return err
+	}
+	err = secrets.Delete(macos.ProxyEndpointPasswordKey(id, normalizedProxyEndpoint(raw)))
+	if errors.Is(err, macos.ErrSecretNotFound) {
+		return nil
+	}
+	return err
 }
 
 // DeleteAccount removes an account record, its dedicated custom proxy (if any),

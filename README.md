@@ -49,23 +49,13 @@ open dist/Mailo.app
 | QQ 邮箱、Foxmail | 在网页邮箱开启 IMAP，生成邮箱授权码 | 直连 |
 | 网易 163 | 在网页邮箱开启 IMAP，生成邮箱授权码 | 直连 |
 | Gmail | 开启两步验证，生成 [Google 应用专用密码](https://support.google.com/mail/answer/185833?hl=zh-Hans) | 全局代理 |
-| Outlook、Hotmail、Live | 使用微软应用的客户端 ID，通过浏览器完成设备代码授权 | 全局代理 |
+| Outlook、Hotmail、Live | 在系统浏览器中登录微软账户并授权 | 全局代理 |
 
 如果尚未配置全局代理，可在登录时改选直连、跟随系统或自定义代理。
 
 ### 微软邮箱登录
 
-自行构建的 Mailo 默认未内置微软客户端 ID。多个微软邮箱可共用同一个应用注册，分别登录授权。
-
-1. 在 Microsoft Entra [注册应用](https://learn.microsoft.com/zh-cn/entra/identity-platform/quickstart-register-app)，选择包含目标账户的受支持账户类型，启用公共客户端流。
-2. 按[微软 IMAP 授权说明](https://learn.microsoft.com/zh-cn/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth)配置委托权限 `IMAP.AccessAsUser.All`，并确认邮箱允许 IMAP 访问。
-3. 将应用程序（客户端）ID 填入 Mailo 的登录表单，或通过下方环境变量提供。点击“登录”，按提示打开微软验证页并输入一次性代码。
-
-表单中的客户端 ID 仅用于当前会话。为便于重启后刷新令牌，可在每次启动时传入同一个 ID。先完全退出已运行的 Mailo，再从仓库根目录执行以下命令，将示例值替换为自己的客户端 ID。
-
-```sh
-MAILO_MS_CLIENT_ID="你的客户端ID" ./dist/Mailo.app/Contents/MacOS/Mailo
-```
+Mailo 已内置微软客户端 ID。输入邮箱地址，选择网络模式，点击“在浏览器中登录”，按微软页面提示授权。请确认邮箱允许 IMAP 访问。添加多个微软邮箱时，请分别登录授权。
 
 ## 按账户设置代理
 

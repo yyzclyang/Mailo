@@ -2,13 +2,18 @@ package mail
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -18,49 +23,34 @@ import (
 )
 
 const (
-	DefaultMicrosoftDeviceCodeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode"
-	DefaultMicrosoftTokenURL      = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-	MicrosoftIMAPScope            = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
+	DefaultMicrosoftAuthorizeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+	DefaultMicrosoftTokenURL     = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+	DefaultMicrosoftRedirectBase = "http://localhost"
+	MicrosoftIMAPScope           = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
 )
 
-// DefaultMicrosoftClientID can be injected at build time via -ldflags
-// or overridden at runtime with MAILO_MS_CLIENT_ID / Settings UI.
-var DefaultMicrosoftClientID = ""
+const microsoftClientID = "9c203206-e5a1-40d9-a4a7-2e6862a9c7a5"
 
 // ErrReauthRequired indicates the Microsoft refresh token is invalid/revoked and the user
 // must sign in again for this specific account.
 var ErrReauthRequired = errors.New("微软授权已失效，请重新登录该账户")
 
-// ErrDeviceAuthDeclined indicates the user declined authorization in the browser.
-var ErrDeviceAuthDeclined = errors.New("用户已拒绝微软授权")
-
-// ErrDeviceAuthExpired indicates the one-time device code expired before completion.
-var ErrDeviceAuthExpired = errors.New("一次性授权代码已过期，请重新获取")
+// ErrMicrosoftAuthDeclined 表示用户在浏览器中拒绝了授权。
+var ErrMicrosoftAuthDeclined = errors.New("用户已拒绝微软授权")
 
 // MicrosoftOAuthConfig configures endpoints and public client ID for Microsoft OAuth 2.0.
 type MicrosoftOAuthConfig struct {
-	ClientID      string
-	DeviceCodeURL string
-	TokenURL      string
-	Scope         string
+	AuthorizeURL string
+	TokenURL     string
+	RedirectBase string
+	Scope        string
 }
 
-// EffectiveClientID resolves ClientID from config, env, or build-time default.
-func (c MicrosoftOAuthConfig) EffectiveClientID() string {
-	if s := strings.TrimSpace(c.ClientID); s != "" {
-		return s
+func (c MicrosoftOAuthConfig) authorizeURL() string {
+	if c.AuthorizeURL != "" {
+		return c.AuthorizeURL
 	}
-	if s := strings.TrimSpace(os.Getenv("MAILO_MS_CLIENT_ID")); s != "" {
-		return s
-	}
-	return strings.TrimSpace(DefaultMicrosoftClientID)
-}
-
-func (c MicrosoftOAuthConfig) deviceCodeURL() string {
-	if c.DeviceCodeURL != "" {
-		return c.DeviceCodeURL
-	}
-	return DefaultMicrosoftDeviceCodeURL
+	return DefaultMicrosoftAuthorizeURL
 }
 
 func (c MicrosoftOAuthConfig) tokenURL() string {
@@ -70,6 +60,13 @@ func (c MicrosoftOAuthConfig) tokenURL() string {
 	return DefaultMicrosoftTokenURL
 }
 
+func (c MicrosoftOAuthConfig) redirectBase() string {
+	if s := strings.TrimSpace(c.RedirectBase); s != "" {
+		return s
+	}
+	return DefaultMicrosoftRedirectBase
+}
+
 func (c MicrosoftOAuthConfig) scope() string {
 	if c.Scope != "" {
 		return c.Scope
@@ -77,15 +74,308 @@ func (c MicrosoftOAuthConfig) scope() string {
 	return MicrosoftIMAPScope
 }
 
-// DeviceCodeChallenge holds the verification URI and one-time user code returned by Microsoft.
-type DeviceCodeChallenge struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURI string `json:"verification_uri"`
-	ExpiresIn       int    `json:"expires_in"`
-	Interval        int    `json:"interval"`
-	Message         string `json:"message"`
-	ExpiresAt       time.Time
+type pkceCallbackResult struct {
+	code string
+	err  error
+}
+
+// PKCEAuthSession 通过本地回环地址接收一次微软浏览器登录回调。
+type PKCEAuthSession struct {
+	AuthURL      string
+	RedirectURI  string
+	State        string
+	CodeVerifier string
+
+	cfg       MicrosoftOAuthConfig
+	servers   []*http.Server
+	listeners []net.Listener
+	resultCh  chan pkceCallbackResult
+	deliver   sync.Once
+	closeOnce sync.Once
+}
+
+func randomBase64URL(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func pkceS256Challenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// StartPKCEAuthSession 启动回环监听并生成带有 S256 校验的授权链接。
+func StartPKCEAuthSession(cfg MicrosoftOAuthConfig, loginHint string) (*PKCEAuthSession, error) {
+	verifier, err := randomBase64URL(32)
+	if err != nil {
+		return nil, fmt.Errorf("生成 PKCE 校验码失败: %w", err)
+	}
+	state, err := randomBase64URL(32)
+	if err != nil {
+		return nil, fmt.Errorf("生成 OAuth state 失败: %w", err)
+	}
+
+	baseURL, err := url.Parse(cfg.redirectBase())
+	if err != nil || baseURL.Scheme != "http" || baseURL.Hostname() == "" {
+		return nil, &netx.StageError{
+			Stage:   netx.StageConfig,
+			Message: fmt.Sprintf("无效的微软 OAuth 回调地址配置: %q", cfg.redirectBase()),
+		}
+	}
+
+	ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, &netx.StageError{
+			Stage:   netx.StageConfig,
+			Message: fmt.Sprintf("启动本地 OAuth 回调监听失败: %v", err),
+			Err:     err,
+		}
+	}
+	port := ln4.Addr().(*net.TCPAddr).Port
+	listeners := []net.Listener{ln4}
+	// macOS 浏览器解析 localhost 时可能优先连接 IPv6 ::1，尽力同端口监听 ::1 避免回退延迟。
+	if ln6, err6 := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err6 == nil {
+		listeners = append(listeners, ln6)
+	}
+
+	callbackPath := baseURL.Path
+	if callbackPath == "" {
+		callbackPath = "/"
+	}
+	redirectURL := &url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("%s:%d", baseURL.Hostname(), port),
+		Path:   baseURL.Path,
+	}
+	redirectURI := redirectURL.String()
+
+	authEndpoint, err := url.Parse(cfg.authorizeURL())
+	if err != nil {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageConfig,
+			Message: fmt.Sprintf("无效的微软授权端点: %v", err),
+			Err:     err,
+		}
+	}
+	q := authEndpoint.Query()
+	q.Set("client_id", microsoftClientID)
+	q.Set("response_type", "code")
+	q.Set("redirect_uri", redirectURI)
+	q.Set("response_mode", "query")
+	q.Set("scope", cfg.scope())
+	q.Set("code_challenge", pkceS256Challenge(verifier))
+	q.Set("code_challenge_method", "S256")
+	q.Set("state", state)
+	if hint := strings.TrimSpace(loginHint); hint != "" {
+		q.Set("login_hint", hint)
+	}
+	authEndpoint.RawQuery = q.Encode()
+
+	sess := &PKCEAuthSession{
+		AuthURL:      authEndpoint.String(),
+		RedirectURI:  redirectURI,
+		State:        state,
+		CodeVerifier: verifier,
+		cfg:          cfg,
+		listeners:    listeners,
+		resultCh:     make(chan pkceCallbackResult, 1),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != callbackPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+
+		rq := r.URL.Query()
+		gotState := rq.Get("state")
+		if len(gotState) != len(sess.State) || subtle.ConstantTimeCompare([]byte(gotState), []byte(sess.State)) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, renderOAuthCallbackHTML("授权状态校验失败", "收到无效或过期的回调请求，请返回 Mailo 重新发起登录。", false))
+			return
+		}
+
+		if errCode := strings.TrimSpace(rq.Get("error")); errCode != "" {
+			errDesc := strings.TrimSpace(rq.Get("error_description"))
+			var outErr error
+			if errCode == "access_denied" {
+				outErr = &netx.StageError{Stage: netx.StageAuth, Message: ErrMicrosoftAuthDeclined.Error(), Err: ErrMicrosoftAuthDeclined}
+			} else {
+				msg := errDesc
+				if msg == "" {
+					msg = errCode
+				}
+				outErr = &netx.StageError{Stage: netx.StageAuth, Message: "微软授权受限或失败：" + msg}
+			}
+			sess.deliver.Do(func() {
+				sess.resultCh <- pkceCallbackResult{err: outErr}
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, renderOAuthCallbackHTML("授权未完成", outErr.Error(), false))
+			return
+		}
+
+		code := strings.TrimSpace(rq.Get("code"))
+		if code == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, renderOAuthCallbackHTML("缺少授权码", "微软回调未返回授权码，请返回 Mailo 重试。", false))
+			return
+		}
+
+		sess.deliver.Do(func() {
+			sess.resultCh <- pkceCallbackResult{code: code}
+		})
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, renderOAuthCallbackHTML("授权成功", "已完成微软账户授权，请关闭此标签页并返回 Mailo 查看连接结果。", true))
+	})
+
+	for _, ln := range listeners {
+		srv := &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		sess.servers = append(sess.servers, srv)
+		go func(s *http.Server, l net.Listener) {
+			_ = s.Serve(l)
+		}(srv, ln)
+	}
+	return sess, nil
+}
+
+// Close 停止本地回调监听并等待正在发送的响应完成。
+func (s *PKCEAuthSession) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for _, srv := range s.servers {
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				_ = srv.Close()
+			}
+		}
+		for _, ln := range s.listeners {
+			_ = ln.Close()
+		}
+	})
+}
+
+// WaitAndExchange 等待浏览器回调并按账户网络策略换取令牌。
+func (s *PKCEAuthSession) WaitAndExchange(ctx context.Context, dialer *netx.Dialer, policy netx.Policy) (*OAuthTokenSet, error) {
+	if s == nil {
+		return nil, &netx.StageError{Stage: netx.StageConfig, Message: "无效的 OAuth 授权会话"}
+	}
+	defer s.Close()
+
+	var res pkceCallbackResult
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res = <-s.resultCh:
+	}
+	// 浏览器回调响应已发送，立即关闭本地回环端口。
+	s.Close()
+
+	if res.err != nil {
+		return nil, res.err
+	}
+
+	client := dialer.NewHTTPClient(policy, 20*time.Second)
+	form := url.Values{
+		"client_id":     {microsoftClientID},
+		"grant_type":    {"authorization_code"},
+		"code":          {res.code},
+		"redirect_uri":  {s.RedirectURI},
+		"code_verifier": {s.CodeVerifier},
+		"scope":         {s.cfg.scope()},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.tokenURL(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageProxy,
+			Message: netx.ScrubSecrets(fmt.Sprintf("换取微软访问令牌失败: %v", err), res.code, s.CodeVerifier),
+			Err:     err,
+		}
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var tr oauthTokenResponse
+	_ = json.Unmarshal(body, &tr)
+
+	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
+		desc := tr.ErrorDescription
+		if desc == "" {
+			desc = tr.Error
+		}
+		if desc == "" {
+			desc = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return nil, &netx.StageError{
+			Stage:   netx.StageAuth,
+			Message: "换取微软访问令牌失败：" + netx.ScrubSecrets(desc, res.code, s.CodeVerifier),
+		}
+	}
+	if tr.RefreshToken == "" {
+		return nil, &netx.StageError{
+			Stage:   netx.StageAuth,
+			Message: "微软未返回离线刷新令牌，请确认已授予 offline_access 权限后重试",
+		}
+	}
+
+	exp := tr.ExpiresIn
+	if exp <= 0 {
+		exp = 3600
+	}
+	return &OAuthTokenSet{
+		AccessToken:  tr.AccessToken,
+		RefreshToken: tr.RefreshToken,
+		ExpiresAt:    time.Now().Add(time.Duration(exp) * time.Second),
+	}, nil
+}
+
+func renderOAuthCallbackHTML(title, body string, ok bool) string {
+	accent := "#D93025"
+	if ok {
+		accent = "#1A7F37"
+	}
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Mailo · %s</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f5f7fa; color: #1c1d21; }
+.card { max-width: 420px; background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 28px 30px; box-shadow: 0 8px 24px rgba(0,0,0,0.06); text-align: center; }
+h1 { font-size: 18px; margin: 0 0 10px; color: %s; }
+p { font-size: 14px; line-height: 1.6; margin: 0; color: #525866; }
+</style>
+</head>
+<body>
+<div class="card"><h1>%s</h1><p>%s</p></div>
+</body>
+</html>`, html.EscapeString(title), accent, html.EscapeString(title), html.EscapeString(body))
 }
 
 // OAuthTokenSet holds an in-memory access token and its Keychain-bound refresh token.
@@ -102,148 +392,6 @@ type oauthTokenResponse struct {
 	TokenType        string `json:"token_type"`
 	Error            string `json:"error"`
 	ErrorDescription string `json:"error_description"`
-}
-
-// StartDeviceCodeFlow initiates Microsoft OAuth 2.0 Device Code authorization using the
-// account's exact network policy (never bypassing proxy).
-func StartDeviceCodeFlow(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, cfg MicrosoftOAuthConfig) (*DeviceCodeChallenge, error) {
-	clientID := cfg.EffectiveClientID()
-	if clientID == "" {
-		return nil, &netx.StageError{
-			Stage:   netx.StageConfig,
-			Message: "尚未配置微软公共客户端 ID（请设置 MAILO_MS_CLIENT_ID 或在表单填写已注册的应用 ID）",
-		}
-	}
-
-	client := dialer.NewHTTPClient(policy, 20*time.Second)
-	form := url.Values{
-		"client_id": {clientID},
-		"scope":     {cfg.scope()},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.deviceCodeURL(), strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, &netx.StageError{Stage: netx.StageProxy, Message: fmt.Sprintf("请求微软设备代码失败: %v", err), Err: err}
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if resp.StatusCode != http.StatusOK {
-		var errResp oauthTokenResponse
-		_ = json.Unmarshal(body, &errResp)
-		msg := errResp.ErrorDescription
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		return nil, &netx.StageError{Stage: netx.StageAuth, Message: "获取微软授权代码失败：" + msg}
-	}
-
-	var ch DeviceCodeChallenge
-	if err := json.Unmarshal(body, &ch); err != nil || ch.DeviceCode == "" || ch.UserCode == "" {
-		return nil, &netx.StageError{Stage: netx.StageAuth, Message: "微软设备代码响应格式无效"}
-	}
-	if ch.Interval <= 0 {
-		ch.Interval = 5
-	}
-	if ch.ExpiresIn <= 0 {
-		ch.ExpiresIn = 900
-	}
-	ch.ExpiresAt = time.Now().Add(time.Duration(ch.ExpiresIn) * time.Second)
-	return &ch, nil
-}
-
-// PollDeviceCodeToken polls Microsoft's token endpoint until the user completes sign-in,
-// declines, the code expires, or ctx is canceled.
-func PollDeviceCodeToken(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, cfg MicrosoftOAuthConfig, ch *DeviceCodeChallenge) (*OAuthTokenSet, error) {
-	clientID := cfg.EffectiveClientID()
-	if clientID == "" || ch == nil || ch.DeviceCode == "" {
-		return nil, &netx.StageError{Stage: netx.StageConfig, Message: "无效的设备代码状态"}
-	}
-
-	client := dialer.NewHTTPClient(policy, 20*time.Second)
-	interval := time.Duration(ch.Interval) * time.Second
-	if interval <= 0 {
-		interval = 5 * time.Second
-	}
-
-	for {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if !ch.ExpiresAt.IsZero() && time.Now().After(ch.ExpiresAt) {
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: ErrDeviceAuthExpired.Error(), Err: ErrDeviceAuthExpired}
-		}
-
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-
-		form := url.Values{
-			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
-			"client_id":   {clientID},
-			"device_code": {ch.DeviceCode},
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.tokenURL(), strings.NewReader(form.Encode()))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, &netx.StageError{Stage: netx.StageProxy, Message: fmt.Sprintf("轮询微软令牌失败: %v", err), Err: err}
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-
-		var tr oauthTokenResponse
-		_ = json.Unmarshal(body, &tr)
-
-		if resp.StatusCode == http.StatusOK && tr.AccessToken != "" {
-			exp := tr.ExpiresIn
-			if exp <= 0 {
-				exp = 3600
-			}
-			return &OAuthTokenSet{
-				AccessToken:  tr.AccessToken,
-				RefreshToken: tr.RefreshToken,
-				ExpiresAt:    time.Now().Add(time.Duration(exp) * time.Second),
-			}, nil
-		}
-
-		switch tr.Error {
-		case "authorization_pending":
-			continue
-		case "slow_down":
-			interval += 5 * time.Second
-			continue
-		case "authorization_declined", "access_denied":
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: ErrDeviceAuthDeclined.Error(), Err: ErrDeviceAuthDeclined}
-		case "expired_token":
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: ErrDeviceAuthExpired.Error(), Err: ErrDeviceAuthExpired}
-		default:
-			desc := tr.ErrorDescription
-			if desc == "" {
-				desc = tr.Error
-			}
-			if desc == "" {
-				desc = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "微软授权受限或失败：" + desc}
-		}
-	}
 }
 
 type refreshCall struct {
@@ -298,15 +446,8 @@ func (m *OAuthTokenManager) ClearMemoryToken(accountID string) {
 	m.mu.Unlock()
 }
 
-// AccessToken returns a valid short-lived access token for accountID using the manager's default client ID.
+// AccessToken 按账户缓存访问令牌并合并同一账户的并发刷新请求。
 func (m *OAuthTokenManager) AccessToken(ctx context.Context, accountID string, policy netx.Policy) (string, error) {
-	return m.AccessTokenForClient(ctx, accountID, policy, "")
-}
-
-// AccessTokenForClient returns a valid short-lived access token for accountID, coalescing concurrent
-// refresh requests so at most ONE refresh HTTP call executes per account at a time.
-// When clientID is non-empty it takes precedence over the manager's default config/env client ID.
-func (m *OAuthTokenManager) AccessTokenForClient(ctx context.Context, accountID string, policy netx.Policy, clientID string) (string, error) {
 	m.mu.Lock()
 	if cur, ok := m.cached[accountID]; ok && cur.AccessToken != "" && time.Until(cur.ExpiresAt) > 60*time.Second {
 		m.mu.Unlock()
@@ -326,7 +467,7 @@ func (m *OAuthTokenManager) AccessTokenForClient(ctx context.Context, accountID 
 	m.inflight[accountID] = call
 	m.mu.Unlock()
 
-	tok, err := m.doRefresh(ctx, accountID, policy, clientID)
+	tok, err := m.doRefresh(ctx, accountID, policy)
 
 	m.mu.Lock()
 	call.token, call.err = tok, err
@@ -337,14 +478,7 @@ func (m *OAuthTokenManager) AccessTokenForClient(ctx context.Context, accountID 
 	return tok, err
 }
 
-func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, policy netx.Policy, overrideClientID string) (string, error) {
-	clientID := strings.TrimSpace(overrideClientID)
-	if clientID == "" {
-		clientID = m.cfg.EffectiveClientID()
-	}
-	if clientID == "" {
-		return "", &netx.StageError{Stage: netx.StageConfig, Message: "缺少微软公共客户端 ID"}
-	}
+func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, policy netx.Policy) (string, error) {
 	if m.secrets == nil {
 		return "", ErrReauthRequired
 	}
@@ -356,7 +490,7 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 	client := m.dialer.NewHTTPClient(policy, 20*time.Second)
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"client_id":     {clientID},
+		"client_id":     {microsoftClientID},
 		"refresh_token": {refreshToken},
 		"scope":         {m.cfg.scope()},
 	}

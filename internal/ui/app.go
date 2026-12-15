@@ -204,11 +204,16 @@ func (a *PrototypeApp) Setup() error {
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		a.mu.Lock()
 		a.quitting = true
+		a.cancelAddTestLocked()
+		saving := a.settings.AddSaving
 		a.cancelDwellLocked()
 		a.cancelRemoteImageFetchLocked()
 		sw := a.settingsWin
 		a.settingsWin = nil
 		a.mu.Unlock()
+		if saving != nil {
+			<-saving
+		}
 		if sw != nil {
 			sw.Close()
 		}
@@ -745,6 +750,10 @@ func (a *PrototypeApp) focusSearch() {
 
 func (a *PrototypeApp) openSettings() {
 	a.mu.Lock()
+	if a.settings.AddSaving != nil {
+		a.mu.Unlock()
+		return
+	}
 	a.settings.AddOpen = false
 	a.cancelAddTestLocked()
 	a.state.SettingsOpen = true
@@ -825,6 +834,10 @@ func (a *PrototypeApp) closeSettingsWindow() {
 
 func (a *PrototypeApp) openAddAccount() {
 	a.mu.Lock()
+	if a.settings.AddSaving != nil {
+		a.mu.Unlock()
+		return
+	}
 	sw := a.settingsWin
 	a.settingsWin = nil
 	a.state.SettingsOpen = false

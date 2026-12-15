@@ -264,7 +264,7 @@ func TestProxyKeychainErrorPreventsDBDivergence(t *testing.T) {
 	}
 }
 
-func TestAccountNetworkModeSwitchAndOAuthClientIDPersistence(t *testing.T) {
+func TestAccountNetworkModeSwitchAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	secrets := macos.NewMemorySecretStore()
 	db, err := OpenDB(dir)
@@ -273,12 +273,11 @@ func TestAccountNetworkModeSwitchAndOAuthClientIDPersistence(t *testing.T) {
 	}
 
 	acc, _, err := db.AddAccount(AccountRecord{
-		Provider:      "outlook",
-		Email:         "msuser@outlook.com",
-		Enabled:       true,
-		NotifyBadge:   true,
-		NetworkMode:   netx.ModeDirect,
-		OAuthClientID: "ms-client-id-123",
+		Provider:    "outlook",
+		Email:       "msuser@outlook.com",
+		Enabled:     true,
+		NotifyBadge: true,
+		NetworkMode: netx.ModeDirect,
 	}, "", secrets)
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +333,7 @@ func TestAccountNetworkModeSwitchAndOAuthClientIDPersistence(t *testing.T) {
 		t.Fatalf("expected old exclusive custom proxy row deleted, got %+v", gone)
 	}
 
-	// Reopen DB to verify OAuthClientID persists across restart.
+	// 重启后仍应保持直连，且不再关联旧代理。
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +347,7 @@ func TestAccountNetworkModeSwitchAndOAuthClientIDPersistence(t *testing.T) {
 	if err != nil || reloaded == nil {
 		t.Fatalf("GetAccount after reopen: %+v err=%v", reloaded, err)
 	}
-	if reloaded.OAuthClientID != "ms-client-id-123" {
-		t.Fatalf("expected OAuthClientID persisted across restart, got %q", reloaded.OAuthClientID)
+	if reloaded.NetworkMode != netx.ModeDirect || reloaded.CustomProxyID != "" {
+		t.Fatal("重启后账户网络模式或代理关联不正确")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
-	"mailo/internal/mail"
 	"mailo/internal/netx"
 	"mailo/internal/sample"
 	"mailo/internal/store"
@@ -38,8 +37,8 @@ type SettingsUIState struct {
 	AddCustomURL     string
 	AddCustomUser    string
 	AddCustomPass    string
-	AddMSClientID    string
-	AddDeviceCode    *mail.DeviceCodeChallenge
+	AddOAuthURL      string
+	AddSaving        chan struct{}
 	AddTesting       bool
 	AddTestGen       uint64
 	AddCancel        context.CancelFunc
