@@ -148,13 +148,8 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 						a.settings.AddStep = "email"
 						return
 					}
-					glyph, badgeCol := ProviderBadge(spec.ID)
 					ui.Row(c).Justify(ui.Center).AlignItems(ui.Center).Gap(8).Padding(0, 0, 16, 0).Children(func() {
-						ui.Row(c).Width(22).Height(22).Radius(6).
-							Background(ui.RGB(badgeCol.R, badgeCol.G, badgeCol.B)).
-							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-							ui.Text(c, glyph).FontSize(10.5).Bold().TextColor(ui.RGB(255, 255, 255))
-						})
+						renderProviderIcon(c, spec.ID, 22)
 						ui.Textf(c, "登录 %s", spec.DisplayName).FontSize(17).Bold().TextColor(p.Text)
 					})
 

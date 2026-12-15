@@ -2,8 +2,70 @@ package ui
 
 import (
 	"bytes"
+	_ "embed"
 	"image/png"
+	"strings"
+
+	"github.com/egoist/mygo/ui"
 )
+
+// 内嵌邮箱服务商标识图标（各服务商名称与标识商标归各自所有者，仅用于标识对应邮箱服务商）。
+var (
+	//go:embed assets/providers/gmail.svg
+	providerGmailBytes []byte
+	//go:embed assets/providers/outlook.svg
+	providerOutlookBytes []byte
+	//go:embed assets/providers/qqmail.svg
+	providerQQBytes []byte
+	//go:embed assets/providers/netease-163.svg
+	provider163Bytes []byte
+
+	providerIconGmail   = mustDecodeImage(providerGmailBytes)
+	providerIconOutlook = mustDecodeImage(providerOutlookBytes)
+	providerIconQQ      = mustDecodeImage(providerQQBytes)
+	providerIcon163     = mustDecodeImage(provider163Bytes)
+)
+
+func mustDecodeImage(raw []byte) ui.ImageSource {
+	src, err := ui.DecodeImage(raw)
+	if err != nil {
+		panic("invalid embedded provider icon: " + err.Error())
+	}
+	return src
+}
+
+// ProviderIcon returns the embedded brand icon for supported email providers, or nil for unknown providers.
+func ProviderIcon(provider string) ui.ImageSource {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "gmail":
+		return providerIconGmail
+	case "outlook":
+		return providerIconOutlook
+	case "qq":
+		return providerIconQQ
+	case "163":
+		return providerIcon163
+	default:
+		return nil
+	}
+}
+
+// renderProviderIcon renders the embedded provider icon at the given DIP size,
+// falling back to a monogram badge for unrecognized providers.
+func renderProviderIcon(c *ui.Context, provider string, size float32) {
+	if src := ProviderIcon(provider); src != nil {
+		ui.Image(c, src).Width(size).Height(size).Shrink(0)
+		return
+	}
+	glyph, col := ProviderBadge(provider)
+	radius := size * 0.28
+	fontSize := size * 0.56
+	ui.Row(c).Width(size).Height(size).Radius(radius).
+		Background(ui.RGB(col.R, col.G, col.B)).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+		ui.Text(c, glyph).FontSize(fontSize).Bold().TextColor(ui.RGB(255, 255, 255))
+	})
+}
 
 // 实心圆角轮廓在小尺寸下保留辨识度，交由系统按菜单栏背景着色。
 func trayMonogramPNG() []byte {

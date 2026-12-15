@@ -469,14 +469,9 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 			for idx, acc := range accounts {
 				accCopy := acc
 				i := idx
-				glyph, badgeCol := ProviderBadge(accCopy.Provider)
 				ui.Column(c.Key("set-"+accCopy.ID)).Padding(13, 14).Radius(10).Background(p.Surface).Border(1, p.Divider).Gap(10).Children(func() {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Row(c).Width(22).Height(22).Radius(6).
-							Background(ui.RGB(badgeCol.R, badgeCol.G, badgeCol.B)).
-							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-							ui.Text(c, glyph).FontSize(10.5).Bold().TextColor(ui.RGB(255, 255, 255))
-						})
+						renderProviderIcon(c, accCopy.Provider, 22)
 						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 							ui.Text(c, accCopy.Label()).FontSize(13).Bold().TextColor(p.Text).SingleLine().MinWidth(0)
 							if accCopy.DisplayName != "" {
