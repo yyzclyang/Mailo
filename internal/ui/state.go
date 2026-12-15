@@ -33,6 +33,7 @@ type State struct {
 	// Reader state.
 	BodyLoading         bool
 	BodyLoadGen         uint64
+	BodyShownGen        uint64
 	BodyHTMLMode        bool
 	BodyPlainText       string
 	BodyHTML            string
@@ -209,10 +210,16 @@ func (s *State) SelectFolder(accountID, folderName string) bool {
 }
 
 func (s *State) clearSelectionAndPending() {
-	s.SelectedEmailKey = ""
 	s.PendingNew = nil
 	s.SearchQuery = ""
 	s.UnreadOnly = false
+	s.clearSelectedEmailOnly()
+}
+
+// clearSelectedEmailOnly clears the active email selection and bumps BodyLoadGen without
+// altering SelectedFolder, search/filter state, or PendingNew.
+func (s *State) clearSelectedEmailOnly() {
+	s.SelectedEmailKey = ""
 	s.BodyLoading = false
 	s.BodyLoadGen++
 	s.BodyHTMLMode = false

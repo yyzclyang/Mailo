@@ -107,8 +107,12 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 	var latestFolders []store.FolderRecord
 	var folderSnapGen uint64
 	canUpdateFolders := false
+	a.mu.Lock()
+	if a.accountRefreshGen == nil {
+		a.accountRefreshGen = make(map[string]uint64)
+	}
+	refreshSnapGen := a.accountRefreshGen[ev.AccountID]
 	if ev.FoldersSynced {
-		a.mu.Lock()
 		inFlight := a.folderOrderInFlight[ev.AccountID]
 		folderSnapGen = a.folderOrderGen[ev.AccountID]
 		persistedGen := a.folderOrderPersistedGen[ev.AccountID]
@@ -120,11 +124,11 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 			}
 			a.folderReloadPending[ev.AccountID] = true
 		}
-		a.mu.Unlock()
-		if canUpdateFolders {
-			if fList, fErr := a.db.ListFolders(ev.AccountID); fErr == nil {
-				latestFolders = fList
-			}
+	}
+	a.mu.Unlock()
+	if canUpdateFolders {
+		if fList, fErr := a.db.ListFolders(ev.AccountID); fErr == nil {
+			latestFolders = fList
 		}
 	}
 
@@ -137,9 +141,13 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 	}
 	var incoming []*sample.Email
 	for _, m := range msgs {
-		if newSet[m.Identity.UID] {
-			incoming = append(incoming, storeMessageToUI(m))
+		if !newSet[m.Identity.UID] {
+			continue
 		}
+		if ev.UIDValidity > 0 && m.Identity.UIDValidity != ev.UIDValidity {
+			continue
+		}
+		incoming = append(incoming, storeMessageToUI(m))
 	}
 
 	needAsyncFolderReload := false
@@ -153,6 +161,21 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		a.mu.Unlock()
 		a.loadCachedAccountView(ev.AccountID)
 		return
+	}
+	// 共享账户刷新代次校验：若查库期间同账户已完成完整重载或其他刷新，则本历史快照已过期，
+	// 直接丢弃并触发异步合批重载，杜绝旧 latestFolders 复活已删目录或旧代次误改邮件。
+	if a.accountRefreshGen[ev.AccountID] != refreshSnapGen {
+		a.mu.Unlock()
+		a.scheduleAccountReloadAsync(ev.AccountID)
+		return
+	}
+	// 若事件携带的 UIDVALIDITY 与当前目录最新代次不一致，直接放弃裸 UID 增量合并并回退完整重载。
+	if ev.UIDValidity > 0 {
+		if curF := a.state.CurrentFolder(); curF != nil && curF.Name == ev.FolderName && curF.UIDValidity > 0 && curF.UIDValidity != ev.UIDValidity {
+			a.mu.Unlock()
+			a.scheduleAccountReloadAsync(ev.AccountID)
+			return
+		}
 	}
 	if a.accountLoadActive[ev.AccountID] {
 		// 通知正在查库的并发重载在提交前基于最新库状态重读，避免旧快照覆盖本轮增量更新。
@@ -225,16 +248,31 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		}
 		break
 	}
+	// 若最新目录树显示当前目录 UIDVALIDITY 已变化，跳过裸 UID 合并并改走完整重载。
+	if ev.UIDValidity > 0 && targetFolder != nil && targetFolder.UIDValidity > 0 && targetFolder.UIDValidity != ev.UIDValidity {
+		a.accountRefreshGen[ev.AccountID]++
+		a.listDataGen++
+		a.mu.Unlock()
+		a.scheduleAccountReloadAsync(ev.AccountID)
+		a.refreshTray()
+		a.invalidate()
+		return
+	}
 	if len(ev.RemovedUIDs) > 0 {
 		var keys []sample.MessageKey
 		if targetFolder != nil {
+			matchUIDVal := ev.UIDValidity
+			if matchUIDVal == 0 {
+				matchUIDVal = targetFolder.UIDValidity
+			}
 			for _, m := range a.state.PendingNew {
-				if m.Key.AccountID == ev.AccountID && m.Key.FolderName == ev.FolderName && remSet[m.Key.UID] {
+				if m.Key.AccountID == ev.AccountID && m.Key.FolderName == ev.FolderName && remSet[m.Key.UID] &&
+					(matchUIDVal == 0 || m.Key.UIDValidity == matchUIDVal) {
 					keys = append(keys, m.Key)
 				}
 			}
 			for _, m := range targetFolder.Emails {
-				if remSet[m.Key.UID] {
+				if remSet[m.Key.UID] && (matchUIDVal == 0 || m.Key.UIDValidity == matchUIDVal) {
 					keys = append(keys, m.Key)
 				}
 			}
@@ -250,6 +288,16 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		targetFolder.UnreadCount = ev.UnreadCount
 		targetFolder.UnreadKnown = true
 	}
+	folderReset, emailReset := a.state.EnsureValidSelection(ev.AccountID)
+	if folderReset {
+		a.pendingListScrollReset = true
+	}
+	if folderReset || emailReset {
+		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
+		a.queueReaderClearLocked(a.state.BodyLoadGen)
+	}
+	a.accountRefreshGen[ev.AccountID]++
 	a.listDataGen++
 	a.mu.Unlock()
 
@@ -307,14 +355,19 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		startHook(accountID)
 	}
 
-	defer func() {
-		a.mu.Lock()
+	releaseLoadLocked := func() {
 		if a.accountLoadDone[accountID] == done {
 			delete(a.accountLoadActive, accountID)
 			delete(a.accountLoadDirty, accountID)
 			delete(a.accountLoadDone, accountID)
 			close(done)
 		}
+	}
+
+	// 仅作 panic 兜底；所有常规返回路径均在同一把 a.mu 内原子决定重读或释放所有权，消除解锁间隙丢补刷窗口。
+	defer func() {
+		a.mu.Lock()
+		releaseLoadLocked()
 		a.mu.Unlock()
 	}()
 
@@ -326,6 +379,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 	for {
 		a.mu.Lock()
 		if a.quitting {
+			releaseLoadLocked()
 			a.mu.Unlock()
 			return
 		}
@@ -334,11 +388,12 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		snapGen := a.folderOrderGen[accountID]
 		persistedGen := a.folderOrderPersistedGen[accountID]
 		if inFlight > 0 || snapGen != persistedGen {
-			// 存在尚未落盘的本地拖拽排序：拒绝用旧库顺序覆盖内存，登记补刷并在最后一笔写盘后重读。
+			// 存在尚未落盘的本地拖拽排序：在同一临界区内登记补刷并释放所有权，避免落库完成间隙丢失补刷。
 			if a.folderReloadPending == nil {
 				a.folderReloadPending = make(map[string]bool)
 			}
 			a.folderReloadPending[accountID] = true
+			releaseLoadLocked()
 			a.mu.Unlock()
 			return
 		}
@@ -347,11 +402,12 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		folders, err := a.db.ListFolders(accountID)
 		if err != nil {
 			a.mu.Lock()
-			retry := a.accountLoadDirty[accountID] && !a.quitting
-			a.mu.Unlock()
-			if retry {
+			if a.accountLoadDirty[accountID] && !a.quitting {
+				a.mu.Unlock()
 				continue
 			}
+			releaseLoadLocked()
+			a.mu.Unlock()
 			return
 		}
 
@@ -374,6 +430,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 
 		a.mu.Lock()
 		if a.quitting {
+			releaseLoadLocked()
 			a.mu.Unlock()
 			return
 		}
@@ -381,11 +438,12 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		curGen := a.folderOrderGen[accountID]
 		curPersisted := a.folderOrderPersistedGen[accountID]
 		if curInFlight > 0 || curGen != curPersisted {
-			// 仍有在途写入：交由队列最后一笔完成后异步补刷。
+			// 仍有在途写入：在同一把锁内登记补刷并释放所有权，交由最后一笔写盘结算后异步补刷。
 			if a.folderReloadPending == nil {
 				a.folderReloadPending = make(map[string]bool)
 			}
 			a.folderReloadPending[accountID] = true
+			releaseLoadLocked()
 			a.mu.Unlock()
 			return
 		}
@@ -403,6 +461,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 			}
 		}
 		if acc == nil {
+			releaseLoadLocked()
 			a.mu.Unlock()
 			return
 		}
@@ -457,20 +516,29 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 			})
 		}
 		acc.Folders = uiFolders
-		selectionReset := a.state.EnsureValidSelectedFolder(accountID)
-		if !selectionReset && a.state.SelectedAccountID == accountID {
-			if curF := a.state.CurrentFolder(); curF != nil {
-				browsingHistory := a.listScrollSnapshotY > 4
-				curF.Emails = a.state.ReconcilePendingNewForFolder(accountID, curF.Name, curF.UIDValidity, curF.Emails, browsingHistory)
+		if a.state.SelectedAccountID == accountID {
+			for _, f := range acc.Folders {
+				if f != nil && !f.NoSelect && f.Name == a.state.SelectedFolder {
+					browsingHistory := a.listScrollSnapshotY > 4
+					f.Emails = a.state.ReconcilePendingNewForFolder(accountID, f.Name, f.UIDValidity, f.Emails, browsingHistory)
+					break
+				}
 			}
 		}
-		if selectionReset {
-			// 滚动/选择控件重置与 WebView 清屏均交由界面线程在 view() 开头执行，绝不在后台协程同步等待主线程。
+		folderReset, emailReset := a.state.EnsureValidSelection(accountID)
+		if folderReset {
 			a.pendingListScrollReset = true
+		}
+		if folderReset || emailReset {
+			// 滚动/选择重置与 WebView 清屏均交由界面线程执行，并撤销旧代次的远图任务与已读计时。
 			a.cancelDwellLocked()
 			a.cancelRemoteImageFetchLocked()
 			a.queueReaderClearLocked(a.state.BodyLoadGen)
 		}
+		if a.accountRefreshGen == nil {
+			a.accountRefreshGen = make(map[string]uint64)
+		}
+		a.accountRefreshGen[accountID]++
 		a.listDataGen++
 		a.mu.Unlock()
 
@@ -483,12 +551,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 			a.mu.Unlock()
 			continue
 		}
-		if a.accountLoadDone[accountID] == done {
-			delete(a.accountLoadActive, accountID)
-			delete(a.accountLoadDirty, accountID)
-			delete(a.accountLoadDone, accountID)
-			close(done)
-		}
+		releaseLoadLocked()
 		a.mu.Unlock()
 		return
 	}
@@ -752,9 +815,13 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyLoading = false
 		a.state.BodyHTMLMode = useHTML
+		active := a.windowActive
+		enabled := rec.Enabled
+		isUnread := m.Unread
 		if useHTML {
 			a.state.BodyHTML = m.HTML
 			a.state.BodyInlines = m.InlineResources
+			recCopy := rec
 			a.queueReaderShowLocked(pendingReaderAction{
 				kind:         readerActionShow,
 				gen:          gen,
@@ -762,30 +829,48 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 				rawHTML:      m.HTML,
 				inlines:      m.InlineResources,
 				updateRemote: true,
+				startDwell:   enabled && isUnread,
+				dwellEmail:   m,
+				dwellAccount: &recCopy,
 			})
 		} else {
 			a.state.BodyPlainText = m.PlainText
+			if enabled && active && isUnread {
+				recCopy := rec
+				a.startDwellMarkReadLocked(&recCopy, m, gen)
+			}
 		}
-		active := a.windowActive
-		enabled := rec.Enabled
-		isUnread := m.Unread
 		a.mu.Unlock()
 
-		if enabled && active && isUnread {
-			a.startDwellMarkRead(rec, m, gen)
-		}
 		a.invalidate()
 	}(*accRec)
 }
 
-func (a *PrototypeApp) startDwellMarkRead(rec store.AccountRecord, m *sample.Email, gen uint64) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.state.CanCommitBody(gen, m.Key) {
+func (a *PrototypeApp) dwellDelay() time.Duration {
+	if a.dwellDuration > 0 {
+		return a.dwellDuration
+	}
+	return 500 * time.Millisecond
+}
+
+// startDwellMarkReadLocked schedules the foreground read dwell timer while holding a.mu.
+// rec == nil indicates sample mode (local state only, no IMAP SetSeen).
+func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sample.Email, gen uint64) {
+	if m == nil || !a.state.CanCommitBody(gen, m.Key) {
 		return
 	}
+	if a.dwellTimer != nil {
+		a.dwellTimer.Stop()
+		a.dwellTimer = nil
+	}
+	a.dwellGen++
 	dwellGen := a.dwellGen
-	a.dwellTimer = time.AfterFunc(500*time.Millisecond, func() {
+	var recCopy store.AccountRecord
+	hasRealAcc := rec != nil
+	if hasRealAcc {
+		recCopy = *rec
+	}
+	a.dwellTimer = time.AfterFunc(a.dwellDelay(), func() {
 		a.mu.Lock()
 		ok := a.dwellGen == dwellGen && a.windowActive && a.state.CanCommitBody(gen, m.Key)
 		if !ok {
@@ -800,11 +885,11 @@ func (a *PrototypeApp) startDwellMarkRead(rec store.AccountRecord, m *sample.Ema
 		a.refreshTray()
 		a.invalidate()
 
-		if a.syncEngine != nil && !a.useSampleFallback {
+		if hasRealAcc && a.syncEngine != nil && !a.useSampleFallback {
 			go func() {
-				ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 15*time.Second)
+				ctx, cancel := context.WithTimeout(a.accountContext(recCopy.ID), 15*time.Second)
 				defer cancel()
-				if err := a.syncEngine.SetSeen(ctx, rec, store.MessageIdentity{
+				if err := a.syncEngine.SetSeen(ctx, recCopy, store.MessageIdentity{
 					AccountID:   m.Key.AccountID,
 					FolderName:  m.Key.FolderName,
 					UIDValidity: m.Key.UIDValidity,
@@ -812,7 +897,7 @@ func (a *PrototypeApp) startDwellMarkRead(rec store.AccountRecord, m *sample.Ema
 				}, true); err != nil && ctx.Err() == nil {
 					a.setToast("已读状态将在联网后重试同步：" + err.Error())
 				}
-				a.loadCachedAccountView(rec.ID)
+				a.loadCachedAccountView(recCopy.ID)
 			}()
 		}
 	})

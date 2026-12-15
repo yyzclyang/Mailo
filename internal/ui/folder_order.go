@@ -287,11 +287,22 @@ func (s *State) ReorderFolder(accountID, srcName, targetName string, insertAfter
 }
 
 // EnsureValidSelectedFolder verifies that if accountID is currently active, its SelectedFolder
-// still points to a visible selectable folder; otherwise falls back to INBOX / first selectable folder
-// (or clears selection when empty).
+// still points to a visible selectable folder; otherwise falls back to INBOX / first selectable folder.
 func (s *State) EnsureValidSelectedFolder(accountID string) bool {
+	folderReset, _ := s.EnsureValidSelection(accountID)
+	return folderReset
+}
+
+// EnsureValidSelection verifies both folder selectability and full MessageKey presence for
+// the currently selected email after a cache reload:
+//   - If SelectedFolder vanished or became NoSelect, falls back to INBOX / first selectable folder
+//     and clears all selection/pending state (folderReset=true, emailReset=true).
+//   - If SelectedFolder remains selectable but entered NeedsRecheck or SelectedEmailKey no longer
+//     matches any email in the rebuilt folder by full MessageKey (including UIDValidity), clears
+//     only the email selection and bumps BodyLoadGen (folderReset=false, emailReset=true).
+func (s *State) EnsureValidSelection(accountID string) (folderReset bool, emailReset bool) {
 	if s.SelectedAccountID != accountID {
-		return false
+		return false, false
 	}
 	var acc *sample.Account
 	for _, a := range s.Accounts {
@@ -301,23 +312,39 @@ func (s *State) EnsureValidSelectedFolder(accountID string) bool {
 		}
 	}
 	if acc == nil {
-		return false
+		return false, false
 	}
+	var curFolder *sample.Folder
 	for _, f := range acc.Folders {
 		if f != nil && !f.NoSelect && f.Name == s.SelectedFolder {
-			return false
+			curFolder = f
+			break
 		}
 	}
-	nextFolder := ""
-	if fallback := acc.FirstSelectableFolder(); fallback != nil {
-		nextFolder = fallback.Name
+	if curFolder == nil {
+		nextFolder := ""
+		if fallback := acc.FirstSelectableFolder(); fallback != nil {
+			nextFolder = fallback.Name
+		}
+		if s.SelectedFolder == nextFolder && s.SelectedEmailKey == "" {
+			return false, false
+		}
+		s.SelectedFolder = nextFolder
+		s.clearSelectionAndPending()
+		return true, true
 	}
-	if s.SelectedFolder == nextFolder && s.SelectedEmailKey == "" {
-		return false
+	if s.SelectedEmailKey == "" {
+		return false, false
 	}
-	s.SelectedFolder = nextFolder
-	s.clearSelectionAndPending()
-	return true
+	if !curFolder.NeedsRecheck {
+		for _, m := range curFolder.Emails {
+			if m != nil && m.Key.String() == s.SelectedEmailKey {
+				return false, false
+			}
+		}
+	}
+	s.clearSelectedEmailOnly()
+	return false, true
 }
 
 type folderOrderSaveJob struct {

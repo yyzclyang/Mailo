@@ -746,3 +746,277 @@ func TestReadBeforeWriteHistoryDedupAccountSwitchAndRecheckIsolation(t *testing.
 		t.Fatalf("expected 0 reload invocations while quitting, got %d", reloadStarts.Load())
 	}
 }
+
+func TestHistoryIncrementalStaleSnapshotUIDValidityAndFullSelectionChecks(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.OpenDB(filepath.Join(dir, "mailo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	accA, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "gmail", Email: "hist@gmail.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReconcileFolders(accA.ID, accA.Provider, []store.FolderRecord{
+		{AccountID: accA.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 10, UnreadCount: 1, UnreadKnown: true, Delimiter: "/", DelimiterKnown: true},
+		{AccountID: accA.ID, Name: "OldDir", DisplayName: "OldDir", Delimiter: "/", DelimiterKnown: true},
+		{AccountID: accA.ID, Name: "Drafts", DisplayName: "草稿箱", SpecialUse: "drafts", UIDValidity: 30, Delimiter: "/", DelimiterKnown: true},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	msg1 := store.MessageIdentity{AccountID: accA.ID, FolderName: "INBOX", UIDValidity: 10, UID: 1}
+	msg2 := store.MessageIdentity{AccountID: accA.ID, FolderName: "INBOX", UIDValidity: 10, UID: 2}
+	msgDraft := store.MessageIdentity{AccountID: accA.ID, FolderName: "Drafts", UIDValidity: 30, UID: 7}
+	if err := db.UpsertMessageHeaders([]store.MessageRecord{
+		{Identity: msg1, FromName: "F1", Subject: "Sub1", ReceivedAt: time.Now().Add(-time.Minute), Unread: true},
+		{Identity: msg2, FromName: "F2", Subject: "Sub2", ReceivedAt: time.Now(), Unread: true},
+		{Identity: msgDraft, FromName: "D", Subject: "Draft1", ReceivedAt: time.Now(), Unread: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prefs := store.NewPrefsStore(filepath.Join(dir, "prefs"))
+	app := NewApp(prefs, db, secrets, netx.NewDialer())
+
+	// 1. 历史增量事件 A 与完整重载 B 共享账户刷新代次：
+	//    A 读到包含 OldDir 的旧快照后停在 onAfterHistoryDB，期间 DB 删除 OldDir 并跑完完整重载 B，
+	//    放行 A 后不得把已删除目录 OldDir 写回内存。
+	app.mu.Lock()
+	app.state.SelectAccount(accA.ID)
+	app.listScrollSnapshotY = 200
+	app.mu.Unlock()
+
+	histEntered := make(chan struct{})
+	histRelease := make(chan struct{})
+	app.onAfterHistoryDB = func(accountID string) {
+		close(histEntered)
+		<-histRelease
+	}
+	histDone := make(chan struct{})
+	go func() {
+		defer close(histDone)
+		app.applyHistorySafeFolderUpdate(msync.SyncEvent{
+			AccountID:     accA.ID,
+			FolderName:    "INBOX",
+			UIDValidity:   10,
+			NewUIDs:       []uint32{2},
+			UnreadCount:   2,
+			UnreadKnown:   true,
+			FoldersSynced: true,
+		})
+	}()
+	<-histEntered
+
+	// DB 移除 OldDir 并完成完整重载 B（完成后 accountLoadActive 为 false，但 accountRefreshGen 已递增）。
+	if err := db.ReconcileFolders(accA.ID, accA.Provider, []store.FolderRecord{
+		{AccountID: accA.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 10, UnreadCount: 2, UnreadKnown: true, Delimiter: "/", DelimiterKnown: true},
+		{AccountID: accA.ID, Name: "Drafts", DisplayName: "草稿箱", SpecialUse: "drafts", UIDValidity: 30, Delimiter: "/", DelimiterKnown: true},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	app.loadCachedAccountView(accA.ID)
+
+	close(histRelease)
+	<-histDone
+	app.onAfterHistoryDB = nil
+	app.waitFolderOrderReloads()
+
+	app.mu.Lock()
+	gotFolders := uiFolderNames(app.state.Accounts[0].Folders)
+	app.mu.Unlock()
+	if slices.Contains(gotFolders, "OldDir") {
+		t.Fatalf("stale history update must NOT resurrect deleted folder OldDir after full reload, got %v", gotFolders)
+	}
+
+	// 2. 完整回读按完整 MessageKey 校验当前选中邮件：
+	//    INBOX 经历 UIDVALIDITY 重建（10 -> 20）且新代次仍有同号 UID 1 时，旧选中邮件、旧 BodyLoadGen 与已读计时必须全部失效并入队清屏。
+	app.mu.Lock()
+	app.listScrollSnapshotY = 0
+	app.state.SelectFolder(accA.ID, "INBOX")
+	firstEmail := app.state.Accounts[0].Inbox().Emails[0]
+	genBefore := app.state.BeginSelectEmail(firstEmail)
+	app.dwellDuration = 500 * time.Millisecond
+	app.startDwellMarkReadLocked(nil, firstEmail, genBefore)
+	app.mu.Unlock()
+
+	if _, _, err := db.HandleUIDValidityChange(accA.ID, "INBOX", 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateFolderSyncState(accA.ID, "INBOX", 20, 1, true, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	newGenMsg1 := store.MessageIdentity{AccountID: accA.ID, FolderName: "INBOX", UIDValidity: 20, UID: 1}
+	if err := db.UpsertMessageHeaders([]store.MessageRecord{
+		{Identity: newGenMsg1, FromName: "NewGen", Subject: "NewGenUID1", ReceivedAt: time.Now(), Unread: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	app.loadCachedAccountView(accA.ID)
+	app.mu.Lock()
+	selFolder := app.state.SelectedFolder
+	selKey := app.state.SelectedEmailKey
+	genAfter := app.state.BodyLoadGen
+	dwellAfter := app.dwellTimer
+	queuedAct := app.pendingReaderAction
+	canCommitOld := app.state.CanCommitBody(genBefore, firstEmail.Key)
+	app.mu.Unlock()
+	if selFolder != "INBOX" || selKey != "" || genAfter <= genBefore || canCommitOld || dwellAfter != nil {
+		t.Fatalf("expected UIDVALIDITY rebuild to clear stale email selection & cancel dwell: folder=%q key=%q gen=%d->%d canCommit=%v dwell=%v",
+			selFolder, selKey, genBefore, genAfter, canCommitOld, dwellAfter)
+	}
+	if queuedAct == nil || queuedAct.kind != readerActionClear {
+		t.Fatalf("expected reader clear queued on full-identity selection reset, got %+v", queuedAct)
+	}
+
+	// 3. 历史事件携带旧 UIDVALIDITY=10 删除 UID 1 时，绝不能误删新代次 UIDVALIDITY=20 的同号 UID 1。
+	app.mu.Lock()
+	app.listScrollSnapshotY = 200
+	app.mu.Unlock()
+	app.applyHistorySafeFolderUpdate(msync.SyncEvent{
+		AccountID:   accA.ID,
+		FolderName:  "INBOX",
+		UIDValidity: 10,
+		RemovedUIDs: []uint32{1},
+	})
+	app.waitFolderOrderReloads()
+	app.mu.Lock()
+	inboxEmails := app.state.Accounts[0].Inbox().Emails
+	app.mu.Unlock()
+	if len(inboxEmails) != 1 || inboxEmails[0].Key.UIDValidity != 20 || inboxEmails[0].Key.UID != 1 {
+		t.Fatalf("stale UIDVALIDITY=10 removal must NOT touch UIDVALIDITY=20 UID 1, got %+v", inboxEmails)
+	}
+
+	// 4. 目录进入 NeedsRecheck 时同样撤销原选中邮件并入队清屏。
+	app.mu.Lock()
+	app.state.SelectFolder(accA.ID, "Drafts")
+	draftEmail := app.state.CurrentFolder().Emails[0]
+	draftGen := app.state.BeginSelectEmail(draftEmail)
+	app.mu.Unlock()
+	if err := db.ReconcileFolders(accA.ID, accA.Provider, []store.FolderRecord{
+		{AccountID: accA.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 20, Delimiter: "/", DelimiterKnown: true},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReconcileFolders(accA.ID, accA.Provider, []store.FolderRecord{
+		{AccountID: accA.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 20, Delimiter: "/", DelimiterKnown: true},
+		{AccountID: accA.ID, Name: "Drafts", DisplayName: "草稿箱", SpecialUse: "drafts", Delimiter: "/", DelimiterKnown: true},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	app.loadCachedAccountView(accA.ID)
+	app.mu.Lock()
+	if app.state.SelectedEmailKey != "" || app.state.BodyLoadGen <= draftGen {
+		app.mu.Unlock()
+		t.Fatalf("expected NeedsRecheck transition to clear selected email and bump BodyLoadGen")
+	}
+	app.mu.Unlock()
+}
+
+func TestHTMLDwellStartsOnlyAfterUIShowAndNoRestartOnRerender(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.OpenDB(filepath.Join(dir, "mailo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "gmail", Email: "dwell@gmail.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReconcileFolders(acc.ID, acc.Provider, []store.FolderRecord{
+		{AccountID: acc.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 11, UnreadCount: 1, UnreadKnown: true, Delimiter: "/", DelimiterKnown: true},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	msgID := store.MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 11, UID: 1}
+	if err := db.UpsertMessageHeaders([]store.MessageRecord{
+		{Identity: msgID, FromName: "Sender", Subject: "HTML Mail", ReceivedAt: time.Now(), Unread: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveMessageBody(msgID, "hello html", "<p>hello html</p>", "hello html", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	prefs := store.NewPrefsStore(filepath.Join(dir, "prefs"))
+	app := NewApp(prefs, db, secrets, netx.NewDialer())
+	app.mu.Lock()
+	app.dwellDuration = 80 * time.Millisecond
+	app.windowActive = true
+	app.state.SelectAccount(acc.ID)
+	em := app.state.Accounts[0].Inbox().Emails[0]
+	gen := app.state.BeginSelectEmail(em)
+	app.mu.Unlock()
+
+	// 异步加载缓存 HTML 正文（入队 pendingReaderAction，但不应立即启动已读计时）。
+	app.loadRealBodyAsync(em, gen)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		app.mu.Lock()
+		queued := app.pendingReaderAction != nil
+		app.mu.Unlock()
+		if queued {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 刻意延迟主线程消费超过 2 倍 dwellDuration：正文尚未 Show 前必须保持未读且不创建计时器。
+	time.Sleep(180 * time.Millisecond)
+	app.mu.Lock()
+	unreadBeforeShow := em.Unread
+	timerBeforeShow := app.dwellTimer
+	app.mu.Unlock()
+	if !unreadBeforeShow || timerBeforeShow != nil {
+		t.Fatalf("HTML dwell timer must NOT start before UI Show: unread=%v timer=%v", unreadBeforeShow, timerBeforeShow)
+	}
+
+	// 模拟主线程 view() 实际消费并展示 HTML 正文，此后经过 dwellDuration 才标记已读。
+	app.flushPendingReaderOnUI()
+	marked := false
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		app.mu.Lock()
+		if !em.Unread {
+			marked = true
+			app.mu.Unlock()
+			break
+		}
+		app.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !marked {
+		t.Fatalf("expected HTML email to be marked read after dwell duration following UI Show")
+	}
+
+	// 手动标回未读后模拟远程图片/主题重绘（同一 gen），不得重启已读计时再次自动标已读。
+	app.mu.Lock()
+	em.Unread = true
+	app.queueReaderShowLocked(pendingReaderAction{
+		kind:          readerActionShow,
+		gen:           gen,
+		key:           em.Key,
+		rawHTML:       em.HTML,
+		updateBlocked: true,
+		startDwell:    false,
+	})
+	app.mu.Unlock()
+	app.flushPendingReaderOnUI()
+	time.Sleep(160 * time.Millisecond)
+	app.mu.Lock()
+	stillUnread := em.Unread
+	app.mu.Unlock()
+	if !stillUnread {
+		t.Fatalf("remote-image or theme rerender on same BodyLoadGen must NOT restart dwell mark-read")
+	}
+}

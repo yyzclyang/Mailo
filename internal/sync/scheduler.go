@@ -23,6 +23,7 @@ const (
 type SyncEvent struct {
 	AccountID          string
 	FolderName         string
+	UIDValidity        uint32
 	NewUIDs            []uint32
 	RemovedUIDs        []uint32
 	UnreadCount        int
@@ -366,6 +367,7 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 		s.emit(ctx, SyncEvent{
 			AccountID:          accountID,
 			FolderName:         inboxName,
+			UIDValidity:        res.UIDValidity,
 			NewUIDs:            res.NewUIDs,
 			RemovedUIDs:        res.RemovedUIDs,
 			UnreadCount:        res.UnreadCount,

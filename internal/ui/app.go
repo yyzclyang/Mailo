@@ -39,6 +39,9 @@ type pendingReaderAction struct {
 	updateRemote  bool
 	updateBlocked bool
 	updateSnippet bool
+	startDwell    bool
+	dwellEmail    *sample.Email
+	dwellAccount  *store.AccountRecord
 }
 
 // PrototypeApp manages the Mailo native window, menu bar tray, application menu,
@@ -113,10 +116,11 @@ type PrototypeApp struct {
 	onAccountReloadStart    func(accountID string)
 	trayRefreshCh           chan struct{}
 
-	// 同账户缓存回读串行合批控制（防并发双读旧快照覆盖新快照，并消除固定重试上限丢弃）。
+	// 同账户缓存回读与历史增量刷新共享的串行/代次控制（防并发双读、历史旧快照覆盖新树及丢补刷）。
 	accountLoadActive map[string]bool
 	accountLoadDirty  map[string]bool
 	accountLoadDone   map[string]chan struct{}
+	accountRefreshGen map[string]uint64
 
 	// 所有 WebView Clear/Show 统一收口到主线程执行，后台协程仅登记待执行动作并触发 Invalidate，杜绝与 MyGo 主线程互等死锁。
 	pendingReaderAction *pendingReaderAction
@@ -127,9 +131,10 @@ type PrototypeApp struct {
 	searchCacheKey  string
 	searchCacheData []*sample.Email
 
-	// 500ms dwell timer for marking read.
-	dwellTimer *time.Timer
-	dwellGen   uint64
+	// 500ms dwell timer for marking read (dwellDuration 可在测试中覆写以加速验证).
+	dwellTimer    *time.Timer
+	dwellGen      uint64
+	dwellDuration time.Duration
 
 	// Pending toast message from non-view callbacks.
 	pendingToast string
@@ -164,6 +169,7 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 		accountLoadActive:       make(map[string]bool),
 		accountLoadDirty:        make(map[string]bool),
 		accountLoadDone:         make(map[string]chan struct{}),
+		accountRefreshGen:       make(map[string]uint64),
 	}
 	if db != nil {
 		// Production mode (Milestone 5): remove sample accounts; empty DB shows clean onboarding state.
@@ -952,6 +958,8 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		a.state.BodyLoading = false
 		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyHTMLMode = useHTML
+		enabled := acc != nil && acc.Enabled
+		active := a.windowActive
 		if useHTML {
 			a.state.BodyHTML = m.HTML
 			a.state.BodyInlines = m.InlineResources
@@ -963,38 +971,19 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 				inlines:       m.InlineResources,
 				updateRemote:  true,
 				updateSnippet: true,
+				startDwell:    enabled && m.Unread,
+				dwellEmail:    m,
 			})
 		} else {
 			a.state.BodyPlainText = m.PlainText
+			if enabled && active && m.Unread {
+				a.startDwellMarkReadLocked(nil, m, gen)
+			}
 		}
-		active := a.windowActive
-		enabled := acc != nil && acc.Enabled
 		a.mu.Unlock()
 
 		if useHTML && onUIThread {
 			a.flushPendingReaderOnUI()
-		}
-
-		// Start 500ms dwell timer only for enabled accounts while window is foreground active.
-		if enabled && active && m.Unread {
-			a.mu.Lock()
-			if a.state.CanCommitBody(gen, m.Key) {
-				dwellGen := a.dwellGen
-				a.dwellTimer = time.AfterFunc(500*time.Millisecond, func() {
-					a.mu.Lock()
-					ok := a.dwellGen == dwellGen && a.windowActive && a.state.CanCommitBody(gen, m.Key)
-					marked := false
-					if ok {
-						marked = a.state.MarkReadIfEnabled(m)
-					}
-					a.mu.Unlock()
-					if marked {
-						a.refreshTray()
-						a.invalidate()
-					}
-				})
-			}
-			a.mu.Unlock()
 		}
 
 		a.invalidate()
@@ -1094,37 +1083,50 @@ func (a *PrototypeApp) flushPendingReaderOnUI() bool {
 	if hook != nil {
 		hook(act)
 	}
-	if a.reader == nil {
-		return false
-	}
 	switch act.kind {
 	case readerActionClear:
-		a.reader.Clear(dark)
+		if a.reader != nil {
+			a.reader.Clear(dark)
+		}
 		return false
 	case readerActionShow:
-		res := a.reader.Show(webview.RenderInput{
-			RawHTML:         act.rawHTML,
-			InlineResources: act.inlines,
-			RemoteResources: act.remotes,
-			DarkMode:        dark,
-			LightBackground: lightPaper,
-		})
+		var res render.SanitizeResult
+		rendered := false
+		if a.reader != nil {
+			res = a.reader.Show(webview.RenderInput{
+				RawHTML:         act.rawHTML,
+				InlineResources: act.inlines,
+				RemoteResources: act.remotes,
+				DarkMode:        dark,
+				LightBackground: lightPaper,
+			})
+			rendered = true
+		}
 		a.mu.Lock()
 		if a.state.CanCommitBody(act.gen, act.key) {
-			if act.updateRemote {
-				a.state.BodyBlockedRemote = res.BlockedRemoteCount
-				a.state.BodyRemoteURLs = res.RemoteImageURLs
-			} else if act.updateBlocked {
-				a.state.BodyBlockedRemote = res.BlockedRemoteCount
-			}
-			if act.updateSnippet {
-				if m := a.state.SelectedEmail(); m != nil && m.Key == act.key && m.Snippet == "" && res.PlainText != "" {
-					m.Snippet = truncateRunes(res.PlainText, 64)
+			if rendered {
+				if act.updateRemote {
+					a.state.BodyBlockedRemote = res.BlockedRemoteCount
+					a.state.BodyRemoteURLs = res.RemoteImageURLs
+				} else if act.updateBlocked {
+					a.state.BodyBlockedRemote = res.BlockedRemoteCount
 				}
+				if act.updateSnippet {
+					if m := a.state.SelectedEmail(); m != nil && m.Key == act.key && m.Snippet == "" && res.PlainText != "" {
+						m.Snippet = truncateRunes(res.PlainText, 64)
+					}
+				}
+			}
+			// 仅在 HTML 正文首次实际在主线程展示完成后启动 500ms 已读计时；
+			// 主题切换或远程图片重绘（startDwell=false 或 BodyShownGen==act.gen）绝不重启计时。
+			firstShow := a.state.BodyShownGen != act.gen
+			a.state.BodyShownGen = act.gen
+			if firstShow && act.startDwell && act.dwellEmail != nil && act.dwellEmail.Unread && a.windowActive {
+				a.startDwellMarkReadLocked(act.dwellAccount, act.dwellEmail, act.gen)
 			}
 		}
 		a.mu.Unlock()
-		return true
+		return rendered
 	}
 	return false
 }
