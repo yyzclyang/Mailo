@@ -231,7 +231,7 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 	if err != nil {
 		return nil, err
 	}
-	policy, err := e.db.EffectivePolicy(acc, e.secrets)
+	policy, err := e.db.EffectivePolicy(ctx, acc, e.secrets)
 	if err != nil {
 		return nil, err
 	}
@@ -250,30 +250,9 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 		return nil, err
 	}
 
-	if acc.Provider == "outlook" && e.OAuthTokenFunc != nil {
-		token, err := e.OAuthTokenFunc(ctx, acc)
-		if err != nil {
-			_ = sess.Close()
-			return nil, err
-		}
-		if err := mail.AuthenticateXOAUTH2(sess.Client, acc.Email, token); err != nil {
-			_ = sess.Close()
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "微软 IMAP OAuth 认证失败，请重新登录", Err: err}
-		}
-	} else {
-		pw, err := e.secrets.Get(macos.AccountPasswordKey(acc.ID))
-		if err != nil {
-			_ = sess.Close()
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "未找到账户凭据，请重新登录", Err: err}
-		}
-		if err := sess.Client.Login(acc.Email, pw).Wait(); err != nil {
-			_ = sess.Close()
-			return nil, &netx.StageError{
-				Stage:   netx.StageAuth,
-				Message: netx.ScrubSecrets("邮箱登录失败: "+err.Error(), pw),
-				Err:     err,
-			}
-		}
+	if err := e.authenticateSession(ctx, acc, sess); err != nil {
+		_ = sess.Close()
+		return nil, err
 	}
 
 	if spec.RequiresIMAPID || sess.Client.Caps().Has(imap.CapID) {
@@ -283,6 +262,38 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 		}
 	}
 	return sess, nil
+}
+
+// 手动同步和后台常驻连接都要在等待凭据后重新检查取消状态。
+func (e *Engine) authenticateSession(ctx context.Context, acc store.AccountRecord, sess *mail.Session) error {
+	if acc.Provider == "outlook" && e.OAuthTokenFunc != nil {
+		token, err := e.OAuthTokenFunc(ctx, acc)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if err := mail.AuthenticateXOAUTH2(sess.Client, acc.Email, token); err != nil {
+			return &netx.StageError{Stage: netx.StageAuth, Message: "微软 IMAP OAuth 认证失败，请重新登录", Err: err}
+		}
+		return nil
+	}
+	pw, err := e.secrets.GetContext(ctx, macos.AccountPasswordKey(acc.ID))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return &netx.StageError{Stage: netx.StageAuth, Message: macos.CredentialErrorMessage(err), Err: err}
+	}
+	if err := sess.Client.Login(acc.Email, pw).Wait(); err != nil {
+		return &netx.StageError{
+			Stage:   netx.StageAuth,
+			Message: netx.ScrubSecrets("邮箱登录失败: "+err.Error(), pw),
+			Err:     err,
+		}
+	}
+	return nil
 }
 
 // SyncFolders fetches the account's folder list (preserving hierarchy and delimiter state)

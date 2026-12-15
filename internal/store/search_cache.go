@@ -84,9 +84,8 @@ func (d *DB) UpsertMessageFTS(id MessageIdentity, bodyPlain string) error {
 	return tx.Commit()
 }
 
-// DeleteAccountFTS cleans up all FTS rows belonging to accountID.
-func (d *DB) DeleteAccountFTS(accountID string) error {
-	_, err := d.sql.Exec(`DELETE FROM message_fts WHERE account_id = ?`, accountID)
+func deleteAccountFTS(tx *sql.Tx, accountID string) error {
+	_, err := tx.Exec(`DELETE FROM message_fts WHERE account_id = ?`, accountID)
 	return err
 }
 
@@ -293,7 +292,7 @@ func (d *DB) ClearAccountBodyCache(accountID string) error {
 		_ = tx.Rollback()
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM message_fts WHERE account_id = ?`, accountID); err != nil {
+	if err := deleteAccountFTS(tx, accountID); err != nil {
 		_ = tx.Rollback()
 		return err
 	}

@@ -8,7 +8,6 @@ import (
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"mailo/internal/mail"
-	"mailo/internal/platform/macos"
 	"mailo/internal/store"
 )
 
@@ -418,30 +417,24 @@ func (s *Scheduler) waitWithIdleOrPoll(ctx context.Context, acc store.AccountRec
 	if err != nil {
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
-	policy, err := s.db.EffectivePolicy(acc, s.engine.secrets)
+	policy, err := s.db.EffectivePolicy(ctx, acc, s.engine.secrets)
 	if err != nil {
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 
-	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
+	// 仅限制建连时间，建立后由账户上下文控制会话生命周期。
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	defer dialCancel()
+	dialTimer := time.AfterFunc(15*time.Second, dialCancel)
 	sess, err := mail.DialIMAP(dialCtx, s.engine.dialer, policy, spec, idleOpts)
-	dialCancel()
+	dialTimer.Stop()
 	if err != nil {
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 	defer sess.Close()
-
-	// Authenticate IDLE session.
-	if acc.Provider == "outlook" && s.engine.OAuthTokenFunc != nil {
-		tok, err := s.engine.OAuthTokenFunc(ctx, acc)
-		if err != nil || mail.AuthenticateXOAUTH2(sess.Client, acc.Email, tok) != nil {
-			return waitOrRefresh(ctx, pollInterval, refreshCh)
-		}
-	} else {
-		pw, err := s.engine.secrets.Get(macos.AccountPasswordKey(acc.ID))
-		if err != nil || sess.Client.Login(acc.Email, pw).Wait() != nil {
-			return waitOrRefresh(ctx, pollInterval, refreshCh)
-		}
+	if err := s.engine.authenticateSession(dialCtx, acc, sess); err != nil {
+		_ = sess.Close()
+		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 	if spec.RequiresIMAPID || sess.Client.Caps().Has(imap.CapID) {
 		_ = sess.SendIMAPID()

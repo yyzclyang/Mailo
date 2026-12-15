@@ -9,19 +9,11 @@ package macos
 #include <stdlib.h>
 #include <string.h>
 
-static OSStatus mailoKeychainSet(const char *service, const char *label, const char *account, const char *secret, int secretLen) {
+static OSStatus mailoKeychainAdd(const char *service, const char *label, const char *account, const char *secret, int secretLen) {
 	CFStringRef svcRef = CFStringCreateWithCString(kCFAllocatorDefault, service, kCFStringEncodingUTF8);
 	CFStringRef lblRef = CFStringCreateWithCString(kCFAllocatorDefault, label, kCFStringEncodingUTF8);
 	CFStringRef accRef = CFStringCreateWithCString(kCFAllocatorDefault, account, kCFStringEncodingUTF8);
 	CFDataRef dataRef = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)secret, secretLen);
-
-	const void *queryKeys[3] = { kSecClass, kSecAttrService, kSecAttrAccount };
-	const void *queryVals[3] = { kSecClassGenericPassword, svcRef, accRef };
-	CFDictionaryRef query = CFDictionaryCreate(kCFAllocatorDefault, queryKeys, queryVals, 3,
-		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-
-	// Delete existing entry first to avoid duplicate item errors and keep updates atomic.
-	SecItemDelete(query);
 
 	const void *addKeys[5] = { kSecClass, kSecAttrService, kSecAttrLabel, kSecAttrAccount, kSecValueData };
 	const void *addVals[5] = { kSecClassGenericPassword, svcRef, lblRef, accRef, dataRef };
@@ -31,7 +23,6 @@ static OSStatus mailoKeychainSet(const char *service, const char *label, const c
 	OSStatus status = SecItemAdd(addDict, NULL);
 
 	CFRelease(addDict);
-	CFRelease(query);
 	CFRelease(dataRef);
 	CFRelease(accRef);
 	CFRelease(lblRef);
@@ -76,27 +67,12 @@ static OSStatus mailoKeychainGet(const char *service, const char *account, char 
 	return status;
 }
 
-static OSStatus mailoKeychainDelete(const char *service, const char *account) {
-	CFStringRef svcRef = CFStringCreateWithCString(kCFAllocatorDefault, service, kCFStringEncodingUTF8);
-	CFStringRef accRef = CFStringCreateWithCString(kCFAllocatorDefault, account, kCFStringEncodingUTF8);
-
-	const void *keys[3] = { kSecClass, kSecAttrService, kSecAttrAccount };
-	const void *vals[3] = { kSecClassGenericPassword, svcRef, accRef };
-	CFDictionaryRef query = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 3,
-		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-
-	OSStatus status = SecItemDelete(query);
-	CFRelease(query);
-	CFRelease(accRef);
-	CFRelease(svcRef);
-	return status;
-}
 */
 import "C"
 
 import (
+	"errors"
 	"fmt"
-	"sync"
 	"unsafe"
 )
 
@@ -105,13 +81,9 @@ const (
 	defaultKeychainLabel   = "Mailo"
 )
 
-// KeychainStore persists sensitive credentials in the macOS Keychain via Security.framework
-// (never passing secrets through command-line arguments). Successfully read/written secrets
-// are cached in process memory to avoid repeated Keychain prompts within the same session.
+// 主密钥只允许新增，避免并发初始化时覆盖已有密钥。
 type KeychainStore struct {
 	service string
-	mu      sync.RWMutex
-	cache   map[string]string
 }
 
 // NewKeychainStore creates a KeychainStore scoped to the given service name.
@@ -121,11 +93,10 @@ func NewKeychainStore(service string) *KeychainStore {
 	}
 	return &KeychainStore{
 		service: service,
-		cache:   make(map[string]string),
 	}
 }
 
-func (k *KeychainStore) Set(account, secret string) error {
+func (k *KeychainStore) Add(account, secret string) error {
 	cSvc := C.CString(k.service)
 	defer C.free(unsafe.Pointer(cSvc))
 	cLbl := C.CString(defaultKeychainLabel)
@@ -135,24 +106,24 @@ func (k *KeychainStore) Set(account, secret string) error {
 	cSec := C.CString(secret)
 	defer C.free(unsafe.Pointer(cSec))
 
-	status := C.mailoKeychainSet(cSvc, cLbl, cAcc, cSec, C.int(len(secret)))
-	if status != C.errSecSuccess {
-		return fmt.Errorf("keychain set failed (OSStatus=%d)", int(status))
+	status := C.mailoKeychainAdd(cSvc, cLbl, cAcc, cSec, C.int(len(secret)))
+	return keychainError(status)
+}
+
+func keychainError(status C.OSStatus) error {
+	switch status {
+	case C.errSecSuccess:
+		return nil
+	case C.errSecUserCanceled, C.errSecAuthFailed:
+		return errors.New("钥匙串访问被拒绝，请手动刷新或重新保存")
+	case C.errSecInteractionNotAllowed:
+		return errors.New("暂时无法请求钥匙串授权，请解锁后手动重试")
+	default:
+		return fmt.Errorf("访问钥匙串失败（状态码 %d）", int(status))
 	}
-	k.mu.Lock()
-	k.cache[account] = secret
-	k.mu.Unlock()
-	return nil
 }
 
 func (k *KeychainStore) Get(account string) (string, error) {
-	k.mu.RLock()
-	if cached, ok := k.cache[account]; ok {
-		k.mu.RUnlock()
-		return cached, nil
-	}
-	k.mu.RUnlock()
-
 	cSvc := C.CString(k.service)
 	defer C.free(unsafe.Pointer(cSvc))
 	cAcc := C.CString(account)
@@ -167,28 +138,9 @@ func (k *KeychainStore) Get(account string) (string, error) {
 	if status == C.errSecItemNotFound {
 		return "", ErrSecretNotFound
 	}
-	if status != C.errSecSuccess {
-		return "", fmt.Errorf("keychain get failed (OSStatus=%d)", int(status))
+	if err := keychainError(status); err != nil {
+		return "", err
 	}
 	val := C.GoStringN(outBuf, outLen)
-	k.mu.Lock()
-	k.cache[account] = val
-	k.mu.Unlock()
 	return val, nil
-}
-
-func (k *KeychainStore) Delete(account string) error {
-	cSvc := C.CString(k.service)
-	defer C.free(unsafe.Pointer(cSvc))
-	cAcc := C.CString(account)
-	defer C.free(unsafe.Pointer(cAcc))
-
-	status := C.mailoKeychainDelete(cSvc, cAcc)
-	k.mu.Lock()
-	delete(k.cache, account)
-	k.mu.Unlock()
-	if status != C.errSecSuccess && status != C.errSecItemNotFound {
-		return fmt.Errorf("keychain delete failed (OSStatus=%d)", int(status))
-	}
-	return nil
 }

@@ -470,11 +470,11 @@ func (a *PrototypeApp) cancelAddTestLocked() {
 	a.settings.AddTestGen++
 }
 
-func (a *PrototypeApp) buildPendingPolicy(mode netx.NetworkMode, customName, customURL, customUser, customPass string) (netx.Policy, error) {
+func (a *PrototypeApp) buildPendingPolicy(ctx context.Context, mode netx.NetworkMode, customName, customURL, customUser, customPass string) (netx.Policy, error) {
 	policy := netx.Policy{Mode: mode}
 	switch mode {
 	case netx.ModeGlobal:
-		cfg, err := a.db.LoadProxyConfig(store.GlobalProxyID, a.secrets)
+		cfg, err := a.db.LoadProxyConfigContext(ctx, store.GlobalProxyID, a.secrets)
 		if err != nil {
 			return policy, errors.New("读取全局代理配置失败：" + err.Error())
 		}
@@ -538,41 +538,40 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		return
 	}
 	mode := netx.NetworkMode(form.AddMode)
-	policy, err := a.buildPendingPolicy(mode, strings.TrimSpace(form.AddCustomName), strings.TrimSpace(form.AddCustomURL), strings.TrimSpace(form.AddCustomUser), form.AddCustomPass)
-	if err != nil {
-		form.AddError = err.Error()
-		return
-	}
-
+	a.db.RetryCredentialUnlock()
+	name, raw := strings.TrimSpace(form.AddCustomName), strings.TrimSpace(form.AddCustomURL)
+	user, pass := strings.TrimSpace(form.AddCustomUser), form.AddCustomPass
 	rec := store.AccountRecord{Provider: spec.ID, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
-	timeout := 20 * time.Second
-	var sess *mail.PKCEAuthSession
-	if spec.ID == "outlook" {
-		sess, err = mail.StartPKCEAuthSession(mail.MicrosoftOAuthConfig{}, email)
-		if err != nil {
-			form.AddError = err.Error()
-			return
-		}
-		timeout = 10 * time.Minute
-		form.AddOAuthURL = sess.AuthURL
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	task, cancel := context.WithCancel(context.Background())
 	form.AddTestGen++
 	gen := form.AddTestGen
 	form.AddCancel = cancel
 	form.AddTesting = true
-	if sess != nil {
-		if err := mygo.Shell.OpenExternal(sess.AuthURL); err != nil {
-			a.setToast("自动打开浏览器失败，请点击「复制授权链接」手动打开")
-		}
-	}
 	a.invalidate()
 
 	go func() {
 		defer cancel()
+		policy, loginErr := a.buildPendingPolicy(task, mode, name, raw, user, pass)
 		var tok *mail.OAuthTokenSet
-		var loginErr error
-		if sess != nil {
+		var sess *mail.PKCEAuthSession
+		timeout := 20 * time.Second
+		if loginErr == nil && spec.ID == "outlook" && task.Err() == nil {
+			timeout = 10 * time.Minute
+			sess, loginErr = mail.StartPKCEAuthSession(mail.MicrosoftOAuthConfig{}, email)
+		}
+		ctx, stop := context.WithTimeout(task, timeout)
+		defer stop()
+		if sess != nil && loginErr == nil {
+			mygo.RunOnMain(func() {
+				if a.quitting || form.AddTestGen != gen || ctx.Err() != nil {
+					return
+				}
+				form.AddOAuthURL = sess.AuthURL
+				if err := mygo.Shell.OpenExternal(sess.AuthURL); err != nil {
+					a.setToast("自动打开浏览器失败，请点击「复制授权链接」手动打开")
+				}
+				a.invalidate()
+			})
 			tok, loginErr = sess.WaitAndExchange(ctx, a.dialer, policy)
 			if loginErr == nil {
 				mygo.RunOnMain(func() {
@@ -585,7 +584,7 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 					_, loginErr = mail.TestOAuthLogin(ctx, a.dialer, policy, rec.Provider, email, tok.AccessToken, nil)
 				}
 			}
-		} else {
+		} else if loginErr == nil && ctx.Err() == nil && spec.ID != "outlook" {
 			_, loginErr = mail.TestPasswordLogin(ctx, a.dialer, policy, rec.Provider, email, password, nil)
 		}
 
@@ -596,11 +595,11 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 				return
 			}
 			form.AddOAuthURL = ""
-			form.AddCancel = nil
 			if loginErr == nil {
 				loginErr = ctx.Err()
 			}
 			if loginErr != nil {
+				form.AddCancel = nil
 				form.AddTesting = false
 				form.AddError = loginErr.Error()
 				a.invalidate()
@@ -613,7 +612,7 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		if done == nil {
 			return
 		}
-		acc, dupID, saveErr := a.saveVerifiedAccount(rec, policy, password, tok)
+		acc, dupID, saveErr := a.saveVerifiedAccount(task, rec, policy, password, tok)
 		// 退出只等待落盘，主线程回调不得参与等待。
 		close(done)
 		mygo.RunOnMain(func() {
@@ -628,6 +627,7 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, saveErr error) {
 	form := &a.settings
 	form.AddSaving = nil
+	form.AddCancel = nil
 	form.AddTesting = false
 	if saveErr != nil {
 		form.AddError = saveErr.Error()
@@ -661,22 +661,16 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 	a.setToast("已添加账户：" + acc.Email)
 }
 
-func (a *PrototypeApp) saveVerifiedAccount(rec store.AccountRecord, policy netx.Policy, password string, tok *mail.OAuthTokenSet) (store.AccountRecord, string, error) {
+func (a *PrototypeApp) saveVerifiedAccount(ctx context.Context, rec store.AccountRecord, policy netx.Policy, password string, tok *mail.OAuthTokenSet) (store.AccountRecord, string, error) {
+	var proxy *netx.ProxyConfig
 	if rec.NetworkMode == netx.ModeCustom {
-		cfg := policy.Proxy
-		cp, _, err := a.db.SaveProxy(store.ProxyRecord{
-			Scope: "custom", Name: cfg.Name, URL: cfg.RawURL, Username: cfg.Username,
-		}, cfg.Password, true, a.secrets)
-		if err != nil {
-			return rec, "", fmt.Errorf("保存自定义代理失败：%w", err)
-		}
-		rec.CustomProxyID = cp.ID
+		proxy = policy.Proxy
 	}
-	acc, dupID, err := a.db.AddAccount(rec, password, a.secrets)
+	if tok != nil {
+		password = tok.RefreshToken
+	}
+	acc, dupID, err := a.db.AddAccountWithProxy(ctx, rec, password, proxy, a.secrets)
 	if err != nil {
-		if rec.CustomProxyID != "" {
-			err = errors.Join(err, a.db.DeleteUnusedCustomProxy(rec.CustomProxyID, a.secrets))
-		}
 		return rec, dupID, fmt.Errorf("保存账户失败：%w", err)
 	}
 	if tok != nil {
@@ -686,9 +680,7 @@ func (a *PrototypeApp) saveVerifiedAccount(rec store.AccountRecord, policy netx.
 		}
 		mgr := a.oauthMgr
 		a.mu.Unlock()
-		if err := mgr.SetInitialTokens(acc.ID, *tok); err != nil {
-			return rec, "", fmt.Errorf("保存微软刷新令牌失败：%w", errors.Join(err, a.db.DeleteAccount(acc.ID, a.secrets)))
-		}
+		mgr.CacheAccessToken(acc.ID, *tok)
 	}
 	return acc, "", nil
 }

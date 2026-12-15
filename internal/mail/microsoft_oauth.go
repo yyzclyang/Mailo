@@ -378,7 +378,7 @@ p { font-size: 14px; line-height: 1.6; margin: 0; color: #525866; }
 </html>`, html.EscapeString(title), accent, html.EscapeString(title), html.EscapeString(body))
 }
 
-// OAuthTokenSet holds an in-memory access token and its Keychain-bound refresh token.
+// 微软授权返回的访问令牌与刷新令牌。
 type OAuthTokenSet struct {
 	AccessToken  string
 	RefreshToken string
@@ -400,8 +400,7 @@ type refreshCall struct {
 	err   error
 }
 
-// OAuthTokenManager caches short-lived Microsoft access tokens ONLY in memory, reads/rotates
-// refresh tokens in macOS Keychain, and coalesces concurrent refreshes per account.
+// 访问令牌只缓存在内存中，同一账户的并发刷新请求合并处理。
 type OAuthTokenManager struct {
 	dialer  *netx.Dialer
 	secrets macos.SecretStore
@@ -412,7 +411,6 @@ type OAuthTokenManager struct {
 	inflight map[string]*refreshCall
 }
 
-// NewOAuthTokenManager creates a token manager with in-memory access tokens and Keychain refresh tokens.
 func NewOAuthTokenManager(dialer *netx.Dialer, secrets macos.SecretStore, cfg MicrosoftOAuthConfig) *OAuthTokenManager {
 	return &OAuthTokenManager{
 		dialer:   dialer,
@@ -423,20 +421,25 @@ func NewOAuthTokenManager(dialer *netx.Dialer, secrets macos.SecretStore, cfg Mi
 	}
 }
 
-// SetInitialTokens caches accessToken in memory and persists refreshToken to Keychain.
+// 缓存访问令牌并持久化刷新令牌。
 func (m *OAuthTokenManager) SetInitialTokens(accountID string, tok OAuthTokenSet) error {
 	if tok.RefreshToken != "" && m.secrets != nil {
 		if err := m.secrets.Set(macos.AccountRefreshTokenKey(accountID), tok.RefreshToken); err != nil {
 			return err
 		}
 	}
+	m.CacheAccessToken(accountID, tok)
+	return nil
+}
+
+// 账户事务已保存刷新令牌，提交后只需缓存访问令牌。
+func (m *OAuthTokenManager) CacheAccessToken(accountID string, tok OAuthTokenSet) {
 	m.mu.Lock()
 	m.cached[accountID] = OAuthTokenSet{
 		AccessToken: tok.AccessToken,
 		ExpiresAt:   tok.ExpiresAt,
 	}
 	m.mu.Unlock()
-	return nil
 }
 
 // ClearMemoryToken drops an account's in-memory access token (e.g. on pause or removal).
@@ -482,9 +485,16 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 	if m.secrets == nil {
 		return "", ErrReauthRequired
 	}
-	refreshToken, err := m.secrets.Get(macos.AccountRefreshTokenKey(accountID))
-	if err != nil || refreshToken == "" {
-		return "", &netx.StageError{Stage: netx.StageAuth, Message: ErrReauthRequired.Error(), Err: ErrReauthRequired}
+	key := macos.AccountRefreshTokenKey(accountID)
+	refreshToken, err := m.secrets.GetContext(ctx, key)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err == nil && refreshToken == "" {
+		err = macos.ErrSecretNotFound
+	}
+	if err != nil {
+		return "", &netx.StageError{Stage: netx.StageAuth, Message: macos.CredentialErrorMessage(err), Err: err}
 	}
 
 	client := m.dialer.NewHTTPClient(policy, 20*time.Second)
@@ -510,6 +520,9 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 	var tr oauthTokenResponse
 	_ = json.Unmarshal(body, &tr)
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
 		if tr.Error == "invalid_grant" || tr.Error == "interaction_required" || tr.Error == "invalid_token" {
 			m.ClearMemoryToken(accountID)
@@ -519,7 +532,10 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 	}
 
 	if tr.RefreshToken != "" {
-		if err := m.secrets.Set(macos.AccountRefreshTokenKey(accountID), tr.RefreshToken); err != nil {
+		if err := m.secrets.UpdateExisting(ctx, key, tr.RefreshToken); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			return "", &netx.StageError{Stage: netx.StageAuth, Message: fmt.Sprintf("保存刷新后的微软令牌失败: %v", err), Err: err}
 		}
 	}
@@ -528,6 +544,10 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 		exp = 3600
 	}
 	m.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return "", err
+	}
 	m.cached[accountID] = OAuthTokenSet{
 		AccessToken: tr.AccessToken,
 		ExpiresAt:   time.Now().Add(time.Duration(exp) * time.Second),

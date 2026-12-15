@@ -146,7 +146,7 @@ func NewPrototypeApp(prefsStore *store.PrefsStore) *PrototypeApp {
 	return NewApp(prefsStore, nil, macos.NewMemorySecretStore(), netx.NewDialer())
 }
 
-// NewApp builds the Mailo application wired to SQLite, Keychain, and the unified network dialer.
+// 为应用注入数据库、凭据存储和网络连接器。
 func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStore, dialer *netx.Dialer) *PrototypeApp {
 	prefs, _ := prefsStore.Load()
 	st := NewPrototypeState(prefs)
@@ -207,6 +207,9 @@ func (a *PrototypeApp) Setup() error {
 		a.quitting = true
 		a.cancelAddTestLocked()
 		saving := a.settings.AddSaving
+		if saving != nil && a.settings.AddCancel != nil {
+			a.settings.AddCancel()
+		}
 		a.cancelDwellLocked()
 		a.cancelRemoteImageFetchLocked()
 		sw := a.settingsWin
@@ -219,8 +222,8 @@ func (a *PrototypeApp) Setup() error {
 			sw.Close()
 		}
 		if a.scheduler != nil {
-			a.scheduler.FlushBeforeQuit(2 * time.Second)
 			a.scheduler.Stop()
+			a.scheduler.FlushBeforeQuit(2 * time.Second)
 		}
 		a.waitFolderOrderSaves()
 		a.savePrefs()
@@ -597,6 +600,7 @@ func (a *PrototypeApp) applyTrayRefresh() {
 			Label: "同步所有已启用账户",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if a.scheduler != nil && !a.useSampleFallback {
+					a.db.RetryCredentialUnlock()
 					a.scheduler.RefreshAllEnabled()
 					a.setToast("已触发所有已启用账户同步")
 				} else {
@@ -694,6 +698,7 @@ func (a *PrototypeApp) triggerRefreshCurrent() {
 	}
 	a.mu.Unlock()
 	if !useSample && a.syncEngine != nil {
+		a.db.RetryCredentialUnlock()
 		a.syncAccountManual(accID, folderName)
 		a.setToast(fmt.Sprintf("正在刷新 %s…", accLabel))
 		return

@@ -27,8 +27,7 @@ const (
 	ProxySchemeHTTP   ProxyScheme = "http"
 )
 
-// ProxyConfig holds a validated explicit proxy configuration.
-// Password is stored only in macOS Keychain and injected in-memory at dial time.
+// 连接时才将密码填入内存中的代理配置。
 type ProxyConfig struct {
 	ID                string
 	Name              string

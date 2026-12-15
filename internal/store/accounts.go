@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -18,7 +19,7 @@ const GlobalProxyID = "global"
 // normalized email already exists.
 var ErrDuplicateAccount = errors.New("该邮箱账户已存在")
 
-// ProxyRecord represents a persisted proxy configuration (password lives only in Keychain).
+// 代理配置与密码分开存储。
 type ProxyRecord struct {
 	ID                string
 	Scope             string // "global" | "custom"
@@ -29,7 +30,7 @@ type ProxyRecord struct {
 	UpdatedAt         time.Time
 }
 
-// AccountRecord represents a persisted mail account in SQLite (credentials live only in Keychain).
+// 账户记录不包含登录凭据。
 type AccountRecord struct {
 	ID              string
 	Provider        string
@@ -65,13 +66,17 @@ func (d *DB) GetGlobalProxy() (*ProxyRecord, error) {
 
 // GetProxy loads a proxy record by ID, returning (nil, nil) if not found.
 func (d *DB) GetProxy(id string) (*ProxyRecord, error) {
+	return getProxy(d.sql, id)
+}
+
+func getProxy(q accountReader, id string) (*ProxyRecord, error) {
 	if id == "" {
 		return nil, nil
 	}
 	var rec ProxyRecord
 	var allowInt int
 	var updated int64
-	err := d.sql.QueryRow(`
+	err := q.QueryRow(`
 		SELECT id, scope, name, url, username, allow_remote_images, updated_at
 		FROM proxies WHERE id = ?
 	`, id).Scan(&rec.ID, &rec.Scope, &rec.Name, &rec.URL, &rec.Username, &allowInt, &updated)
@@ -93,120 +98,92 @@ func normalizedProxyEndpoint(rawURL string) string {
 	return strings.ToLower(strings.TrimSpace(rawURL))
 }
 
-// SaveProxy inserts or updates a proxy record and stores its optional password in secrets.
-// Per design 0003, changing the proxy URL automatically resets AllowRemoteImages to false.
-func (d *DB) SaveProxy(rec ProxyRecord, password string, updatePassword bool, secrets macos.SecretStore) (ProxyRecord, bool, error) {
+type proxyChange struct {
+	record ProxyRecord
+	key    string
+	update bool
+	write  credentialWrite
+}
+
+func (d *DB) prepareProxy(ctx context.Context, rec ProxyRecord, password string, update bool, secrets macos.SecretStore) (proxyChange, error) {
 	rec.Name = strings.TrimSpace(rec.Name)
 	rec.URL = strings.TrimSpace(rec.URL)
 	rec.Username = strings.TrimSpace(rec.Username)
 	if rec.Name == "" {
-		return rec, false, errors.New("代理名称不能为空")
+		return proxyChange{}, errors.New("代理名称不能为空")
 	}
 	if _, _, _, err := netx.ParseProxyURL(rec.URL); err != nil {
-		return rec, false, err
+		return proxyChange{}, err
 	}
-	if rec.Scope == "" {
-		if rec.ID == GlobalProxyID {
-			rec.Scope = "global"
-		} else {
-			rec.Scope = "custom"
-		}
-	}
-	if rec.ID == "" {
-		if rec.Scope == "global" {
-			rec.ID = GlobalProxyID
-		} else {
+	if rec.ID == GlobalProxyID || rec.Scope == "global" {
+		rec.ID, rec.Scope = GlobalProxyID, "global"
+	} else {
+		rec.Scope = "custom"
+		if rec.ID == "" {
 			rec.ID = "proxy-" + uuid.NewString()
 		}
 	}
+	p := proxyChange{record: rec, key: proxyKey(rec.ID, rec.URL), update: update}
+	if (d.credentials != nil || secrets != nil) && update && password != "" {
+		write, err := d.prepareCredential(ctx, p.key, password)
+		if err != nil {
+			return p, fmt.Errorf("保存代理密码失败：%w", err)
+		}
+		p.write = write
+	}
+	return p, nil
+}
 
-	existing, err := d.GetProxy(rec.ID)
-	if err != nil {
-		return rec, false, err
+func proxyKey(id, raw string) string {
+	return macos.ProxyEndpointPasswordKey(id, normalizedProxyEndpoint(raw))
+}
+
+func (p *proxyChange) apply(tx *accountTx) (bool, error) {
+	rec := &p.record
+	var oldURL string
+	err := tx.QueryRow(`SELECT url FROM proxies WHERE id = ?`, rec.ID).Scan(&oldURL)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
 	}
-	normNew := normalizedProxyEndpoint(rec.URL)
-	normOld := ""
-	if existing != nil {
-		normOld = normalizedProxyEndpoint(existing.URL)
-	}
-	urlChanged := existing != nil && normOld != normNew
-	if urlChanged {
-		// Design 0003: changing proxy address automatically resets remote-image permission.
+	oldKey := proxyKey(rec.ID, oldURL)
+	changed := err == nil && oldKey != p.key
+	if changed {
 		rec.AllowRemoteImages = false
-	}
-
-	// Update Keychain BEFORE committing DB changes so Keychain failures never leave DB/secret diverged,
-	// and isolate credentials by proxy endpoint so changing URL with blank password never sends old credentials.
-	newKey := macos.ProxyEndpointPasswordKey(rec.ID, normNew)
-	legacyKey := macos.ProxyPasswordKey(rec.ID)
-	wroteNewKey := false
-	if secrets != nil {
-		if urlChanged {
-			if updatePassword && password != "" {
-				if err := secrets.Set(newKey, password); err != nil {
-					return rec, urlChanged, fmt.Errorf("保存新代理密码失败: %w", err)
-				}
-				wroteNewKey = true
-			} else {
-				if err := secrets.Delete(newKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-					return rec, urlChanged, fmt.Errorf("清理代理密码失败: %w", err)
-				}
-			}
-			// Remove old endpoint & legacy keys so legacy fallback can never leak old credentials to the new host.
-			oldKey := macos.ProxyEndpointPasswordKey(rec.ID, normOld)
-			if oldKey != newKey {
-				if err := secrets.Delete(oldKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-					return rec, urlChanged, fmt.Errorf("清理旧代理密码失败: %w", err)
-				}
-			}
-			if err := secrets.Delete(legacyKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-				return rec, urlChanged, fmt.Errorf("清理旧代理密码失败: %w", err)
-			}
-		} else if updatePassword {
-			if password == "" {
-				if err := secrets.Delete(newKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-					return rec, urlChanged, fmt.Errorf("删除代理密码失败: %w", err)
-				}
-				if err := secrets.Delete(legacyKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-					return rec, urlChanged, fmt.Errorf("删除代理密码失败: %w", err)
-				}
-			} else {
-				if err := secrets.Set(newKey, password); err != nil {
-					return rec, urlChanged, fmt.Errorf("保存代理密码失败: %w", err)
-				}
-				wroteNewKey = true
-				if err := secrets.Delete(legacyKey); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-					return rec, urlChanged, fmt.Errorf("清理旧代理密码失败: %w", err)
-				}
-			}
+		if err := tx.deleteCredential(oldKey); err != nil {
+			return false, err
 		}
 	}
-
-	now := time.Now()
-	rec.UpdatedAt = now
-	allowInt := 0
-	if rec.AllowRemoteImages {
-		allowInt = 1
-	}
-
-	_, err = d.sql.Exec(`
+	rec.UpdatedAt = time.Now()
+	_, err = tx.Exec(`
 		INSERT INTO proxies (id, scope, name, url, username, allow_remote_images, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			name = excluded.name,
-			url = excluded.url,
-			username = excluded.username,
-			allow_remote_images = excluded.allow_remote_images,
-			updated_at = excluded.updated_at
-	`, rec.ID, rec.Scope, rec.Name, rec.URL, rec.Username, allowInt, now.Unix())
+			name = excluded.name, url = excluded.url, username = excluded.username,
+			allow_remote_images = excluded.allow_remote_images, updated_at = excluded.updated_at
+	`, rec.ID, rec.Scope, rec.Name, rec.URL, rec.Username, rec.AllowRemoteImages, rec.UpdatedAt.Unix())
 	if err != nil {
-		if wroteNewKey && secrets != nil && urlChanged {
-			_ = secrets.Delete(newKey)
-		}
+		return false, err
+	}
+	if p.write != nil {
+		err = p.write(tx)
+	} else if changed || p.update {
+		err = tx.deleteCredential(p.key)
+	}
+	return changed, err
+}
+
+func (d *DB) SaveProxy(rec ProxyRecord, password string, updatePassword bool, secrets macos.SecretStore) (ProxyRecord, bool, error) {
+	p, err := d.prepareProxy(context.Background(), rec, password, updatePassword, secrets)
+	if err != nil {
 		return rec, false, err
 	}
-
-	return rec, urlChanged, nil
+	var changed bool
+	err = d.accountTransaction(secrets, func(tx *accountTx) error {
+		var err error
+		changed, err = p.apply(tx)
+		return err
+	})
+	return p.record, changed, err
 }
 
 // SetProxyRemoteImages updates the explicit remote-image permission flag for a proxy.
@@ -219,32 +196,50 @@ func (d *DB) SetProxyRemoteImages(proxyID string, allow bool) error {
 	return err
 }
 
-// DeleteGlobalProxy deletes the global proxy record and its Keychain password.
-func (d *DB) DeleteGlobalProxy(secrets macos.SecretStore) error {
-	existing, err := d.GetProxy(GlobalProxyID)
+func (tx *accountTx) deleteProxy(id string) error {
+	var raw string
+	err := tx.QueryRow(`DELETE FROM proxies WHERE id = ? AND
+		(id = ? OR (scope = 'custom' AND NOT EXISTS (SELECT 1 FROM accounts WHERE custom_proxy_id = ?)))
+		RETURNING url`, id, GlobalProxyID, id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if secrets != nil {
-		if existing != nil {
-			norm := normalizedProxyEndpoint(existing.URL)
-			if err := secrets.Delete(macos.ProxyEndpointPasswordKey(GlobalProxyID, norm)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-				return fmt.Errorf("删除全局代理密码失败: %w", err)
-			}
-		}
-		if err := secrets.Delete(macos.ProxyPasswordKey(GlobalProxyID)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-			return fmt.Errorf("删除全局代理密码失败: %w", err)
-		}
-	}
-	if _, err := d.sql.Exec(`DELETE FROM proxies WHERE id = ?`, GlobalProxyID); err != nil {
-		return err
-	}
-	return nil
+	return tx.deleteCredential(proxyKey(id, raw))
 }
 
-// LoadProxyConfig resolves a ProxyRecord into a dial-ready netx.ProxyConfig (reading password from Keychain).
+func (d *DB) DeleteGlobalProxy(secrets macos.SecretStore) error {
+	return d.accountTransaction(secrets, func(tx *accountTx) error {
+		return tx.deleteProxy(GlobalProxyID)
+	})
+}
+
+// 代理配置和密文必须来自同一快照，等待钥匙串授权前先释放数据库连接。
+func (d *DB) proxySnapshot(ctx context.Context, id string) (*ProxyRecord, []byte, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	rec, err := getProxy(tx, id)
+	if err != nil || rec == nil || d.credentials == nil {
+		return rec, nil, err
+	}
+	data, err := readCiphertext(ctx, tx, proxyKey(id, rec.URL))
+	if errors.Is(err, macos.ErrSecretNotFound) {
+		return rec, nil, nil
+	}
+	return rec, data, err
+}
+
 func (d *DB) LoadProxyConfig(proxyID string, secrets macos.SecretStore) (*netx.ProxyConfig, error) {
-	rec, err := d.GetProxy(proxyID)
+	return d.LoadProxyConfigContext(context.Background(), proxyID, secrets)
+}
+
+func (d *DB) LoadProxyConfigContext(ctx context.Context, proxyID string, secrets macos.SecretStore) (*netx.ProxyConfig, error) {
+	rec, data, err := d.proxySnapshot(ctx, proxyID)
 	if err != nil || rec == nil {
 		return nil, err
 	}
@@ -252,22 +247,20 @@ func (d *DB) LoadProxyConfig(proxyID string, secrets macos.SecretStore) (*netx.P
 	if err != nil {
 		return nil, err
 	}
-	norm := normalizedProxyEndpoint(rec.URL)
 	var pw string
-	if secrets != nil {
-		v, err := secrets.Get(macos.ProxyEndpointPasswordKey(rec.ID, norm))
-		if err == nil {
-			pw = v
-		} else if errors.Is(err, macos.ErrSecretNotFound) {
-			// Fallback to legacy key only for records persisted before endpoint-scoped keys.
-			if legacy, lErr := secrets.Get(macos.ProxyPasswordKey(rec.ID)); lErr == nil {
-				pw = legacy
-			} else if !errors.Is(lErr, macos.ErrSecretNotFound) {
-				return nil, fmt.Errorf("读取代理密码失败: %w", lErr)
-			}
-		} else {
-			return nil, fmt.Errorf("读取代理密码失败: %w", err)
+	key := proxyKey(rec.ID, rec.URL)
+	if d.credentials != nil {
+		if data != nil {
+			pw, err = d.credentials.decrypt(ctx, key, data)
 		}
+	} else if secrets != nil {
+		pw, err = secrets.GetContext(ctx, key)
+		if errors.Is(err, macos.ErrSecretNotFound) {
+			pw, err = "", nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取代理密码失败：%w", err)
 	}
 	return &netx.ProxyConfig{
 		ID:                rec.ID,
@@ -282,21 +275,21 @@ func (d *DB) LoadProxyConfig(proxyID string, secrets macos.SecretStore) (*netx.P
 	}, nil
 }
 
-// EffectivePolicy resolves an account's current netx.Policy (including proxy credentials from Keychain).
-func (d *DB) EffectivePolicy(acc AccountRecord, secrets macos.SecretStore) (netx.Policy, error) {
+// 根据账户设置解析网络策略及代理凭据。
+func (d *DB) EffectivePolicy(ctx context.Context, acc AccountRecord, secrets macos.SecretStore) (netx.Policy, error) {
 	pol := netx.Policy{Mode: acc.NetworkMode}
 	switch acc.NetworkMode {
 	case netx.ModeDirect, netx.ModeSystem:
 		return pol, nil
 	case netx.ModeGlobal:
-		cfg, err := d.LoadProxyConfig(GlobalProxyID, secrets)
+		cfg, err := d.LoadProxyConfigContext(ctx, GlobalProxyID, secrets)
 		if err != nil {
 			return pol, err
 		}
 		pol.Proxy = cfg
 		return pol, nil
 	case netx.ModeCustom:
-		cfg, err := d.LoadProxyConfig(acc.CustomProxyID, secrets)
+		cfg, err := d.LoadProxyConfigContext(ctx, acc.CustomProxyID, secrets)
 		if err != nil {
 			return pol, err
 		}
@@ -346,11 +339,20 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 
 // GetAccount loads a single account record by ID, returning (nil, nil) if absent.
 func (d *DB) GetAccount(accountID string) (*AccountRecord, error) {
+	return getAccount(d.sql, accountID)
+}
+
+type accountReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryRow(string, ...any) *sql.Row
+}
+
+func getAccount(q accountReader, accountID string) (*AccountRecord, error) {
 	var a AccountRecord
 	var enabled, notify int
 	var mode string
 	var created, updated int64
-	err := d.sql.QueryRow(`
+	err := q.QueryRow(`
 		SELECT id, provider, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
 		       created_at, updated_at
@@ -376,8 +378,12 @@ func (d *DB) GetAccount(accountID string) (*AccountRecord, error) {
 
 // FindDuplicateAccount checks if provider + normalized email already exists.
 func (d *DB) FindDuplicateAccount(provider, email string) (string, bool, error) {
+	return findDuplicateAccount(d.sql, provider, email)
+}
+
+func findDuplicateAccount(q accountReader, provider, email string) (string, bool, error) {
 	var id string
-	err := d.sql.QueryRow(`
+	err := q.QueryRow(`
 		SELECT id FROM accounts WHERE provider = ? AND normalized_email = ?
 	`, strings.ToLower(strings.TrimSpace(provider)), NormalizeEmail(email)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -389,68 +395,79 @@ func (d *DB) FindDuplicateAccount(provider, email string) (string, bool, error) 
 	return id, true, nil
 }
 
-// AddAccount inserts a new unique account and stores its secret (auth code / app password)
-// in macOS Keychain. If a duplicate exists, returns the existing ID and ErrDuplicateAccount.
+// 添加账户并保存凭据，重复时返回已有账户编号。
 func (d *DB) AddAccount(acc AccountRecord, secret string, secrets macos.SecretStore) (AccountRecord, string, error) {
+	return d.AddAccountWithProxy(context.Background(), acc, secret, nil, secrets)
+}
+
+// 账户、登录凭据和可选的专属代理必须同时落盘。
+func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret string, proxy *netx.ProxyConfig, secrets macos.SecretStore) (AccountRecord, string, error) {
 	acc.Provider = strings.ToLower(strings.TrimSpace(acc.Provider))
 	acc.Email = strings.TrimSpace(acc.Email)
 	acc.NormalizedEmail = NormalizeEmail(acc.Email)
 	acc.DisplayName = strings.TrimSpace(acc.DisplayName)
-
 	if acc.Email == "" {
 		return acc, "", errors.New("邮箱地址不能为空")
 	}
-
-	if existingID, dup, err := d.FindDuplicateAccount(acc.Provider, acc.Email); err != nil {
-		return acc, "", err
-	} else if dup {
-		return acc, existingID, ErrDuplicateAccount
-	}
-
 	if acc.ID == "" {
 		acc.ID = "acc-" + uuid.NewString()
 	}
-
-	var maxOrder int
-	_ = d.sql.QueryRow(`SELECT COALESCE(MAX(sort_order), -1) FROM accounts`).Scan(&maxOrder)
-	acc.SortOrder = maxOrder + 1
-
-	now := time.Now()
-	acc.CreatedAt = now
-	acc.UpdatedAt = now
-	enabledInt, notifyInt := 0, 0
-	if acc.Enabled {
-		enabledInt = 1
+	var p proxyChange
+	var write credentialWrite
+	var err error
+	if proxy != nil {
+		p, err = d.prepareProxy(ctx, ProxyRecord{Name: proxy.Name, URL: proxy.RawURL, Username: proxy.Username}, proxy.Password, true, secrets)
+		if err != nil {
+			return acc, "", err
+		}
+		acc.CustomProxyID = p.record.ID
 	}
-	if acc.NotifyBadge {
-		notifyInt = 1
-	}
-	var customProxy any
-	if acc.CustomProxyID != "" {
-		customProxy = acc.CustomProxyID
-	}
-
-	// Write secret to Keychain first; if DB insert fails, clean up orphan credential immediately.
-	if secret != "" && secrets != nil {
-		if err := secrets.Set(macos.AccountPasswordKey(acc.ID), secret); err != nil {
-			return acc, "", fmt.Errorf("save account credential: %w", err)
+	if secret != "" && (d.credentials != nil || secrets != nil) {
+		key := macos.AccountPasswordKey(acc.ID)
+		if acc.Provider == "outlook" {
+			key = macos.AccountRefreshTokenKey(acc.ID)
+		}
+		write, err = d.prepareCredential(ctx, key, secret)
+		if err != nil {
+			return acc, "", fmt.Errorf("保存账户凭据失败：%w", err)
 		}
 	}
 
-	_, err := d.sql.Exec(`
-		INSERT INTO accounts (
-			id, provider, email, normalized_email, display_name, sort_order,
-			enabled, notify_badge, network_mode, custom_proxy_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, acc.ID, acc.Provider, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
-		enabledInt, notifyInt, string(acc.NetworkMode), customProxy, now.Unix(), now.Unix())
-	if err != nil {
-		if secret != "" && secrets != nil {
-			_ = secrets.Delete(macos.AccountPasswordKey(acc.ID))
-		}
+	if err := ctx.Err(); err != nil {
 		return acc, "", err
 	}
-	return acc, "", nil
+	var duplicate string
+	err = d.accountTransaction(secrets, func(tx *accountTx) error {
+		id, dup, err := findDuplicateAccount(tx, acc.Provider, acc.Email)
+		if err != nil {
+			return err
+		}
+		if dup {
+			duplicate = id
+			return ErrDuplicateAccount
+		}
+		if proxy != nil {
+			if _, err := p.apply(tx); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts`).Scan(&acc.SortOrder); err != nil {
+			return err
+		}
+		acc.CreatedAt = time.Now()
+		acc.UpdatedAt = acc.CreatedAt
+		_, err = tx.Exec(`INSERT INTO accounts (
+			id, provider, email, normalized_email, display_name, sort_order,
+			enabled, notify_badge, network_mode, custom_proxy_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
+			acc.ID, acc.Provider, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
+			acc.Enabled, acc.NotifyBadge, string(acc.NetworkMode), acc.CustomProxyID, acc.CreatedAt.Unix(), acc.UpdatedAt.Unix())
+		if err != nil || write == nil {
+			return err
+		}
+		return write(tx)
+	})
+	return acc, duplicate, err
 }
 
 // RenameAccount updates DisplayName; clearing it restores the full email address.
@@ -480,19 +497,7 @@ func (d *DB) SetAccountNotifyBadge(accountID string, notify bool) error {
 	return err
 }
 
-// SetAccountNetworkMode updates an account's network mode and optional custom proxy ID.
-func (d *DB) SetAccountNetworkMode(accountID string, mode netx.NetworkMode, customProxyID string) error {
-	var cp any
-	if customProxyID != "" {
-		cp = customProxyID
-	}
-	_, err := d.sql.Exec(`UPDATE accounts SET network_mode = ?, custom_proxy_id = ?, updated_at = ? WHERE id = ?`,
-		string(mode), cp, time.Now().Unix(), accountID)
-	return err
-}
-
-// UpdateAccountNetwork switches an existing account's network mode, saving or cleaning up
-// its exclusive custom proxy and Keychain credentials atomically with respect to the proxy lifecycle.
+// 预先加密时使用的代理编号必须与事务中的账户记录一致。
 func (d *DB) UpdateAccountNetwork(
 	accountID string,
 	mode netx.NetworkMode,
@@ -508,66 +513,71 @@ func (d *DB) UpdateAccountNetwork(
 	if acc == nil {
 		return nil, false, errors.New("账户不存在")
 	}
-
+	oldID := acc.CustomProxyID
+	var p proxyChange
+	var newID string
 	switch mode {
-	case netx.ModeDirect, netx.ModeGlobal, netx.ModeCustom, netx.ModeSystem:
-	default:
-		return nil, false, fmt.Errorf("不支持的网络模式: %q", mode)
-	}
-
-	if mode == netx.ModeGlobal {
-		gp, err := d.GetGlobalProxy()
-		if err != nil {
-			return nil, false, err
-		}
-		if gp == nil {
-			return nil, false, errors.New("尚未配置全局代理，请先在「网络」中配置")
-		}
-	}
-
-	oldCustomID := acc.CustomProxyID
-	newCustomID := ""
-	urlChanged := false
-
-	if mode == netx.ModeCustom {
+	case netx.ModeDirect, netx.ModeGlobal, netx.ModeSystem:
+	case netx.ModeCustom:
 		if customProxy == nil {
 			return nil, false, errors.New("请填写自定义代理配置")
 		}
 		rec := *customProxy
-		rec.Scope = "custom"
+		rec.ID, rec.Scope = "", "custom"
+		if oldID != GlobalProxyID {
+			rec.ID = oldID
+		}
 		if strings.TrimSpace(rec.Name) == "" {
 			rec.Name = "自定义代理"
 		}
-		if oldCustomID != "" && oldCustomID != GlobalProxyID {
-			rec.ID = oldCustomID
-		}
-		saved, changed, err := d.SaveProxy(rec, customPass, updatePass, secrets)
+		p, err = d.prepareProxy(context.Background(), rec, customPass, updatePass, secrets)
 		if err != nil {
 			return nil, false, err
 		}
-		newCustomID = saved.ID
-		urlChanged = changed
+		newID = p.record.ID
+	default:
+		return nil, false, fmt.Errorf("不支持的网络模式：%q", mode)
 	}
-
-	if err := d.SetAccountNetworkMode(accountID, mode, newCustomID); err != nil {
+	var changed bool
+	err = d.accountTransaction(secrets, func(tx *accountTx) error {
+		if mode == netx.ModeGlobal {
+			var exists bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM proxies WHERE id = ?)`, GlobalProxyID).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return errors.New("尚未配置全局代理，请先在「网络」中配置")
+			}
+		}
+		if mode == netx.ModeCustom {
+			var err error
+			changed, err = p.apply(tx)
+			if err != nil {
+				return err
+			}
+		}
+		res, err := tx.Exec(`UPDATE accounts SET network_mode = ?, custom_proxy_id = NULLIF(?, ''), updated_at = ?
+			WHERE id = ? AND COALESCE(custom_proxy_id, '') = ?`, string(mode), newID, time.Now().Unix(), accountID, oldID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return errors.New("账户或代理已变更，请重新打开设置")
+		}
+		if newID == "" && oldID != "" && oldID != GlobalProxyID {
+			if err := tx.deleteProxy(oldID); err != nil {
+				return err
+			}
+		}
+		acc, err = getAccount(tx, accountID)
+		return err
+	})
+	if err != nil {
 		return nil, false, err
 	}
-
-	// If switching away from an exclusive custom proxy, clean up its proxy record and Keychain secret.
-	if mode != netx.ModeCustom && oldCustomID != "" && oldCustomID != GlobalProxyID {
-		oldProxy, _ := d.GetProxy(oldCustomID)
-		if secrets != nil {
-			if oldProxy != nil {
-				norm := normalizedProxyEndpoint(oldProxy.URL)
-				_ = secrets.Delete(macos.ProxyEndpointPasswordKey(oldCustomID, norm))
-			}
-			_ = secrets.Delete(macos.ProxyPasswordKey(oldCustomID))
-		}
-		_, _ = d.sql.Exec(`DELETE FROM proxies WHERE id = ? AND scope = 'custom'`, oldCustomID)
-	}
-
-	updated, err := d.GetAccount(accountID)
-	return updated, urlChanged, err
+	return acc, changed, nil
 }
 
 // SaveAccountOrder persists the exact sidebar ordering of accounts.
@@ -586,85 +596,28 @@ func (d *DB) SaveAccountOrder(orderedIDs []string) error {
 	return tx.Commit()
 }
 
-// DeleteUnusedCustomProxy 回收添加账户失败时创建的独立代理及其凭据。
-func (d *DB) DeleteUnusedCustomProxy(id string, secrets macos.SecretStore) error {
-	var raw string
-	err := d.sql.QueryRow(`DELETE FROM proxies WHERE id = ? AND scope = 'custom'
-		AND NOT EXISTS (SELECT 1 FROM accounts WHERE custom_proxy_id = ?) RETURNING url`, id, id).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil || secrets == nil {
-		return err
-	}
-	err = secrets.Delete(macos.ProxyEndpointPasswordKey(id, normalizedProxyEndpoint(raw)))
-	if errors.Is(err, macos.ErrSecretNotFound) {
-		return nil
-	}
-	return err
-}
-
-// DeleteAccount removes an account record, its dedicated custom proxy (if any),
-// and its exclusive Keychain secrets while preserving the shared global proxy.
+// 账户的级联清理、全文索引和凭据共用同一事务，删除密文无需解锁。
 func (d *DB) DeleteAccount(accountID string, secrets macos.SecretStore) error {
-	var customProxyID sql.NullString
-	err := d.sql.QueryRow(`SELECT custom_proxy_id FROM accounts WHERE id = ?`, accountID).Scan(&customProxyID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-
-	var customProxy *ProxyRecord
-	if customProxyID.Valid && customProxyID.String != "" && customProxyID.String != GlobalProxyID {
-		customProxy, err = d.GetProxy(customProxyID.String)
+	return d.accountTransaction(secrets, func(tx *accountTx) error {
+		var id sql.NullString
+		err := tx.QueryRow(`DELETE FROM accounts WHERE id = ? RETURNING custom_proxy_id`, accountID).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-	}
-
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM accounts WHERE id = ?`, accountID); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	if customProxyID.Valid && customProxyID.String != "" && customProxyID.String != GlobalProxyID {
-		if _, err := tx.Exec(`DELETE FROM proxies WHERE id = ? AND scope = 'custom'`, customProxyID.String); err != nil {
-			_ = tx.Rollback()
+		if err := deleteAccountFTS(tx.Tx, accountID); err != nil {
 			return err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	_ = d.DeleteAccountFTS(accountID)
-
-	if secrets != nil {
-		var secretErrs []error
-		if err := secrets.Delete(macos.AccountPasswordKey(accountID)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-			secretErrs = append(secretErrs, err)
-		}
-		if err := secrets.Delete(macos.AccountRefreshTokenKey(accountID)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-			secretErrs = append(secretErrs, err)
-		}
-		if customProxyID.Valid && customProxyID.String != "" && customProxyID.String != GlobalProxyID {
-			if customProxy != nil {
-				norm := normalizedProxyEndpoint(customProxy.URL)
-				if err := secrets.Delete(macos.ProxyEndpointPasswordKey(customProxyID.String, norm)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-					secretErrs = append(secretErrs, err)
-				}
-			}
-			if err := secrets.Delete(macos.ProxyPasswordKey(customProxyID.String)); err != nil && !errors.Is(err, macos.ErrSecretNotFound) {
-				secretErrs = append(secretErrs, err)
+		if id.Valid && id.String != "" && id.String != GlobalProxyID {
+			if err := tx.deleteProxy(id.String); err != nil {
+				return err
 			}
 		}
-		if len(secretErrs) > 0 {
-			return fmt.Errorf("清理账户钥匙串凭据失败: %w", errors.Join(secretErrs...))
+		if err := tx.deleteCredential(macos.AccountPasswordKey(accountID)); err != nil {
+			return err
 		}
-	}
-	return nil
+		return tx.deleteCredential(macos.AccountRefreshTokenKey(accountID))
+	})
 }

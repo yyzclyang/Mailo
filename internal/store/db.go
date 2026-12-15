@@ -11,13 +11,24 @@ import (
 
 // DB wraps the Mailo SQLite database and versioned schema migrations.
 type DB struct {
-	sql  *sql.DB
-	path string
+	sql         *sql.DB
+	path        string
+	credentials *encryptedSecretStore
 }
 
 const schemaVersion = 1
 
 const initialSchema = `
+CREATE TABLE IF NOT EXISTS credentials (
+	name TEXT PRIMARY KEY,
+	ciphertext BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credential_key (
+	id INTEGER PRIMARY KEY CHECK(id = 1),
+	digest BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS proxies (
 	id TEXT PRIMARY KEY,
 	scope TEXT NOT NULL CHECK(scope IN ('global', 'custom')),

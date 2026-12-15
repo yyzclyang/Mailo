@@ -34,7 +34,7 @@ func main() {
 	defer db.Close()
 
 	prefsStore := store.NewPrefsStore(cfgDir)
-	secrets := macos.NewKeychainStore("")
+	secrets := store.NewEncryptedSecretStore(db, macos.NewKeychainStore(""))
 	dialer := netx.NewDialer()
 
 	app := ui.NewApp(prefsStore, db, secrets, dialer)

@@ -25,7 +25,7 @@ func (a *PrototypeApp) initSyncComponents() {
 	if a.db != nil && a.syncEngine == nil {
 		a.syncEngine = msync.NewEngine(a.db, a.secrets, a.dialer)
 		a.syncEngine.OAuthTokenFunc = func(ctx context.Context, acc store.AccountRecord) (string, error) {
-			pol, err := a.db.EffectivePolicy(acc, a.secrets)
+			pol, err := a.db.EffectivePolicy(ctx, acc, a.secrets)
 			if err != nil {
 				return "", err
 			}
@@ -965,17 +965,16 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 		resetLoading()
 		return
 	}
-	policy, err := a.db.EffectivePolicy(*accRec, a.secrets)
-	if err != nil {
-		cancel()
-		resetLoading()
-		a.setToast("读取网络策略失败：" + err.Error())
-		return
-	}
-
 	go func(pol store.AccountRecord, targetKey sample.MessageKey) {
 		defer cancel()
 		defer resetLoading()
+		policy, err := a.db.EffectivePolicy(ctx, pol, a.secrets)
+		if err != nil {
+			if ctx.Err() == nil {
+				a.setToast("读取网络策略失败：" + err.Error())
+			}
+			return
+		}
 
 		fetched := make(map[string]webview.Resource, len(urls))
 		var firstErr error

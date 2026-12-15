@@ -1,6 +1,7 @@
 package macos
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,16 +10,25 @@ import (
 )
 
 // ErrSecretNotFound is returned when no secret exists for the requested key.
-var ErrSecretNotFound = errors.New("secret not found")
+var ErrSecretNotFound = errors.New("未找到凭据")
 
-// SecretStore abstracts credential storage (macOS Keychain in production, in-memory in tests).
+func CredentialErrorMessage(err error) string {
+	if errors.Is(err, ErrSecretNotFound) {
+		return "未找到账户凭据，请重新添加账户"
+	}
+	return "读取本地凭据失败：" + err.Error()
+}
+
+// 统一凭据读写，隔离具体存储方式。
 type SecretStore interface {
 	Get(account string) (string, error)
+	GetContext(ctx context.Context, account string) (string, error)
 	Set(account, secret string) error
+	UpdateExisting(ctx context.Context, account, secret string) error
 	Delete(account string) error
 }
 
-// Key helpers for namespacing secrets cleanly inside Keychain.
+// 凭据名称同时用于定位密文和校验其归属。
 func AccountPasswordKey(accountID string) string {
 	return "account:" + accountID + ":password"
 }
@@ -59,9 +69,29 @@ func (m *MemorySecretStore) Get(account string) (string, error) {
 	return v, nil
 }
 
+func (m *MemorySecretStore) GetContext(ctx context.Context, account string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return m.Get(account)
+}
+
 func (m *MemorySecretStore) Set(account, secret string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.data[account] = secret
+	return nil
+}
+
+func (m *MemorySecretStore) UpdateExisting(ctx context.Context, account, secret string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, ok := m.data[account]; !ok {
+		return ErrSecretNotFound
+	}
 	m.data[account] = secret
 	return nil
 }

@@ -359,7 +359,7 @@ func (a *PrototypeApp) settingsAppearanceTab(c *ui.Context, p Palette) {
 func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 	ui.Column(c).Gap(12).Children(func() {
 		ui.Text(c, "全局代理").FontSize(14).Bold().TextColor(p.Text)
-		ui.Text(c, "支持 socks5://host:port 或 http://host:port，代理密码仅保存在 macOS 钥匙串。").
+		ui.Text(c, "支持 socks5://host:port 或 http://host:port，代理密码加密保存在本地数据库。").
 			FontSize(12).TextColor(p.TextMuted)
 
 		ui.Column(c).Padding(14).Radius(10).Background(p.Surface).Border(1, p.Divider).Gap(10).Children(func() {
@@ -405,6 +405,9 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 			}
 			ui.Spacer(c)
 			if a.db != nil && pillButton(c, "gp-save", "保存全局代理", "primary", false, p) {
+				if a.settings.GlobalPassTouched && a.settings.GlobalPass != "" {
+					a.db.RetryCredentialUnlock()
+				}
 				rec, urlChanged, err := a.db.SaveProxy(store.ProxyRecord{
 					ID:                store.GlobalProxyID,
 					Scope:             "global",
@@ -717,6 +720,9 @@ func (a *PrototypeApp) saveAccountNetworkEdit(accountID string) {
 			AllowRemoteImages: a.settings.NetEditAllowImg,
 		}
 	}
+	if customProxy != nil && a.settings.NetEditCustomPassTouched && a.settings.NetEditCustomPass != "" {
+		a.db.RetryCredentialUnlock()
+	}
 	updated, urlChanged, err := a.db.UpdateAccountNetwork(
 		accountID,
 		mode,
@@ -808,7 +814,8 @@ func (a *PrototypeApp) deleteAccount(id string) {
 	}
 	a.ReloadAccountsFromDB()
 	if delErr != nil {
-		a.setToast("移除账户时部分凭据清理失败：" + delErr.Error())
+		a.startBackgroundScheduler()
+		a.setToast("移除账户失败：" + delErr.Error())
 		return
 	}
 	a.setToast("已移除账户并清理专属凭据")
