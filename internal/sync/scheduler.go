@@ -29,6 +29,7 @@ type SyncEvent struct {
 	UnreadKnown        bool
 	Offline            bool
 	Err                error
+	FoldersSynced      bool
 	UIDValidityRebuilt bool
 	DroppedPendingOps  int
 }
@@ -305,11 +306,20 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 
 		// Sync folders + INBOX (including flushing pending ops).
 		syncCtx, syncCancel := context.WithTimeout(ctx, 30*time.Second)
-		_, folderErr := s.engine.SyncFolders(syncCtx, acc)
+		syncedFolders, folderErr := s.engine.SyncFolders(syncCtx, acc)
 		var res *FolderSyncResult
 		var syncErr error
+		inboxName := ""
 		if folderErr == nil {
-			res, syncErr = s.engine.SyncFolder(syncCtx, acc, "INBOX", DefaultPageSize)
+			for _, f := range syncedFolders {
+				if !f.Missing && store.IsInboxFolder(f.Name, f.NoSelect) {
+					inboxName = f.Name
+					break
+				}
+			}
+			if inboxName != "" {
+				res, syncErr = s.engine.SyncFolder(syncCtx, acc, inboxName, DefaultPageSize)
+			}
 		} else {
 			syncErr = folderErr
 		}
@@ -322,10 +332,11 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 		if syncErr != nil {
 			failures++
 			s.emit(ctx, SyncEvent{
-				AccountID:  accountID,
-				FolderName: "INBOX",
-				Offline:    true,
-				Err:        syncErr,
+				AccountID:     accountID,
+				FolderName:    inboxName,
+				Offline:       true,
+				Err:           syncErr,
+				FoldersSynced: folderErr == nil,
 			})
 			wait := backoff
 			for i := 1; i < failures && wait < maxBackoff; i++ {
@@ -341,14 +352,26 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 		}
 
 		failures = 0
+		if inboxName == "" || res == nil {
+			// 账户缺少可选 INBOX 时不强行 SELECT 导致反复离线退避，先刷新目录树再按轮询周期等待。
+			s.emit(ctx, SyncEvent{
+				AccountID:     accountID,
+				FoldersSynced: true,
+			})
+			if !waitOrRefresh(ctx, pollInterval, w.refreshCh) {
+				return
+			}
+			continue
+		}
 		s.emit(ctx, SyncEvent{
 			AccountID:          accountID,
-			FolderName:         "INBOX",
+			FolderName:         inboxName,
 			NewUIDs:            res.NewUIDs,
 			RemovedUIDs:        res.RemovedUIDs,
 			UnreadCount:        res.UnreadCount,
 			UnreadKnown:        true,
 			Offline:            false,
+			FoldersSynced:      true,
 			UIDValidityRebuilt: res.UIDValidityRebuilt,
 			DroppedPendingOps:  len(res.DroppedPendingOps),
 		})

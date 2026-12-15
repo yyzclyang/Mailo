@@ -22,6 +22,13 @@ type FolderRecord struct {
 	DisplayName     string
 	SpecialUse      string
 	NoSelect        bool
+	Delimiter       string
+	DelimiterKnown  bool
+	SortOrder       int
+	HasSortOrder    bool
+	SortParent      string
+	Missing         bool
+	NeedsRecheck    bool
 	UIDValidity     uint32
 	UnreadCount     int
 	UnreadKnown     bool
@@ -30,6 +37,12 @@ type FolderRecord struct {
 	HighestModSeq   uint64
 	LastUIDNext     uint32
 	SyncedAt        time.Time
+
+	// 展示层派生字段，由 ArrangeFolders / ListFolders 填充。
+	DisplayParent            string
+	DisplayDepth             int
+	FlattenedFromVirtualRoot bool
+	DuplicateDisplayName     bool
 }
 
 // AttachmentMeta stores attachment descriptors in messages.attachments_json (bytes downloaded on demand).
@@ -80,113 +93,54 @@ type PendingFlagOp struct {
 }
 
 // UpsertFolders replaces/updates folder metadata for accountID while keeping existing
-// sync cursors when not overwritten.
+// sync cursors and custom sibling order when not overwritten.
 func (d *DB) UpsertFolders(accountID string, folders []FolderRecord) error {
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
-	for _, f := range folders {
-		noSel := 0
-		if f.NoSelect {
-			noSel = 1
-		}
-		unreadKnown := 0
-		if f.UnreadKnown {
-			unreadKnown = 1
-		}
-		hasMore := 0
-		if f.HasMore {
-			hasMore = 1
-		}
-		_, err := tx.Exec(`
-			INSERT INTO folders (
-				account_id, name, display_name, special_use, no_select,
-				uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more, synced_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(account_id, name) DO UPDATE SET
-				display_name = excluded.display_name,
-				special_use = excluded.special_use,
-				no_select = excluded.no_select,
-				uid_validity = CASE WHEN folders.uid_validity = 0 AND excluded.uid_validity > 0 THEN excluded.uid_validity ELSE folders.uid_validity END,
-				unread_count = CASE WHEN excluded.unread_known = 1 THEN excluded.unread_count ELSE folders.unread_count END,
-				unread_known = CASE WHEN excluded.unread_known = 1 THEN 1 ELSE folders.unread_known END,
-				oldest_loaded_uid = CASE WHEN excluded.oldest_loaded_uid > 0 THEN excluded.oldest_loaded_uid ELSE folders.oldest_loaded_uid END,
-				has_more = CASE WHEN excluded.synced_at > 0 THEN excluded.has_more ELSE folders.has_more END,
-				synced_at = CASE WHEN excluded.synced_at > 0 THEN excluded.synced_at ELSE folders.synced_at END
-		`, accountID, f.Name, f.DisplayName, f.SpecialUse, noSel,
-			f.UIDValidity, f.UnreadCount, unreadKnown, f.OldestLoadedUID, hasMore, f.SyncedAt.Unix())
-		if err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return nil
+	return d.ReconcileFolders(accountID, "", folders, false)
 }
 
-// ListFolders returns all synced folders for accountID.
+// ListFolders returns all visible synced folders for accountID in deterministic sidebar tree order.
 func (d *DB) ListFolders(accountID string) ([]FolderRecord, error) {
+	provider, err := queryAccountProviderDB(d.sql, accountID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := d.sql.Query(`
 		SELECT account_id, name, display_name, special_use, no_select,
+		       delimiter, sort_order, sort_parent, missing, needs_recheck,
 		       uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more,
 		       highest_modseq, last_uid_next, synced_at
 		FROM folders
-		WHERE account_id = ?
-		ORDER BY
-			CASE WHEN UPPER(name) = 'INBOX' THEN 0 ELSE 1 END,
-			name ASC
+		WHERE account_id = ? AND missing = 0
 	`, accountID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []FolderRecord
-	for rows.Next() {
-		var f FolderRecord
-		var noSel, unreadKnown, hasMore int
-		var uidVal, oldest, lastUIDNext uint32
-		var highestModSeq uint64
-		var synced int64
-		if err := rows.Scan(
-			&f.AccountID, &f.Name, &f.DisplayName, &f.SpecialUse, &noSel,
-			&uidVal, &f.UnreadCount, &unreadKnown, &oldest, &hasMore,
-			&highestModSeq, &lastUIDNext, &synced,
-		); err != nil {
-			return nil, err
-		}
-		f.NoSelect = noSel != 0
-		f.UIDValidity = uidVal
-		f.UnreadKnown = unreadKnown != 0
-		f.OldestLoadedUID = oldest
-		f.HasMore = hasMore != 0
-		f.HighestModSeq = highestModSeq
-		f.LastUIDNext = lastUIDNext
-		if synced > 0 {
-			f.SyncedAt = time.Unix(synced, 0)
-		}
-		out = append(out, f)
+	raw, scanErr := scanFolderRows(rows)
+	_ = rows.Close()
+	if scanErr != nil {
+		return nil, scanErr
 	}
-	return out, rows.Err()
+	return ArrangeFolders(provider, raw), nil
 }
 
 // GetFolder loads a single folder record, returning (nil, nil) if absent.
 func (d *DB) GetFolder(accountID, folderName string) (*FolderRecord, error) {
 	var f FolderRecord
-	var noSel, unreadKnown, hasMore int
+	var noSel, unreadKnown, hasMore, missing, needsRecheck int
 	var uidVal, oldest, lastUIDNext uint32
 	var highestModSeq uint64
 	var synced int64
+	var delim sql.NullString
+	var sortOrder sql.NullInt64
 	err := d.sql.QueryRow(`
 		SELECT account_id, name, display_name, special_use, no_select,
+		       delimiter, sort_order, sort_parent, missing, needs_recheck,
 		       uid_validity, unread_count, unread_known, oldest_loaded_uid, has_more,
 		       highest_modseq, last_uid_next, synced_at
 		FROM folders WHERE account_id = ? AND name = ?
 	`, accountID, folderName).Scan(
 		&f.AccountID, &f.Name, &f.DisplayName, &f.SpecialUse, &noSel,
+		&delim, &sortOrder, &f.SortParent, &missing, &needsRecheck,
 		&uidVal, &f.UnreadCount, &unreadKnown, &oldest, &hasMore,
 		&highestModSeq, &lastUIDNext, &synced,
 	)
@@ -197,6 +151,16 @@ func (d *DB) GetFolder(accountID, folderName string) (*FolderRecord, error) {
 		return nil, err
 	}
 	f.NoSelect = noSel != 0
+	f.DelimiterKnown = delim.Valid
+	if delim.Valid {
+		f.Delimiter = delim.String
+	}
+	f.HasSortOrder = sortOrder.Valid
+	if sortOrder.Valid {
+		f.SortOrder = int(sortOrder.Int64)
+	}
+	f.Missing = missing != 0
+	f.NeedsRecheck = needsRecheck != 0
 	f.UIDValidity = uidVal
 	f.UnreadKnown = unreadKnown != 0
 	f.OldestLoadedUID = oldest
@@ -238,6 +202,7 @@ func (d *DB) UpdateFolderSyncState(accountID, folderName string, uidValidity uin
 		    unread_known = CASE WHEN ? = 1 THEN 1 ELSE unread_known END,
 		    oldest_loaded_uid = ?,
 		    has_more = ?,
+		    needs_recheck = 0,
 		    synced_at = ?
 		WHERE account_id = ? AND name = ? AND (uid_validity = 0 OR uid_validity = ?)
 	`, uidValidity, uidValidity, uk, unreadCount, uk, oldestUID, hm, time.Now().Unix(), accountID, folderName, uidValidity)

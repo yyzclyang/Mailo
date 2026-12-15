@@ -51,21 +51,23 @@ type Engine struct {
 	// Optional OAuth bearer token provider (wired in Milestone 5 for Outlook/Hotmail).
 	OAuthTokenFunc func(ctx context.Context, acc store.AccountRecord) (string, error)
 
-	accMu    sync.Mutex
-	locks    map[string]*sync.Mutex              // per-account serialization for flag ops
-	accCtxs  map[string]accountCancelEntry       // per-account cancellable root contexts
-	sessions map[string]map[*mail.Session]struct{} // active IMAP sessions per account
+	accMu       sync.Mutex
+	locks       map[string]*sync.Mutex                // per-account serialization for flag ops
+	folderLocks map[string]*sync.Mutex                // per-account serialization for LIST / folder reconcile
+	accCtxs     map[string]accountCancelEntry         // per-account cancellable root contexts
+	sessions    map[string]map[*mail.Session]struct{} // active IMAP sessions per account
 }
 
 // NewEngine creates a sync Engine backed by db, secrets, and dialer.
 func NewEngine(db *store.DB, secrets macos.SecretStore, dialer *netx.Dialer) *Engine {
 	return &Engine{
-		db:       db,
-		secrets:  secrets,
-		dialer:   dialer,
-		locks:    make(map[string]*sync.Mutex),
-		accCtxs:  make(map[string]accountCancelEntry),
-		sessions: make(map[string]map[*mail.Session]struct{}),
+		db:          db,
+		secrets:     secrets,
+		dialer:      dialer,
+		locks:       make(map[string]*sync.Mutex),
+		folderLocks: make(map[string]*sync.Mutex),
+		accCtxs:     make(map[string]accountCancelEntry),
+		sessions:    make(map[string]map[*mail.Session]struct{}),
 	}
 }
 
@@ -78,6 +80,59 @@ func (e *Engine) accountLock(accountID string) *sync.Mutex {
 		e.locks[accountID] = m
 	}
 	return m
+}
+
+func (e *Engine) folderLock(accountID string) *sync.Mutex {
+	e.accMu.Lock()
+	defer e.accMu.Unlock()
+	if e.folderLocks == nil {
+		e.folderLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := e.folderLocks[accountID]
+	if !ok {
+		m = &sync.Mutex{}
+		e.folderLocks[accountID] = m
+	}
+	return m
+}
+
+func (e *Engine) guardSelectableFolder(accountID, folderName string) error {
+	rec, err := e.db.GetFolder(accountID, folderName)
+	if err != nil {
+		return fmt.Errorf("查询文件夹状态失败: %w", err)
+	}
+	if rec == nil {
+		return nil
+	}
+	if rec.Missing {
+		return fmt.Errorf("文件夹「%s」已在服务器移除", rec.DisplayName)
+	}
+	if rec.NoSelect {
+		return fmt.Errorf("文件夹「%s」不可打开", rec.DisplayName)
+	}
+	return nil
+}
+
+// guardFolderVerified rejects missing, non-selectable, AND NeedsRecheck folders so stale
+// cached bodies, attachments, or pagination cannot bypass UIDVALIDITY re-verification.
+func (e *Engine) guardFolderVerified(accountID, folderName string) error {
+	rec, err := e.db.GetFolder(accountID, folderName)
+	if err != nil {
+		return fmt.Errorf("查询文件夹状态失败: %w", err)
+	}
+	if rec == nil {
+		return nil
+	}
+	if rec.Missing {
+		return fmt.Errorf("文件夹「%s」已在服务器移除", rec.DisplayName)
+	}
+	if rec.NoSelect {
+		return fmt.Errorf("文件夹「%s」不可打开", rec.DisplayName)
+	}
+	if rec.NeedsRecheck {
+		return fmt.Errorf("文件夹「%s」正在等待重新核对，请先刷新", rec.DisplayName)
+	}
+	return nil
 }
 
 // AccountContext returns the current cancellable root context for accountID.
@@ -230,49 +285,60 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 	return sess, nil
 }
 
-// SyncFolders fetches the account's folder list (preserving \Noselect hierarchy) and INBOX unread count.
+// SyncFolders fetches the account's folder list (preserving hierarchy and delimiter state)
+// and INBOX unread count, then reconciles visible folders without discarding custom sort order.
 func (e *Engine) SyncFolders(ctx context.Context, acc store.AccountRecord) ([]store.FolderRecord, error) {
+	// 按账户串行化 LIST 与落库，防止手动刷新与后台调度并发导致旧快照晚提交覆盖新目录。
+	fl := e.folderLock(acc.ID)
+	fl.Lock()
+	defer fl.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	sess, err := e.OpenSession(ctx, acc)
 	if err != nil {
 		return nil, err
 	}
 	defer sess.Close()
 
-	listData, err := sess.Client.List("", "*", nil).Collect()
+	var listData []*imap.ListData
+	if sess.Client.Caps().Has(imap.CapSpecialUse) {
+		// 仅使用 ReturnSpecialUse，绝不使用会过滤普通文件夹的 SelectSpecialUse；若服务端拒绝扩展则回退普通 LIST。
+		listData, err = sess.Client.List("", "*", &imap.ListOptions{ReturnSpecialUse: true}).Collect()
+		if err != nil {
+			listData, err = sess.Client.List("", "*", nil).Collect()
+		}
+	} else {
+		listData, err = sess.Client.List("", "*", nil).Collect()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("LIST folders: %w", err)
 	}
 
-	folders := make([]store.FolderRecord, 0, len(listData))
-	for _, ld := range listData {
-		noSel := slices.Contains(ld.Attrs, imap.MailboxAttrNoSelect)
-		special := detectSpecialUse(ld.Attrs)
-		rec := store.FolderRecord{
-			AccountID:   acc.ID,
-			Name:        ld.Mailbox,
-			DisplayName: localizedFolderName(ld.Mailbox, special),
-			SpecialUse:  special,
-			NoSelect:    noSel,
-		}
-		folders = append(folders, rec)
-	}
+	folders := buildFolderRecords(acc.ID, acc.Provider, listData)
 
-	// Query authoritative INBOX unread count via STATUS (independent of 20-message page).
-	if st, err := sess.Client.Status("INBOX", &imap.StatusOptions{NumUnseen: true, UIDValidity: true}).Wait(); err == nil && st != nil {
-		for i := range folders {
-			if strings.EqualFold(folders[i].Name, "INBOX") {
-				if st.NumUnseen != nil {
-					folders[i].UnreadCount = int(*st.NumUnseen)
-					folders[i].UnreadKnown = true
-				}
-				if st.UIDValidity > 0 {
-					folders[i].UIDValidity = st.UIDValidity
-				}
+	// 仅在服务端存在可选 INBOX 时查询其权威未读总数。
+	inboxIdx := -1
+	for i := range folders {
+		if store.IsInboxFolder(folders[i].Name, folders[i].NoSelect) {
+			inboxIdx = i
+			break
+		}
+	}
+	if inboxIdx >= 0 {
+		if st, err := sess.Client.Status(folders[inboxIdx].Name, &imap.StatusOptions{NumUnseen: true, UIDValidity: true}).Wait(); err == nil && st != nil {
+			if st.NumUnseen != nil {
+				folders[inboxIdx].UnreadCount = int(*st.NumUnseen)
+				folders[inboxIdx].UnreadKnown = true
+			}
+			if st.UIDValidity > 0 {
+				folders[inboxIdx].UIDValidity = st.UIDValidity
 			}
 		}
 	}
 
-	if err := e.db.UpsertFolders(acc.ID, folders); err != nil {
+	if err := e.db.ReconcileFolders(acc.ID, acc.Provider, folders, true); err != nil {
 		return nil, err
 	}
 	return e.db.ListFolders(acc.ID)
@@ -283,6 +349,9 @@ func (e *Engine) SyncFolders(ctx context.Context, acc store.AccountRecord) ([]st
 func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folderName string, pageSize int) (*FolderSyncResult, error) {
 	if pageSize <= 0 {
 		pageSize = DefaultPageSize
+	}
+	if err := e.guardSelectableFolder(acc.ID, folderName); err != nil {
+		return nil, err
 	}
 
 	sess, err := e.OpenSession(ctx, acc)
@@ -512,6 +581,9 @@ func (e *Engine) LoadOlderPage(ctx context.Context, acc store.AccountRecord, fol
 	if err != nil {
 		return 0, false, err
 	}
+	if f != nil && (f.Missing || f.NoSelect || f.NeedsRecheck) {
+		return 0, false, e.guardFolderVerified(acc.ID, folderName)
+	}
 	if f == nil || f.OldestLoadedUID <= 1 {
 		return 0, false, nil
 	}
@@ -576,6 +648,10 @@ func (e *Engine) LoadOlderPage(ctx context.Context, acc store.AccountRecord, fol
 // fetches ONLY text/HTML/inline cid: parts via BODY.PEEK[<part>] (never downloading attachments
 // or marking \Seen), falling back to BODY.PEEK[] only when BODYSTRUCTURE is unavailable.
 func (e *Engine) FetchBody(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity) (*store.MessageRecord, []store.InlineResourceRecord, error) {
+	// 必须在命中 SQLite 本地正文缓存之前核对目录状态，防止 Missing/NoSelect/NeedsRecheck 目录透出旧正文缓存。
+	if err := e.guardFolderVerified(acc.ID, id.FolderName); err != nil {
+		return nil, nil, err
+	}
 	cached, inlines, err := e.db.LoadMessageBody(id)
 	if err != nil {
 		return nil, nil, err
@@ -631,6 +707,9 @@ func (e *Engine) FetchBody(ctx context.Context, acc store.AccountRecord, id stor
 // FetchAttachment fetches a specific attachment's sanitized filename and bytes on demand via
 // BODY.PEEK[<PartID>] (avoiding full-message download) with a strict 25 MiB decoded limit.
 func (e *Engine) FetchAttachment(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity, attachmentID string) (string, []byte, error) {
+	if err := e.guardFolderVerified(acc.ID, id.FolderName); err != nil {
+		return "", nil, err
+	}
 	if !acc.Enabled {
 		return "", nil, errors.New("账户已暂停，启用后可下载附件")
 	}
@@ -830,6 +909,9 @@ func parsePartPath(s string) ([]int, error) {
 }
 
 func (e *Engine) fetchSelectiveBodyPeek(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity) (string, string, string, []store.AttachmentMeta, []store.InlineResourceRecord, bool, error) {
+	if err := e.guardSelectableFolder(acc.ID, id.FolderName); err != nil {
+		return "", "", "", nil, nil, false, err
+	}
 	sess, err := e.OpenSession(ctx, acc)
 	if err != nil {
 		return "", "", "", nil, nil, false, err
@@ -939,6 +1021,9 @@ func (e *Engine) fetchSelectiveBodyPeek(ctx context.Context, acc store.AccountRe
 }
 
 func (e *Engine) fetchPartPeek(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity, partNums []int) ([]byte, error) {
+	if err := e.guardSelectableFolder(acc.ID, id.FolderName); err != nil {
+		return nil, err
+	}
 	sess, err := e.OpenSession(ctx, acc)
 	if err != nil {
 		return nil, err
@@ -974,6 +1059,9 @@ func (e *Engine) fetchPartPeek(ctx context.Context, acc store.AccountRecord, id 
 }
 
 func (e *Engine) fetchRawMessagePeek(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity) ([]byte, error) {
+	if err := e.guardSelectableFolder(acc.ID, id.FolderName); err != nil {
+		return nil, err
+	}
 	sess, err := e.OpenSession(ctx, acc)
 	if err != nil {
 		return nil, err
@@ -1055,6 +1143,13 @@ func (e *Engine) SyncPendingOps(ctx context.Context, acc store.AccountRecord) (i
 		superseded := false
 
 		for folder, folderOps := range byFolder {
+			fRec, fErr := e.db.GetFolder(acc.ID, folder)
+			// 查询失败、目录已消失或不可选时均跳过回放并保留 pending_ops，不阻断其他正常目录的已读同步；
+			// 待目录恢复可见或数据库可用时再结合 UIDVALIDITY 核对回放。
+			if fErr != nil || (fRec != nil && (fRec.Missing || fRec.NoSelect)) {
+				continue
+			}
+
 			mbox, err := sess.Client.Select(folder, nil).Wait()
 			if err != nil {
 				return confirmed, fmt.Errorf("SELECT %s for flag sync: %w", folder, err)
@@ -1062,7 +1157,6 @@ func (e *Engine) SyncPendingOps(ctx context.Context, acc store.AccountRecord) (i
 
 			// If folder's persisted UIDVALIDITY differs from server, leave rebuild & dropped-op notification
 			// to SyncFolder/HandleUIDValidityChange instead of silently deleting ops or overwriting uid_validity.
-			fRec, _ := e.db.GetFolder(acc.ID, folder)
 			if fRec != nil && fRec.UIDValidity != 0 && fRec.UIDValidity != mbox.UIDValidity {
 				continue
 			}
@@ -1291,30 +1385,150 @@ func hasAttachmentsInStructure(bs imap.BodyStructure) bool {
 	return false
 }
 
-func detectSpecialUse(attrs []imap.MailboxAttr) string {
+func buildFolderRecords(accountID, provider string, listData []*imap.ListData) []store.FolderRecord {
+	folders := make([]store.FolderRecord, 0, len(listData))
+	explicitRoles := make(map[string]bool)
+	virtualRoots := make(map[string]string)
+
+	// 第一轮：逐条记录原始路径、三态分隔符与明确 SPECIAL-USE 属性。
+	// RFC 5258 / RFC 9051 规定扩展 LIST（如 RETURN (SPECIAL-USE)）对虚拟父容器可能返回 \NonExistent 而非 \Noselect，
+	// 且 \NonExistent 语义上蕴含不可选。
+	for _, ld := range listData {
+		if ld == nil {
+			continue
+		}
+		noSel := hasMailboxAttr(ld.Attrs, imap.MailboxAttrNoSelect) || hasMailboxAttr(ld.Attrs, imap.MailboxAttrNonExistent)
+		delim := ""
+		if ld.Delim != 0 {
+			delim = string(ld.Delim)
+		}
+		special := detectSpecialUse(ld.Attrs)
+		if !noSel {
+			// 记录该目录携带的全部明确 SPECIAL-USE 属性，避免多属性目录的次要角色在第二轮被别名回退误占。
+			for _, role := range detectAllSpecialUses(ld.Attrs) {
+				explicitRoles[role] = true
+			}
+		}
+		if store.IsGmailVirtualRoot(provider, ld.Mailbox, noSel) {
+			virtualRoots[ld.Mailbox] = delim
+		}
+		folders = append(folders, store.FolderRecord{
+			AccountID:      accountID,
+			Name:           ld.Mailbox,
+			SpecialUse:     special,
+			NoSelect:       noSel,
+			Delimiter:      delim,
+			DelimiterKnown: true,
+		})
+	}
+
+	// 第二轮：受限别名回退（仅限无明确属性占用、且位于顶层或 Gmail 顶层虚拟容器直接子级的可选目录）。
+	for i := range folders {
+		f := &folders[i]
+		if !f.NoSelect && !store.IsInboxFolder(f.Name, f.NoSelect) && f.SpecialUse == "" {
+			if seg, eligible := aliasCandidateSegment(f.Name, f.Delimiter, virtualRoots); eligible {
+				if role := detectSpecialUseByAlias(seg); role != "" && !explicitRoles[role] {
+					f.SpecialUse = role
+				}
+			}
+		}
+		f.DisplayName = localizedFolderName(f.Name, f.SpecialUse, f.Delimiter, f.NoSelect)
+	}
+	return folders
+}
+
+func aliasCandidateSegment(mailbox, delim string, virtualRoots map[string]string) (string, bool) {
+	if delim == "" {
+		return mailbox, true
+	}
+	if !strings.Contains(mailbox, delim) {
+		return mailbox, true
+	}
+	for vrName, vrDelim := range virtualRoots {
+		if vrDelim == "" {
+			continue
+		}
+		prefix := vrName + vrDelim
+		if strings.HasPrefix(mailbox, prefix) {
+			rest := mailbox[len(prefix):]
+			if rest != "" && !strings.Contains(rest, delim) {
+				return rest, true
+			}
+		}
+	}
+	return "", false
+}
+
+func hasMailboxAttr(attrs []imap.MailboxAttr, target imap.MailboxAttr) bool {
 	for _, a := range attrs {
-		switch a {
-		case imap.MailboxAttrSent:
-			return "sent"
-		case imap.MailboxAttrJunk:
-			return "junk"
-		case imap.MailboxAttrTrash:
-			return "trash"
-		case imap.MailboxAttrDrafts:
-			return "drafts"
-		case imap.MailboxAttrArchive:
-			return "archive"
-		case imap.MailboxAttrFlagged:
-			return "flagged"
-		case imap.MailboxAttrAll:
-			return "all"
+		if strings.EqualFold(string(a), string(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+var specialUsePriority = []struct {
+	attr imap.MailboxAttr
+	role string
+}{
+	{imap.MailboxAttrSent, "sent"},
+	{imap.MailboxAttrDrafts, "drafts"},
+	{imap.MailboxAttrJunk, "junk"},
+	{imap.MailboxAttrTrash, "trash"},
+	{imap.MailboxAttrArchive, "archive"},
+	{imap.MailboxAttrFlagged, "flagged"},
+	{imap.MailboxAttrImportant, "important"},
+	{imap.MailboxAttrAll, "all"},
+}
+
+func detectSpecialUse(attrs []imap.MailboxAttr) string {
+	// 固定多属性优先级，避免服务端返回属性顺序不同造成角色抖动。
+	for _, item := range specialUsePriority {
+		if hasMailboxAttr(attrs, item.attr) {
+			return item.role
 		}
 	}
 	return ""
 }
 
-func localizedFolderName(mailbox, special string) string {
-	if strings.EqualFold(mailbox, "INBOX") {
+func detectAllSpecialUses(attrs []imap.MailboxAttr) []string {
+	var roles []string
+	for _, item := range specialUsePriority {
+		if hasMailboxAttr(attrs, item.attr) {
+			roles = append(roles, item.role)
+		}
+	}
+	return roles
+}
+
+func detectSpecialUseByAlias(segment string) string {
+	// 保留原始首尾空格不做 TrimSpace，避免将用户刻意带空格的自建文件夹误判为系统文件夹。
+	key := strings.ToLower(segment)
+	switch key {
+	case "sent", "sent messages", "sent items", "sent mail", "已发送", "已发邮件":
+		return "sent"
+	case "drafts", "draft", "草稿箱", "草稿":
+		return "drafts"
+	case "junk", "junk e-mail", "junk email", "spam", "垃圾邮件":
+		return "junk"
+	case "trash", "deleted", "deleted messages", "deleted items", "bin", "已删除", "已删除邮件", "废纸篓", "回收站":
+		return "trash"
+	case "archive", "archives", "归档":
+		return "archive"
+	case "flagged", "starred", "星标邮件", "已加星标":
+		return "flagged"
+	case "important", "重要", "重要邮件":
+		return "important"
+	case "all mail", "全部邮件", "所有邮件":
+		return "all"
+	default:
+		return ""
+	}
+}
+
+func localizedFolderName(mailbox, special, delim string, noSelect bool) string {
+	if store.IsInboxFolder(mailbox, noSelect) {
 		return "收件箱"
 	}
 	switch special {
@@ -1332,7 +1546,9 @@ func localizedFolderName(mailbox, special string) string {
 		return "全部邮件"
 	case "flagged":
 		return "星标邮件"
+	case "important":
+		return "重要邮件"
 	default:
-		return mailbox
+		return store.LastSegment(mailbox, delim)
 	}
 }

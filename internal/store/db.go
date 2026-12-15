@@ -167,6 +167,23 @@ ALTER TABLE folders ADD COLUMN highest_modseq INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE folders ADD COLUMN last_uid_next INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 7,
+		name:    "folder_hierarchy_and_sort",
+		sql: `
+ALTER TABLE folders ADD COLUMN delimiter TEXT;
+ALTER TABLE folders ADD COLUMN sort_order INTEGER;
+ALTER TABLE folders ADD COLUMN sort_parent TEXT NOT NULL DEFAULT '';
+ALTER TABLE folders ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+`,
+	},
+	{
+		version: 8,
+		name:    "folder_recheck_flag",
+		sql: `
+ALTER TABLE folders ADD COLUMN needs_recheck INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 // OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,

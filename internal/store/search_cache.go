@@ -100,6 +100,13 @@ func (d *DB) DeleteFolderFTS(accountID, folderName string) error {
 // across subject, sender, and plain-text body (excluding HTML tags/styles).
 // Uses FTS5 trigram for >= 3-rune queries and LIKE fallback for 1-2 rune Chinese queries.
 func (d *DB) SearchFolderMessages(accountID, folderName, query string, limit int) ([]MessageRecord, error) {
+	// 隔离已消失、不可选或待核对 UIDVALIDITY 的目录，避免旧邮件缓存通过本地搜索透出。
+	if folderRec, err := d.GetFolder(accountID, folderName); err != nil {
+		return nil, err
+	} else if folderRec != nil && (folderRec.Missing || folderRec.NoSelect || folderRec.NeedsRecheck) {
+		return nil, nil
+	}
+
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return d.ListMessages(accountID, folderName, limit)
