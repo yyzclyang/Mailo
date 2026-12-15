@@ -27,6 +27,10 @@ func (a *PrototypeApp) view(c *ui.Context) {
 	a.mu.Lock()
 	themeChanged := a.darkMode != p.Dark
 	a.darkMode = p.Dark
+	if a.pendingListScrollReset {
+		a.pendingListScrollReset = false
+		a.resetListScrollLocked()
+	}
 	toast := a.pendingToast
 	a.pendingToast = ""
 	a.mu.Unlock()
@@ -34,7 +38,8 @@ func (a *PrototypeApp) view(c *ui.Context) {
 	if toast != "" {
 		c.Toast(toast)
 	}
-	if themeChanged {
+	handledHTMLRender := a.flushPendingReaderOnUI()
+	if themeChanged && !handledHTMLRender {
 		a.rerenderActiveHTML()
 	}
 
@@ -212,15 +217,164 @@ func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 	}
 }
 
+type sidebarFolderSnap struct {
+	Name                     string
+	DisplayName              string
+	SpecialUse               string
+	NoSelect                 bool
+	DisplayParent            string
+	DisplayDepth             int
+	FlattenedFromVirtualRoot bool
+	DuplicateDisplayName     bool
+	NeedsRecheck             bool
+	UnreadCount              int
+	UnreadKnown              bool
+	HasEmails                bool
+	HasChildren              bool
+	Collapsed                bool
+	HasSelectedDescendant    bool
+	SubtreeEndName           string
+}
+
+type sidebarAccountSnap struct {
+	ID               string
+	Provider         string
+	Email            string
+	Label            string
+	Enabled          bool
+	Expanded         bool
+	ConnError        string
+	HasInbox         bool
+	InboxUnreadKnown bool
+	InboxUnreadCount int
+	Folders          []sidebarFolderSnap
+	ValidateAcc      *sample.Account
+}
+
+func (a *PrototypeApp) snapshotSidebarLocked() ([]sidebarAccountSnap, string, string) {
+	snaps := make([]sidebarAccountSnap, 0, len(a.state.Accounts))
+	for _, acc := range a.state.Accounts {
+		if acc == nil {
+			continue
+		}
+		snap := sidebarAccountSnap{
+			ID:        acc.ID,
+			Provider:  acc.Provider,
+			Email:     acc.Email,
+			Label:     acc.Label(),
+			Enabled:   acc.Enabled,
+			Expanded:  acc.Expanded,
+			ConnError: acc.ConnError,
+			Folders:   make([]sidebarFolderSnap, 0, len(acc.Folders)),
+		}
+		if inbox := acc.Inbox(); inbox != nil {
+			snap.HasInbox = true
+			snap.InboxUnreadKnown = inbox.UnreadKnown
+			snap.InboxUnreadCount = inbox.UnreadCount
+		}
+		valFolders := make([]*sample.Folder, 0, len(acc.Folders))
+		for _, f := range acc.Folders {
+			if f == nil {
+				continue
+			}
+			valFolders = append(valFolders, &sample.Folder{
+				Name:          f.Name,
+				DisplayName:   f.DisplayName,
+				SpecialUse:    f.SpecialUse,
+				NoSelect:      f.NoSelect,
+				DisplayParent: f.DisplayParent,
+				DisplayDepth:  f.DisplayDepth,
+			})
+		}
+		selFolderForAcc := ""
+		if a.state.SelectedAccountID == acc.ID {
+			selFolderForAcc = a.state.SelectedFolder
+		}
+		visibleEntries := VisibleSidebarFolders(acc.Folders, selFolderForAcc, func(name string) bool {
+			return a.state.IsFolderCollapsed(acc.ID, name)
+		})
+		for _, entry := range visibleEntries {
+			f := entry.Folder
+			snap.Folders = append(snap.Folders, sidebarFolderSnap{
+				Name:                     f.Name,
+				DisplayName:              f.DisplayName,
+				SpecialUse:               f.SpecialUse,
+				NoSelect:                 f.NoSelect,
+				DisplayParent:            f.DisplayParent,
+				DisplayDepth:             f.DisplayDepth,
+				FlattenedFromVirtualRoot: f.FlattenedFromVirtualRoot,
+				DuplicateDisplayName:     f.DuplicateDisplayName,
+				NeedsRecheck:             f.NeedsRecheck,
+				UnreadCount:              f.UnreadCount,
+				UnreadKnown:              f.UnreadKnown,
+				HasEmails:                len(f.Emails) > 0,
+				HasChildren:              entry.HasChildren,
+				Collapsed:                entry.Collapsed,
+				HasSelectedDescendant:    entry.HasSelectedDescendant,
+				SubtreeEndName:           entry.SubtreeEndName,
+			})
+		}
+		snap.ValidateAcc = &sample.Account{
+			ID:       acc.ID,
+			Provider: acc.Provider,
+			Folders:  valFolders,
+		}
+		snaps = append(snaps, snap)
+	}
+	return snaps, a.state.SelectedAccountID, a.state.SelectedFolder
+}
+
+func lastSiblingForSource(acc *sample.Account, srcName string) string {
+	if acc == nil {
+		return ""
+	}
+	parentKey := ""
+	found := false
+	for _, f := range acc.Folders {
+		if f != nil && f.Name == srcName {
+			parentKey = f.DisplayParent
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ""
+	}
+	last := ""
+	for _, f := range acc.Folders {
+		if f != nil && f.DisplayParent == parentKey {
+			last = f.Name
+		}
+	}
+	return last
+}
+
+func dropSpecsEqual(a, b *FolderDropSpec) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 	a.mu.Lock()
-	accounts := append([]*sample.Account(nil), a.state.Accounts...)
-	selAccID := a.state.SelectedAccountID
-	selFolder := a.state.SelectedFolder
+	accounts, selAccID, selFolder := a.snapshotSidebarLocked()
 	a.mu.Unlock()
 
-	ui.Column(c).Fill().Padding(4, 8, 10, 8).Gap(2).Children(func() {
-		ui.Row(c).Padding(4, 4, 4, 8).AlignItems(ui.Center).Children(func() {
+	if c.KeyDown(ui.KeyEscape) {
+		a.folderDragCanceled = true
+		a.folderDropPreview = nil
+	}
+	prevPreview := a.folderDropPreview
+	var nextPreview *FolderDropSpec
+	var pendingDrop *FolderDropSpec
+	anyDragging := false
+
+	ui.Column(c).Fill().Padding(4, 0, 10, 0).Gap(2).Children(func() {
+		ui.Row(c).Padding(4, 12, 4, 16).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "邮箱").FontSize(11.5).TextColor(p.TextMuted).Grow(1)
 			addBtn := ui.Row(c.Key("sb-add-acc")).
 				Width(22).Height(22).Radius(6).
@@ -248,21 +402,34 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 				}
 			})
 		} else {
-			ui.Scroll(c.Key("sidebar-scroll")).Grow(1).Children(func() {
+			scrollEl := ui.Scroll(c.Key("sidebar-scroll")).
+				TrackScroll(&a.sidebarScroll).
+				Padding(0, 8, 0, 8).
+				ScrollbarInsets(2, 1, 2, 0).
+				ScrollbarStyle(ui.ScrollbarStyle{
+					TrackWidth: 6,
+					ThumbWidth: 4,
+					Radius:     2,
+					Thumb:      p.TextSub.Alpha(0.28),
+					Hover:      p.TextSub.Alpha(0.48),
+					Active:     p.TextSub.Alpha(0.62),
+				}).
+				Grow(1)
+			scrollEl.Children(func() {
 				ui.Column(c).Gap(2).Children(func() {
-					for _, acc := range accounts {
-						accCopy := acc
-						isActiveAcc := selAccID == accCopy.ID
+					for i := range accounts {
+						accSnap := accounts[i]
+						isActiveAcc := selAccID == accSnap.ID
 						// High-contrast active pill sits on the collapsed account row OR on its active expanded folder (never both).
-						isAccountPill := isActiveAcc && !accCopy.Expanded
+						isAccountPill := isActiveAcc && !accSnap.Expanded
 						textCol := p.Text
 						mutedCol := p.TextMuted
-						row := ui.Row(c.Key("acc-"+accCopy.ID)).
-							Padding(6.5, 8).
+						row := ui.Row(c.Key("acc-"+accSnap.ID)).
+							Padding(3.5, 8, 3.5, 4).
 							Gap(5).
 							Radius(8).
 							AlignItems(ui.Center).
-							Tooltip(accCopy.Email).
+							Tooltip(accSnap.Email).
 							Cursor(ui.CursorPointer)
 						if isAccountPill {
 							row.Background(p.SidebarActiveBg)
@@ -275,14 +442,19 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 						var expandClicked bool
 						row.Children(func() {
 							chevIcon := svgChevronRight
-							if accCopy.Expanded {
+							if accSnap.Expanded {
 								chevIcon = svgChevronDown
 							}
-							chev := ui.Row(c.Key("exp-" + accCopy.ID)).
-								Width(14).Height(14).Radius(4).
+							// 仅放大箭头热区（22×22），不包裹服务商图标；点图标或邮箱名仍打开收件箱。
+							chev := ui.Row(c.Key("exp-" + accSnap.ID)).
+								Width(22).Height(22).Radius(6).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
 							if chev.Hovered() {
-								chev.Background(p.Hover)
+								if isAccountPill {
+									chev.Background(p.SidebarActiveText.Alpha(0.14))
+								} else {
+									chev.Background(p.Hover)
+								}
 							}
 							if chev.Clicked() {
 								expandClicked = true
@@ -291,14 +463,9 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								ui.Icon(c, chevIcon).FontSize(10.5).TextColor(mutedCol)
 							})
 
-							glyph, col := ProviderBadge(accCopy.Provider)
-							ui.Row(c).Width(16).Height(16).Radius(4.5).
-								Background(ui.RGB(col.R, col.G, col.B)).
-								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-								ui.Text(c, glyph).FontSize(9.5).Bold().TextColor(ui.RGB(255, 255, 255))
-							})
+							renderProviderIcon(c, accSnap.Provider, 16)
 
-							lbl := ui.Text(c, accCopy.Label()).
+							lbl := ui.Text(c, accSnap.Label).
 								FontSize(12).
 								TextColor(textCol).
 								SingleLine().
@@ -308,28 +475,33 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								lbl.Bold()
 							}
 
-							if !accCopy.Enabled {
+							if !accSnap.Enabled {
 								ui.Text(c, "已暂停").FontSize(10.5).TextColor(mutedCol).Shrink(0)
-							} else if inbox := accCopy.Inbox(); inbox != nil && !inbox.UnreadKnown {
+							} else if accSnap.HasInbox && !accSnap.InboxUnreadKnown {
 								ui.Text(c, "待同步").FontSize(10.5).TextColor(mutedCol).Shrink(0)
-							} else if accCopy.ConnError != "" {
+							} else if accSnap.ConnError != "" {
 								errCol := p.Danger
 								if isAccountPill {
 									errCol = p.SidebarActiveText
 								}
-								ui.Text(c, "延迟").FontSize(10.5).TextColor(errCol).Tooltip(accCopy.ConnError).Shrink(0)
-							} else if inbox := accCopy.Inbox(); inbox != nil && inbox.UnreadCount > 0 {
-								ui.Textf(c, "%d", inbox.UnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
+								ui.Text(c, "延迟").FontSize(10.5).TextColor(errCol).Tooltip(accSnap.ConnError).Shrink(0)
+							} else if accSnap.HasInbox && accSnap.InboxUnreadCount > 0 {
+								ui.Textf(c, "%d", accSnap.InboxUnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
 							}
 						})
 
 						if expandClicked {
 							a.mu.Lock()
-							accCopy.Expanded = !accCopy.Expanded
+							for _, item := range a.state.Accounts {
+								if item.ID == accSnap.ID {
+									item.Expanded = !item.Expanded
+									break
+								}
+							}
 							a.mu.Unlock()
 						} else if row.Clicked() {
 							a.mu.Lock()
-							changed := a.state.SelectAccount(accCopy.ID)
+							changed := a.state.SelectAccount(accSnap.ID)
 							if changed {
 								a.resetListScrollLocked()
 								a.cancelDwellLocked()
@@ -342,80 +514,287 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							}
 						}
 
-						if accCopy.Expanded {
-							for _, f := range accCopy.Folders {
-								fCopy := f
-								depth := strings.Count(fCopy.Name, "/")
-								indent := float32(24 + depth*12)
-								if fCopy.NoSelect {
-									ui.Row(c.Key("f-ns-"+accCopy.ID+"-"+fCopy.Name)).
-										Padding(4, 10, 3, indent).
-										AlignItems(ui.Center).
-										Children(func() {
-											ui.Text(c, fCopy.DisplayName).FontSize(11).TextColor(p.TextSub).SingleLine().MinWidth(0)
-										})
-									continue
-								}
-								isSelFolder := selAccID == accCopy.ID && selFolder == fCopy.Name
-								fRow := ui.Row(c.Key("f-"+accCopy.ID+"-"+fCopy.Name)).
-									Padding(6, 10, 6, indent).
-									Gap(8).
-									Radius(8).
-									AlignItems(ui.Center).
-									Cursor(ui.CursorPointer)
-								if isSelFolder {
-									fRow.Background(p.SidebarActiveBg)
-								} else if fRow.Hovered() {
-									fRow.Background(p.Hover)
-								}
-								if fRow.Clicked() {
-									a.mu.Lock()
-									changed := a.state.SelectFolder(accCopy.ID, fCopy.Name)
-									useSample := a.useSampleFallback
-									if changed {
-										a.resetListScrollLocked()
-										a.cancelDwellLocked()
-										a.cancelRemoteImageFetchLocked()
+						if accSnap.Expanded {
+							for j := range accSnap.Folders {
+								fSnap := accSnap.Folders[j]
+								indent := float32(24 + fSnap.DisplayDepth*12)
+								isInbox := store.IsInboxFolder(fSnap.Name, fSnap.NoSelect)
+
+								lineBeforeMatch := prevPreview != nil && prevPreview.AccountID == accSnap.ID && prevPreview.LineRowName == fSnap.Name && !prevPreview.LineAfter
+								lineAfterMatch := prevPreview != nil && prevPreview.AccountID == accSnap.ID && prevPreview.LineAfter &&
+									(prevPreview.LineRowName == fSnap.Name || (fSnap.Collapsed && prevPreview.LineRowName == fSnap.SubtreeEndName))
+
+								renderOverlayDropLines := func() {
+									// 使用绝对定位覆盖绘制插入线，不改变列表布局与指针命中区，避免边界闪烁。
+									if lineBeforeMatch {
+										ui.Box(c.Key("f-drop-before-" + accSnap.ID + "-" + fSnap.Name)).
+											Absolute().Top(0).Left(indent).Right(10).Height(2).Radius(1).Background(p.Accent)
 									}
-									dark := a.darkMode
-									a.mu.Unlock()
-									if changed {
-										a.clearReader(dark)
-									}
-									if changed && !useSample && accCopy.Enabled && len(fCopy.Emails) == 0 {
-										a.syncAccountManual(accCopy.ID, fCopy.Name)
+									if lineAfterMatch {
+										ui.Box(c.Key("f-drop-after-" + accSnap.ID + "-" + fSnap.Name)).
+											Absolute().Bottom(0).Left(indent).Right(10).Height(2).Radius(1).Background(p.Accent)
 									}
 								}
-								fRow.Children(func() {
-									icColor := p.TextMuted
-									lblColor := p.Text
-									badgeColor := p.TextMuted
-									if isSelFolder {
-										icColor = p.SidebarActiveText
-										lblColor = p.SidebarActiveText
-										badgeColor = p.SidebarActiveText
+
+								var fRow ui.Element
+								var folderToggleClicked bool
+								rowIndent := indent
+								if fSnap.HasChildren {
+									// 为放大的折叠箭头留出左侧空间，使图标/名称与同级无子项兄弟左对齐。
+									rowIndent = indent - 22
+									if rowIndent < 4 {
+										rowIndent = 4
 									}
-									ui.Icon(c, folderIcon(fCopy.Name, fCopy.DisplayName)).FontSize(13).TextColor(icColor).Shrink(0)
-									t := ui.Text(c, fCopy.DisplayName).FontSize(12).TextColor(lblColor).SingleLine().MinWidth(0).Grow(1)
-									if isSelFolder {
-										t.Bold()
-									}
-									if fCopy.Name == "INBOX" && accCopy.Enabled && fCopy.UnreadKnown && fCopy.UnreadCount > 0 {
-										b := ui.Textf(c, "%d", fCopy.UnreadCount).FontSize(11.5).TextColor(badgeColor).Shrink(0)
-										if isSelFolder {
-											b.Bold()
+								}
+								if fSnap.NoSelect {
+									fRow = ui.Row(c.Key("f-ns-"+accSnap.ID+"-"+fSnap.Name)).
+										Padding(3, 10, 3, rowIndent).
+										Gap(4).
+										Radius(6).
+										AlignItems(ui.Center)
+									if fSnap.HasChildren {
+										fRow.Cursor(ui.CursorPointer)
+										if fRow.Hovered() {
+											fRow.Background(p.Hover)
 										}
 									}
-								})
+									if fSnap.DuplicateDisplayName || fSnap.FlattenedFromVirtualRoot || fSnap.DisplayName != fSnap.Name {
+										fRow.Tooltip(fSnap.Name)
+									}
+									fRow.Children(func() {
+										if fSnap.HasChildren {
+											chevIcon := svgChevronDown
+											if fSnap.Collapsed {
+												chevIcon = svgChevronRight
+											}
+											chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
+												Width(18).Height(18).Radius(5).
+												AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+											if chev.Clicked() {
+												folderToggleClicked = true
+											}
+											chev.Children(func() {
+												ui.Icon(c, chevIcon).FontSize(9.5).TextColor(p.TextSub)
+											})
+										}
+										nsColor := p.TextSub
+										if fSnap.HasSelectedDescendant {
+											nsColor = p.Text
+										}
+										nsText := ui.Text(c, fSnap.DisplayName).FontSize(11).TextColor(nsColor).SingleLine().MinWidth(0).Grow(1)
+										if fSnap.HasSelectedDescendant {
+											nsText.Bold()
+											ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
+										}
+										renderOverlayDropLines()
+									})
+									if fSnap.HasChildren && (folderToggleClicked || fRow.Clicked()) {
+										a.mu.Lock()
+										a.state.ToggleFolderCollapsed(accSnap.ID, fSnap.Name)
+										a.mu.Unlock()
+									}
+								} else {
+									isSelFolder := selAccID == accSnap.ID && selFolder == fSnap.Name
+									fPadTop, fGap := float32(6), float32(8)
+									if fSnap.HasChildren {
+										fPadTop = 4
+										fGap = 5
+									}
+									fRow = ui.Row(c.Key("f-"+accSnap.ID+"-"+fSnap.Name)).
+										Padding(fPadTop, 10, fPadTop, rowIndent).
+										Gap(fGap).
+										Radius(8).
+										AlignItems(ui.Center).
+										Cursor(ui.CursorPointer)
+									if fSnap.DuplicateDisplayName || fSnap.FlattenedFromVirtualRoot || fSnap.DisplayName != fSnap.Name {
+										fRow.Tooltip(fSnap.Name)
+									}
+									if isSelFolder {
+										fRow.Background(p.SidebarActiveBg)
+									} else if fRow.Hovered() {
+										fRow.Background(p.Hover)
+									}
+									fRow.Children(func() {
+										icColor := p.TextMuted
+										lblColor := p.Text
+										badgeColor := p.TextMuted
+										if isSelFolder {
+											icColor = p.SidebarActiveText
+											lblColor = p.SidebarActiveText
+											badgeColor = p.SidebarActiveText
+										}
+										if fSnap.HasChildren {
+											chevIcon := svgChevronDown
+											if fSnap.Collapsed {
+												chevIcon = svgChevronRight
+											}
+											// 仅放大箭头热区（20×20），不包裹文件夹图标。
+											chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
+												Width(20).Height(20).Radius(5).
+												AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+											if chev.Hovered() {
+												if isSelFolder {
+													chev.Background(p.SidebarActiveText.Alpha(0.14))
+												} else {
+													chev.Background(p.Hover)
+												}
+											}
+											if chev.Clicked() {
+												folderToggleClicked = true
+											}
+											chev.Children(func() {
+												ui.Icon(c, chevIcon).FontSize(9.5).TextColor(icColor)
+											})
+										}
+										ui.Icon(c, folderIcon(fSnap.Name, fSnap.SpecialUse, fSnap.NoSelect)).FontSize(13).TextColor(icColor).Shrink(0)
+										t := ui.Text(c, fSnap.DisplayName).FontSize(12).TextColor(lblColor).SingleLine().MinWidth(0).Grow(1)
+										if isSelFolder || fSnap.HasSelectedDescendant {
+											t.Bold()
+										}
+										if !isSelFolder && fSnap.HasSelectedDescendant {
+											ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
+										}
+										if isInbox && accSnap.Enabled && fSnap.UnreadKnown && fSnap.UnreadCount > 0 {
+											b := ui.Textf(c, "%d", fSnap.UnreadCount).FontSize(11.5).TextColor(badgeColor).Shrink(0)
+											if isSelFolder {
+												b.Bold()
+											}
+										}
+										renderOverlayDropLines()
+									})
+									if folderToggleClicked {
+										a.mu.Lock()
+										a.state.ToggleFolderCollapsed(accSnap.ID, fSnap.Name)
+										a.mu.Unlock()
+									} else if fRow.Clicked() {
+										a.mu.Lock()
+										changed := a.state.SelectFolder(accSnap.ID, fSnap.Name)
+										useSample := a.useSampleFallback
+										if changed {
+											a.resetListScrollLocked()
+											a.cancelDwellLocked()
+											a.cancelRemoteImageFetchLocked()
+										}
+										dark := a.darkMode
+										a.mu.Unlock()
+										if changed {
+											a.clearReader(dark)
+										}
+										if !useSample && accSnap.Enabled && ((changed && !fSnap.HasEmails) || fSnap.NeedsRecheck) {
+											a.syncAccountManual(accSnap.ID, fSnap.Name)
+										}
+									}
+								}
+
+								// 绑定拖拽源（收件箱固定首位不可拖动，普通 NoSelect 父节点可整树拖动）。
+								if !isInbox {
+									fRow.Drag(folderDragPayload{AccountID: accSnap.ID, FolderName: fSnap.Name})
+									if fRow.Dragging() {
+										anyDragging = true
+									}
+								}
+
+								// 预览与释放共用同一校验器，支持行上半区(insertBefore)与下半区(insertAfter)；收件箱仅接受 insertAfter。
+								rowInsertAfter := func() bool {
+									if isInbox {
+										return true
+									}
+									_, py, over := fRow.PointerPosition()
+									h := fRow.Bounds().H
+									if over && h > 0 && py < h/2 {
+										return false
+									}
+									return true
+								}
+								if payload, ok := ui.DragOver[folderDragPayload](fRow); ok {
+									anyDragging = true
+									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
+										if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, fSnap.Name, rowInsertAfter()); valid {
+											specCopy := spec
+											nextPreview = &specCopy
+										}
+									}
+								}
+								if payload, ok := ui.Drop[folderDragPayload](fRow); ok {
+									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
+										if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, fSnap.Name, rowInsertAfter()); valid {
+											specCopy := spec
+											pendingDrop = &specCopy
+										}
+									}
+								}
+							}
+
+							// 账户文件夹列表末尾的隐形拖放区，方便将目录直接拖至当前同级最末位。
+							if len(accSnap.Folders) > 1 {
+								tailZone := ui.Row(c.Key("f-tail-" + accSnap.ID)).Height(10)
+								if payload, ok := ui.DragOver[folderDragPayload](tailZone); ok {
+									anyDragging = true
+									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
+										if lastName := lastSiblingForSource(accSnap.ValidateAcc, payload.FolderName); lastName != "" {
+											if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, lastName, true); valid {
+												specCopy := spec
+												nextPreview = &specCopy
+											}
+										}
+									}
+								}
+								if payload, ok := ui.Drop[folderDragPayload](tailZone); ok {
+									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
+										if lastName := lastSiblingForSource(accSnap.ValidateAcc, payload.FolderName); lastName != "" {
+											if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, lastName, true); valid {
+												specCopy := spec
+												pendingDrop = &specCopy
+											}
+										}
+									}
+								}
 							}
 						}
 					}
 				})
 			})
+
+			// 拖拽接近侧栏上下边缘时平滑自动滚动长列表。
+			if anyDragging && !a.folderDragCanceled {
+				_, py, over := scrollEl.PointerPosition()
+				b := scrollEl.Bounds()
+				if over && b.H > 60 {
+					const edgeZone float32 = 24
+					const scrollStep float32 = 8
+					if py < edgeZone && a.sidebarScroll.Y > 0 {
+						a.sidebarScroll.Y -= scrollStep
+						if a.sidebarScroll.Y < 0 {
+							a.sidebarScroll.Y = 0
+						}
+						c.AnimationFrame()
+					} else if py > b.H-edgeZone && a.sidebarScroll.Y < a.sidebarScroll.MaxY {
+						a.sidebarScroll.Y += scrollStep
+						if a.sidebarScroll.Y > a.sidebarScroll.MaxY {
+							a.sidebarScroll.Y = a.sidebarScroll.MaxY
+						}
+						c.AnimationFrame()
+					}
+				}
+			}
 		}
 
 		// Sidebar ends cleanly without bottom Settings button (Settings is accessible via Mailo menu & ⌘,).
 	})
+
+	if !anyDragging {
+		a.folderDragCanceled = false
+		nextPreview = nil
+	}
+	if !dropSpecsEqual(a.folderDropPreview, nextPreview) {
+		a.folderDropPreview = nextPreview
+		c.Invalidate()
+	}
+	// 遍历完整个侧栏后再执行重排与落库。
+	if pendingDrop != nil && !a.folderDragCanceled {
+		a.folderDropPreview = nil
+		a.reorderFolder(pendingDrop.AccountID, pendingDrop.SourceName, pendingDrop.TargetName, pendingDrop.InsertAfter)
+	}
 }
 
 func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
@@ -426,7 +805,7 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	unreadOnly := a.state.UnreadOnly
 	useSample := a.useSampleFallback
 	dataGen := a.listDataGen
-	needDBSearch := !useSample && a.db != nil && acc != nil && folder != nil && query != ""
+	needDBSearch := !useSample && a.db != nil && acc != nil && folder != nil && !folder.NeedsRecheck && query != ""
 	var searchKey string
 	var emails []*sample.Email
 	if needDBSearch {
@@ -456,8 +835,13 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 			}
 		}
 		a.mu.Lock()
-		a.searchCacheKey = searchKey
-		a.searchCacheData = emails
+		curF := a.state.CurrentFolder()
+		if a.listDataGen == dataGen && curF != nil && !curF.NeedsRecheck && a.state.SelectedAccountID == acc.ID && curF.Name == folder.Name {
+			a.searchCacheKey = searchKey
+			a.searchCacheData = emails
+		} else {
+			emails = a.state.VisibleEmails()
+		}
 		a.listSelected = a.state.SelectedIndex(emails)
 		a.mu.Unlock()
 	}
@@ -684,6 +1068,8 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 			curMaxY := a.listScroll.MaxY
 
 			a.mu.Lock()
+			a.listScrollSnapshotY = curY
+			a.listScrollSnapshotMaxY = curMaxY
 			if a.olderWaitScrollGrow && a.olderLoadingKey == "" {
 				// Release the post-load latch only after layout reflects the newly appended rows
 				// (MaxY grew) or the user explicitly scrolled back up away from the bottom.

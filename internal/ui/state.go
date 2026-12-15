@@ -24,6 +24,9 @@ type State struct {
 	// Layout preferences (persisted in prefs.json).
 	Prefs store.LayoutPrefs
 
+	// 侧栏嵌套父文件夹的展开状态（默认折叠；key: accountID + "\x00" + folderName）。
+	ExpandedFolders map[string]bool
+
 	// Pending new emails held off the top while the user is scrolled down in history.
 	PendingNew []*sample.Email
 
@@ -59,8 +62,8 @@ func NewPrototypeState(prefs store.LayoutPrefs) *State {
 	}
 	if len(accounts) > 0 {
 		s.SelectedAccountID = accounts[0].ID
-		if inbox := accounts[0].Inbox(); inbox != nil {
-			s.SelectedFolder = inbox.Name
+		if f := accounts[0].FirstSelectableFolder(); f != nil {
+			s.SelectedFolder = f.Name
 		}
 	}
 	return s
@@ -83,17 +86,17 @@ func (s *State) CurrentFolder() *sample.Folder {
 		return nil
 	}
 	for _, f := range acc.Folders {
-		if f.Name == s.SelectedFolder {
+		if f != nil && !f.NoSelect && f.Name == s.SelectedFolder {
 			return f
 		}
 	}
-	return acc.Inbox()
+	return acc.FirstSelectableFolder()
 }
 
 // VisibleEmails returns emails in the current folder filtered by SearchQuery and UnreadOnly.
 func (s *State) VisibleEmails() []*sample.Email {
 	f := s.CurrentFolder()
-	if f == nil {
+	if f == nil || f.NeedsRecheck {
 		return nil
 	}
 	q := strings.TrimSpace(strings.ToLower(s.SearchQuery))
@@ -161,8 +164,8 @@ func (s *State) SelectAccount(accountID string) bool {
 	for _, a := range s.Accounts {
 		if a.ID == accountID {
 			folder := ""
-			if inbox := a.Inbox(); inbox != nil {
-				folder = inbox.Name
+			if f := a.FirstSelectableFolder(); f != nil {
+				folder = f.Name
 			}
 			if s.SelectedAccountID == accountID && s.SelectedFolder == folder {
 				return false
@@ -424,8 +427,8 @@ func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.Me
 	return removed
 }
 
-// FlushPendingNew inserts all buffered pending emails at the top of the current folder
-// and clears the pending banner.
+// FlushPendingNew inserts all buffered pending emails at the top of the current folder,
+// deduplicating by full MessageKey, and clears the pending banner.
 func (s *State) FlushPendingNew() int {
 	if len(s.PendingNew) == 0 {
 		return 0
@@ -435,10 +438,96 @@ func (s *State) FlushPendingNew() int {
 		s.PendingNew = nil
 		return 0
 	}
-	n := len(s.PendingNew)
-	f.Emails = append(s.PendingNew, f.Emails...)
+	existing := make(map[string]bool, len(f.Emails))
+	for _, m := range f.Emails {
+		if m != nil {
+			existing[m.Key.String()] = true
+		}
+	}
+	unique := make([]*sample.Email, 0, len(s.PendingNew))
+	seen := make(map[string]bool, len(s.PendingNew))
+	for _, m := range s.PendingNew {
+		if m == nil {
+			continue
+		}
+		if m.Key.AccountID != s.SelectedAccountID || m.Key.FolderName != f.Name {
+			continue
+		}
+		if f.UIDValidity > 0 && m.Key.UIDValidity != f.UIDValidity {
+			continue
+		}
+		k := m.Key.String()
+		if existing[k] || seen[k] {
+			continue
+		}
+		seen[k] = true
+		unique = append(unique, m)
+	}
 	s.PendingNew = nil
-	return n
+	if len(unique) == 0 {
+		return 0
+	}
+	f.Emails = append(unique, f.Emails...)
+	return len(unique)
+}
+
+// ReconcilePendingNewForFolder reconciles buffered PendingNew arrivals against the authoritative
+// DB snapshot dbEmails and folderUIDValidity during a full cache reload:
+//   - When NOT browsing history (at top), clears PendingNew and returns dbEmails directly.
+//   - When browsing history (scrolled down), drops PendingNew entries that no longer exist in DB
+//     (preventing deleted-mail resurrection on FlushPendingNew) or belong to a different folder /
+//     UIDVALIDITY generation, refreshes surviving PendingNew entries from dbEmails, and excludes
+//     those surviving PendingNew keys from the returned visible slice so the list never jumps.
+func (s *State) ReconcilePendingNewForFolder(accountID, folderName string, folderUIDValidity uint32, dbEmails []*sample.Email, browsingHistory bool) []*sample.Email {
+	if len(s.PendingNew) == 0 || s.SelectedAccountID != accountID || s.SelectedFolder != folderName {
+		return dbEmails
+	}
+	if !browsingHistory {
+		s.PendingNew = nil
+		return dbEmails
+	}
+	dbByKey := make(map[string]*sample.Email, len(dbEmails))
+	for _, m := range dbEmails {
+		if m != nil {
+			dbByKey[m.Key.String()] = m
+		}
+	}
+	kept := make([]*sample.Email, 0, len(s.PendingNew))
+	pendingKeys := make(map[string]bool, len(s.PendingNew))
+	for _, m := range s.PendingNew {
+		if m == nil {
+			continue
+		}
+		if m.Key.AccountID != accountID || m.Key.FolderName != folderName {
+			continue
+		}
+		if folderUIDValidity > 0 && m.Key.UIDValidity != folderUIDValidity {
+			continue
+		}
+		k := m.Key.String()
+		if pendingKeys[k] {
+			continue
+		}
+		// 权威库中已不存在的条目（已被删除/移走或目录处于待核验隔离态）必须剔除，防止回顶时复活。
+		latest, existsInDB := dbByKey[k]
+		if !existsInDB {
+			continue
+		}
+		pendingKeys[k] = true
+		kept = append(kept, latest)
+	}
+	s.PendingNew = kept
+	if len(pendingKeys) == 0 {
+		return dbEmails
+	}
+	visible := make([]*sample.Email, 0, len(dbEmails))
+	for _, m := range dbEmails {
+		if m != nil && pendingKeys[m.Key.String()] {
+			continue
+		}
+		visible = append(visible, m)
+	}
+	return visible
 }
 
 // SimulateIncomingFive adds 5 fresh unread emails to the current folder (for Milestone 1 testing).

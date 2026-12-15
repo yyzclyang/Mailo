@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"strings"
 	"time"
 
 	"mailo/internal/webview"
@@ -54,13 +55,20 @@ type Email struct {
 
 // Folder represents a mailbox folder under an account.
 type Folder struct {
-	Name        string
-	DisplayName string
-	NoSelect    bool
-	UnreadCount int
-	UnreadKnown bool
-	HasMore     bool
-	Emails      []*Email
+	Name                     string
+	DisplayName              string
+	SpecialUse               string
+	UIDValidity              uint32
+	NoSelect                 bool
+	DisplayParent            string
+	DisplayDepth             int
+	FlattenedFromVirtualRoot bool
+	DuplicateDisplayName     bool
+	NeedsRecheck             bool
+	UnreadCount              int
+	UnreadKnown              bool
+	HasMore                  bool
+	Emails                   []*Email
 }
 
 // Account represents a mail account in the sidebar.
@@ -84,11 +92,27 @@ func (a *Account) Label() string {
 	return a.Email
 }
 
+// Inbox locates the account's selectable INBOX by identity rather than assuming Folders[0].
 func (a *Account) Inbox() *Folder {
-	if len(a.Folders) == 0 {
-		return nil
+	for _, f := range a.Folders {
+		if f != nil && !f.NoSelect && strings.EqualFold(f.Name, "INBOX") {
+			return f
+		}
 	}
-	return a.Folders[0]
+	return nil
+}
+
+// FirstSelectableFolder returns the selectable INBOX if present, otherwise the first selectable folder.
+func (a *Account) FirstSelectableFolder() *Folder {
+	if inbox := a.Inbox(); inbox != nil {
+		return inbox
+	}
+	for _, f := range a.Folders {
+		if f != nil && !f.NoSelect {
+			return f
+		}
+	}
+	return nil
 }
 
 // BuildSampleAccounts creates two realistic sample accounts with 50+ emails
@@ -282,8 +306,8 @@ func BuildSampleAccounts() []*Account {
 			Expanded:    true,
 			Folders: []*Folder{
 				{Name: "INBOX", DisplayName: "收件箱", UnreadCount: countUnread(gmailInbox), UnreadKnown: true, Emails: gmailInbox},
-				{Name: "Sent", DisplayName: "已发送", UnreadCount: 0, UnreadKnown: true, Emails: gmailSent},
-				{Name: "Spam", DisplayName: "垃圾邮件", UnreadCount: 0, UnreadKnown: true, Emails: nil},
+				{Name: "Sent", DisplayName: "已发送", SpecialUse: "sent", UnreadCount: 0, UnreadKnown: true, Emails: gmailSent},
+				{Name: "Spam", DisplayName: "垃圾邮件", SpecialUse: "junk", UnreadCount: 0, UnreadKnown: true, Emails: nil},
 			},
 		},
 		{
@@ -296,7 +320,7 @@ func BuildSampleAccounts() []*Account {
 			Expanded:    false,
 			Folders: []*Folder{
 				{Name: "INBOX", DisplayName: "收件箱", UnreadCount: countUnread(qqInbox), UnreadKnown: true, Emails: qqInbox},
-				{Name: "Sent", DisplayName: "已发送", UnreadCount: 0, UnreadKnown: true, Emails: nil},
+				{Name: "Sent", DisplayName: "已发送", SpecialUse: "sent", UnreadCount: 0, UnreadKnown: true, Emails: nil},
 			},
 		},
 	}

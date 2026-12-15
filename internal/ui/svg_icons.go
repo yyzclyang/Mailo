@@ -1,6 +1,10 @@
 package ui
 
-import "github.com/egoist/mygo/ui"
+import (
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+)
 
 // Crisp 1.5px stroke monochrome SVG icons (Lucide-style geometry) that automatically
 // inherit ui.Icon(c, svg).TextColor(...) and FontSize(...) in MyGo.
@@ -13,6 +17,9 @@ var (
 	svgNetwork      = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`)
 	svgCache        = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/><path d="M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>`)
 	svgInbox        = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`)
+	svgStar         = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`)
+	svgImportant    = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`)
+	svgAllMail      = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg>`)
 	svgSent         = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`)
 	svgDrafts       = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`)
 	svgTrash        = mustSVG(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`)
@@ -43,20 +50,29 @@ func mustSVG(raw string) *ui.SVG {
 	return s
 }
 
-func folderIcon(name, display string) *ui.SVG {
-	switch {
-	case name == "INBOX" || display == "收件箱":
+// folderIcon matches icons strictly by selectable INBOX identity or normalized SpecialUse role,
+// avoiding misclassifying custom nested folders like "项目/已发送".
+func folderIcon(name, specialUse string, noSelect bool) *ui.SVG {
+	if !noSelect && strings.EqualFold(name, "INBOX") {
 		return svgInbox
-	case display == "已发送" || name == "Sent" || name == "Sent Messages":
+	}
+	switch strings.ToLower(specialUse) {
+	case "flagged":
+		return svgStar
+	case "important":
+		return svgImportant
+	case "sent":
 		return svgSent
-	case display == "草稿箱" || name == "Drafts":
+	case "drafts":
 		return svgDrafts
-	case display == "垃圾邮件" || name == "Spam" || name == "Junk":
-		return svgSpam
-	case display == "已删除" || name == "Trash":
-		return svgTrash
-	case display == "归档" || name == "Archive":
+	case "all":
+		return svgAllMail
+	case "archive":
 		return svgArchive
+	case "junk":
+		return svgSpam
+	case "trash":
+		return svgTrash
 	default:
 		return svgFolder
 	}

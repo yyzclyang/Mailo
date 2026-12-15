@@ -21,11 +21,30 @@ import (
 	"mailo/internal/webview"
 )
 
+type readerActionKind int
+
+const (
+	readerActionNone readerActionKind = iota
+	readerActionClear
+	readerActionShow
+)
+
+type pendingReaderAction struct {
+	kind          readerActionKind
+	gen           uint64
+	key           sample.MessageKey
+	rawHTML       string
+	inlines       map[string]webview.Resource
+	remotes       map[string]webview.Resource
+	updateRemote  bool
+	updateBlocked bool
+	updateSnippet bool
+}
+
 // PrototypeApp manages the Mailo native window, menu bar tray, application menu,
 // isolated WebView reader, settings, sync engine, and layout persistence.
 type PrototypeApp struct {
 	mu                sync.Mutex
-	readerMu          sync.Mutex // serializes WebView Clear/Show; always acquire BEFORE mu
 	state             *State
 	prefsStore        *store.PrefsStore
 	db                *store.DB
@@ -64,12 +83,44 @@ type PrototypeApp struct {
 	autoCompact  bool
 
 	// List & scroll handles.
-	listState      ui.ListState
-	listScroll     ui.ScrollState
-	listSelected   int
-	plainScroll    ui.ScrollState
-	searchHandle   ui.Handle
-	addEmailHandle ui.Handle
+	sidebarScroll          ui.ScrollState
+	listState              ui.ListState
+	listScroll             ui.ScrollState
+	listScrollSnapshotY    float32
+	listScrollSnapshotMaxY float32
+	listSelected           int
+	plainScroll            ui.ScrollState
+	searchHandle           ui.Handle
+	addEmailHandle         ui.Handle
+
+	// 侧栏文件夹拖拽状态与顺序落库代次控制（防旧快照覆盖、退出死锁与并发乱序落库）。
+	folderDragCanceled      bool
+	folderDropPreview       *FolderDropSpec
+	folderOrderGen          map[string]uint64
+	folderOrderPersistedGen map[string]uint64
+	folderOrderInFlight     map[string]int
+	folderReloadPending     map[string]bool
+	manualFolderSyncing     map[string]bool
+	pendingListScrollReset  bool
+	folderOrderMu           sync.Mutex
+	folderOrderQueue        []folderOrderSaveJob
+	folderOrderSaving       bool
+	folderOrderIdle         chan struct{}
+	folderReloadWG          sync.WaitGroup
+	saveFolderOrderFn       func(accountID, parentKey string, orderedNames []string) error
+	onAfterLoadFoldersDB    func(accountID string)
+	onAfterHistoryDB        func(accountID string)
+	onAccountReloadStart    func(accountID string)
+	trayRefreshCh           chan struct{}
+
+	// 同账户缓存回读串行合批控制（防并发双读旧快照覆盖新快照，并消除固定重试上限丢弃）。
+	accountLoadActive map[string]bool
+	accountLoadDirty  map[string]bool
+	accountLoadDone   map[string]chan struct{}
+
+	// 所有 WebView Clear/Show 统一收口到主线程执行，后台协程仅登记待执行动作并触发 Invalidate，杜绝与 MyGo 主线程互等死锁。
+	pendingReaderAction *pendingReaderAction
+	onFlushReaderAction func(pendingReaderAction)
 
 	// Cached SQLite FTS search results (queried outside a.mu so UI frames never block on disk I/O).
 	listDataGen     uint64
@@ -94,17 +145,25 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 	prefs, _ := prefsStore.Load()
 	st := NewPrototypeState(prefs)
 	app := &PrototypeApp{
-		state:             st,
-		prefsStore:        prefsStore,
-		db:                db,
-		secrets:           secrets,
-		dialer:            dialer,
-		useSampleFallback: true,
-		settings:          newSettingsUIState(),
-		sidebarWidth:      float32(prefs.SidebarWidth),
-		listWidth:         float32(prefs.ListWidth),
-		listSelected:      -1,
-		windowActive:      true,
+		state:                   st,
+		prefsStore:              prefsStore,
+		db:                      db,
+		secrets:                 secrets,
+		dialer:                  dialer,
+		useSampleFallback:       true,
+		settings:                newSettingsUIState(),
+		sidebarWidth:            float32(prefs.SidebarWidth),
+		listWidth:               float32(prefs.ListWidth),
+		listSelected:            -1,
+		windowActive:            true,
+		folderOrderGen:          make(map[string]uint64),
+		folderOrderPersistedGen: make(map[string]uint64),
+		folderOrderInFlight:     make(map[string]int),
+		folderReloadPending:     make(map[string]bool),
+		manualFolderSyncing:     make(map[string]bool),
+		accountLoadActive:       make(map[string]bool),
+		accountLoadDirty:        make(map[string]bool),
+		accountLoadDone:         make(map[string]chan struct{}),
 	}
 	if db != nil {
 		// Production mode (Milestone 5): remove sample accounts; empty DB shows clean onboarding state.
@@ -151,6 +210,7 @@ func (a *PrototypeApp) Setup() error {
 			a.scheduler.FlushBeforeQuit(2 * time.Second)
 			a.scheduler.Stop()
 		}
+		a.waitFolderOrderSaves()
 		a.savePrefs()
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -414,16 +474,65 @@ func (a *PrototypeApp) setupTray() {
 		return
 	}
 	a.tray = tray
+	if a.trayRefreshCh == nil {
+		ch := make(chan struct{}, 1)
+		a.trayRefreshCh = ch
+		go a.runTrayRefreshLoop(ch)
+	}
 	a.refreshTray()
 }
 
+type trayAccountSnap struct {
+	ID          string
+	Label       string
+	Enabled     bool
+	InboxUnread int
+}
+
+// refreshTray schedules a non-blocking menu bar update so background workers and
+// folder-order persistence never block on MyGo's synchronous main-thread dispatch (preventing quit deadlocks).
 func (a *PrototypeApp) refreshTray() {
+	if a.tray == nil || a.trayRefreshCh == nil {
+		return
+	}
+	select {
+	case a.trayRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+func (a *PrototypeApp) runTrayRefreshLoop(ch <-chan struct{}) {
+	for range ch {
+		a.applyTrayRefresh()
+	}
+}
+
+func (a *PrototypeApp) applyTrayRefresh() {
 	if a.tray == nil {
 		return
 	}
 	a.mu.Lock()
+	if a.quitting {
+		a.mu.Unlock()
+		return
+	}
 	total := a.state.MenuBarUnreadTotal()
-	accounts := append([]*sample.Account(nil), a.state.Accounts...)
+	accSnaps := make([]trayAccountSnap, 0, len(a.state.Accounts))
+	for _, acc := range a.state.Accounts {
+		if acc == nil {
+			continue
+		}
+		unread := 0
+		if inbox := acc.Inbox(); inbox != nil {
+			unread = inbox.UnreadCount
+		}
+		accSnaps = append(accSnaps, trayAccountSnap{
+			ID:          acc.ID,
+			Label:       acc.Label(),
+			Enabled:     acc.Enabled,
+			InboxUnread: unread,
+		})
+	}
 	a.mu.Unlock()
 
 	if total > 0 {
@@ -442,13 +551,13 @@ func (a *PrototypeApp) refreshTray() {
 		mygo.Separator(),
 	}
 
-	for _, acc := range accounts {
+	for _, acc := range accSnaps {
 		accID := acc.ID
-		label := acc.Label()
+		label := acc.Label
 		if !acc.Enabled {
 			label = fmt.Sprintf("%s（已暂停）", label)
-		} else if inbox := acc.Inbox(); inbox != nil && inbox.UnreadCount > 0 {
-			label = fmt.Sprintf("%s  (%d)", label, inbox.UnreadCount)
+		} else if acc.InboxUnread > 0 {
+			label = fmt.Sprintf("%s  (%d)", label, acc.InboxUnread)
 		}
 		items = append(items, &mygo.MenuItem{
 			Label: label,
@@ -533,6 +642,8 @@ func (a *PrototypeApp) resetListScrollLocked() {
 	a.listSelected = -1
 	a.listScroll.Y = 0
 	a.listScroll.MaxY = 0
+	a.listScrollSnapshotY = 0
+	a.listScrollSnapshotMaxY = 0
 	a.olderErrorKey = ""
 	a.olderErrorMsg = ""
 	a.olderWaitScrollGrow = false
@@ -798,7 +909,6 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 	gen := a.state.BeginSelectEmail(m)
 	acc := a.state.CurrentAccount()
 	dark := a.darkMode
-	lightPaper := a.state.LightPaperBg
 	useSample := a.useSampleFallback
 	a.mu.Unlock()
 
@@ -827,7 +937,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		return
 	}
 
-	loadFn := func() {
+	loadFn := func(onUIThread bool) {
 		if m.SimulatedDelayMs > 0 && !m.BodyCached {
 			time.Sleep(time.Duration(m.SimulatedDelayMs) * time.Millisecond)
 		}
@@ -845,6 +955,15 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		if useHTML {
 			a.state.BodyHTML = m.HTML
 			a.state.BodyInlines = m.InlineResources
+			a.queueReaderShowLocked(pendingReaderAction{
+				kind:          readerActionShow,
+				gen:           gen,
+				key:           m.Key,
+				rawHTML:       m.HTML,
+				inlines:       m.InlineResources,
+				updateRemote:  true,
+				updateSnippet: true,
+			})
 		} else {
 			a.state.BodyPlainText = m.PlainText
 		}
@@ -852,22 +971,8 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		enabled := acc != nil && acc.Enabled
 		a.mu.Unlock()
 
-		if useHTML {
-			if res, shown := a.showHTMLIfCurrent(gen, m.Key, webview.RenderInput{
-				RawHTML:         m.HTML,
-				InlineResources: m.InlineResources,
-				DarkMode:        dark,
-				LightBackground: lightPaper,
-			}); shown {
-				a.mu.Lock()
-				if a.state.CanCommitBody(gen, m.Key) {
-					a.state.BodyBlockedRemote = res.BlockedRemoteCount
-					if m.Snippet == "" && res.PlainText != "" {
-						m.Snippet = truncateRunes(res.PlainText, 64)
-					}
-				}
-				a.mu.Unlock()
-			}
+		if useHTML && onUIThread {
+			a.flushPendingReaderOnUI()
 		}
 
 		// Start 500ms dwell timer only for enabled accounts while window is foreground active.
@@ -896,9 +1001,9 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 	}
 
 	if m.SimulatedDelayMs > 0 && !m.BodyCached {
-		go loadFn()
+		go loadFn(false)
 	} else {
-		loadFn()
+		loadFn(true)
 	}
 }
 
@@ -945,34 +1050,104 @@ func (a *PrototypeApp) saveAttachment(att sample.Attachment) {
 	}()
 }
 
-func (a *PrototypeApp) clearReader(dark bool) {
+// queueReaderClearLocked schedules a generation-guarded WebView clear to run on the UI thread.
+func (a *PrototypeApp) queueReaderClearLocked(gen uint64) {
+	a.pendingReaderAction = &pendingReaderAction{
+		kind: readerActionClear,
+		gen:  gen,
+	}
+}
+
+// queueReaderShowLocked schedules a generation-guarded WebView HTML render to run on the UI thread.
+func (a *PrototypeApp) queueReaderShowLocked(act pendingReaderAction) {
+	actCopy := act
+	a.pendingReaderAction = &actCopy
+}
+
+// flushPendingReaderOnUI executes any queued background WebView Clear/Show strictly on the UI thread,
+// re-verifying BodyLoadGen / CanCommitBody so stale background actions never clobber newer selections.
+// Returns true if an HTML render was executed (so view() can avoid redundant theme re-renders).
+func (a *PrototypeApp) flushPendingReaderOnUI() bool {
+	a.mu.Lock()
+	if a.quitting || a.pendingReaderAction == nil {
+		a.pendingReaderAction = nil
+		a.mu.Unlock()
+		return false
+	}
+	act := *a.pendingReaderAction
+	a.pendingReaderAction = nil
+	dark := a.darkMode
+	lightPaper := a.state.LightPaperBg
+	var valid bool
+	switch act.kind {
+	case readerActionClear:
+		valid = a.state.BodyLoadGen == act.gen
+	case readerActionShow:
+		valid = a.state.CanCommitBody(act.gen, act.key)
+	}
+	hook := a.onFlushReaderAction
+	a.mu.Unlock()
+
+	if !valid {
+		return false
+	}
+	if hook != nil {
+		hook(act)
+	}
 	if a.reader == nil {
+		return false
+	}
+	switch act.kind {
+	case readerActionClear:
+		a.reader.Clear(dark)
+		return false
+	case readerActionShow:
+		res := a.reader.Show(webview.RenderInput{
+			RawHTML:         act.rawHTML,
+			InlineResources: act.inlines,
+			RemoteResources: act.remotes,
+			DarkMode:        dark,
+			LightBackground: lightPaper,
+		})
+		a.mu.Lock()
+		if a.state.CanCommitBody(act.gen, act.key) {
+			if act.updateRemote {
+				a.state.BodyBlockedRemote = res.BlockedRemoteCount
+				a.state.BodyRemoteURLs = res.RemoteImageURLs
+			} else if act.updateBlocked {
+				a.state.BodyBlockedRemote = res.BlockedRemoteCount
+			}
+			if act.updateSnippet {
+				if m := a.state.SelectedEmail(); m != nil && m.Key == act.key && m.Snippet == "" && res.PlainText != "" {
+					m.Snippet = truncateRunes(res.PlainText, 64)
+				}
+			}
+		}
+		a.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+// clearReader clears the WebView immediately; MUST only be called from the UI/main thread.
+func (a *PrototypeApp) clearReader(dark bool) {
+	a.mu.Lock()
+	quitting := a.quitting
+	a.pendingReaderAction = nil
+	a.mu.Unlock()
+	if quitting || a.reader == nil {
 		return
 	}
-	a.readerMu.Lock()
-	defer a.readerMu.Unlock()
 	a.reader.Clear(dark)
 }
 
-// showHTMLIfCurrent serializes WebView updates with readerMu and re-verifies generation/selection
-// right before calling a.reader.Show so slow async loads can never overwrite a newer selection.
-func (a *PrototypeApp) showHTMLIfCurrent(gen uint64, key sample.MessageKey, input webview.RenderInput) (render.SanitizeResult, bool) {
-	if a.reader == nil {
-		return render.SanitizeResult{}, false
-	}
-	a.readerMu.Lock()
-	defer a.readerMu.Unlock()
-	a.mu.Lock()
-	ok := a.state.CanCommitBody(gen, key)
-	a.mu.Unlock()
-	if !ok {
-		return render.SanitizeResult{}, false
-	}
-	return a.reader.Show(input), true
-}
-
+// rerenderActiveHTML re-renders the currently displayed HTML email on the UI thread (e.g. theme/paper toggle).
 func (a *PrototypeApp) rerenderActiveHTML() {
 	a.mu.Lock()
+	if a.quitting {
+		a.mu.Unlock()
+		return
+	}
 	m := a.state.SelectedEmail()
 	htmlMode := a.state.BodyHTMLMode
 	gen := a.state.BodyLoadGen
@@ -991,9 +1166,13 @@ func (a *PrototypeApp) rerenderActiveHTML() {
 	if m != nil {
 		key = m.Key
 	}
+	valid := m != nil && htmlMode && strings.TrimSpace(rawHTML) != "" && a.state.CanCommitBody(gen, key)
+	if valid {
+		a.pendingReaderAction = nil
+	}
 	a.mu.Unlock()
-	if m != nil && htmlMode && strings.TrimSpace(rawHTML) != "" {
-		a.showHTMLIfCurrent(gen, key, webview.RenderInput{
+	if valid && a.reader != nil {
+		a.reader.Show(webview.RenderInput{
 			RawHTML:         rawHTML,
 			InlineResources: inlines,
 			RemoteResources: remotes,
