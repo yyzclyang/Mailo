@@ -359,7 +359,31 @@ func dropSpecsEqual(a, b *FolderDropSpec) bool {
 	return *a == *b
 }
 
+// 将提示放在账户行右侧，避免遮住相邻邮箱的图标和名称。
+func accountTooltip(c *ui.Context, p Palette, row, trigger ui.Element, text string) {
+	if text == "" {
+		return
+	}
+	trigger.Description(text)
+	ui.TooltipBase(c, trigger, func(tip ui.Element) {
+		tip.AttachTo(row, ui.AnchorRight, ui.AnchorLeft).Margin(0, 0, 0, 6).
+			MaxWidth(320).Padding(5, 8).Radius(5).
+			Background(p.SidebarActiveBg).TextColor(p.SidebarActiveText).FontSize(12).
+			Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.2)).
+			Children(func() { ui.Text(c, text) })
+	})
+}
+
 func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
+	const (
+		rowLeft     = 4
+		arrowWidth  = 22
+		iconWidth   = 16
+		rowGap      = 5
+		folderInset = 6
+		arrowShift  = 4
+		depthStep   = 12
+	)
 	a.mu.Lock()
 	accounts, selAccID, selFolder := a.snapshotSidebarLocked()
 	a.mu.Unlock()
@@ -425,12 +449,12 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 						textCol := p.Text
 						mutedCol := p.TextMuted
 						row := ui.Row(c.Key("acc-"+accSnap.ID)).
-							Padding(3.5, 8, 3.5, 4).
-							Gap(5).
+							Padding(3.5, 8, 3.5, rowLeft).
+							Gap(rowGap).
 							Radius(8).
 							AlignItems(ui.Center).
-							Tooltip(accSnap.Email).
 							Cursor(ui.CursorPointer)
+						accountTooltip(c, p, row, row, accSnap.Email)
 						if isAccountPill {
 							row.Background(p.SidebarActiveBg)
 							textCol = p.SidebarActiveText
@@ -447,7 +471,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							}
 							// 仅放大箭头热区（22×22），不包裹服务商图标；点图标或邮箱名仍打开收件箱。
 							chev := ui.Row(c.Key("exp-" + accSnap.ID)).
-								Width(22).Height(22).Radius(6).
+								Width(arrowWidth).Height(22).Radius(6).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
 							if chev.Hovered() {
 								if isAccountPill {
@@ -463,7 +487,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								ui.Icon(c, chevIcon).FontSize(10.5).TextColor(mutedCol)
 							})
 
-							renderProviderIcon(c, accSnap.Provider, 16)
+							renderProviderIcon(c, accSnap.Provider, iconWidth)
 
 							lbl := ui.Text(c, accSnap.Label).
 								FontSize(12).
@@ -484,7 +508,8 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								if isAccountPill {
 									errCol = p.SidebarActiveText
 								}
-								ui.Text(c, "延迟").FontSize(10.5).TextColor(errCol).Tooltip(accSnap.ConnError).Shrink(0)
+								status := ui.Text(c, "延迟").FontSize(10.5).TextColor(errCol).Shrink(0)
+								accountTooltip(c, p, row, status, accSnap.ConnError)
 							} else if accSnap.HasInbox && accSnap.InboxUnreadCount > 0 {
 								ui.Textf(c, "%d", accSnap.InboxUnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
 							}
@@ -517,7 +542,8 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 						if accSnap.Expanded {
 							for j := range accSnap.Folders {
 								fSnap := accSnap.Folders[j]
-								indent := float32(24 + fSnap.DisplayDepth*12)
+								// 折叠箭头占用图标左侧的预留空间，同级图标始终居中对齐。
+								indent := float32(rowLeft + arrowWidth + rowGap + folderInset + fSnap.DisplayDepth*depthStep)
 								isInbox := store.IsInboxFolder(fSnap.Name, fSnap.NoSelect)
 
 								lineBeforeMatch := prevPreview != nil && prevPreview.AccountID == accSnap.ID && prevPreview.LineRowName == fSnap.Name && !prevPreview.LineAfter
@@ -540,16 +566,12 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								var folderToggleClicked bool
 								rowIndent := indent
 								if fSnap.HasChildren {
-									// 为放大的折叠箭头留出左侧空间，使图标/名称与同级无子项兄弟左对齐。
-									rowIndent = indent - 22
-									if rowIndent < 4 {
-										rowIndent = 4
-									}
+									rowIndent -= arrowWidth + rowGap
 								}
 								if fSnap.NoSelect {
 									fRow = ui.Row(c.Key("f-ns-"+accSnap.ID+"-"+fSnap.Name)).
 										Padding(3, 10, 3, rowIndent).
-										Gap(4).
+										Gap(rowGap).
 										Radius(6).
 										AlignItems(ui.Center)
 									if fSnap.HasChildren {
@@ -568,7 +590,8 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 												chevIcon = svgChevronRight
 											}
 											chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
-												Width(18).Height(18).Radius(5).
+												Width(arrowWidth).Height(18).Radius(5).
+												Margin(0, -arrowShift, 0, arrowShift).
 												AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
 											if chev.Clicked() {
 												folderToggleClicked = true
@@ -595,14 +618,13 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 									}
 								} else {
 									isSelFolder := selAccID == accSnap.ID && selFolder == fSnap.Name
-									fPadTop, fGap := float32(6), float32(8)
+									fPadTop := float32(6)
 									if fSnap.HasChildren {
 										fPadTop = 4
-										fGap = 5
 									}
 									fRow = ui.Row(c.Key("f-"+accSnap.ID+"-"+fSnap.Name)).
 										Padding(fPadTop, 10, fPadTop, rowIndent).
-										Gap(fGap).
+										Gap(rowGap).
 										Radius(8).
 										AlignItems(ui.Center).
 										Cursor(ui.CursorPointer)
@@ -628,9 +650,10 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 											if fSnap.Collapsed {
 												chevIcon = svgChevronRight
 											}
-											// 仅放大箭头热区（20×20），不包裹文件夹图标。
+											// 箭头热区独立于文件夹图标。
 											chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
-												Width(20).Height(20).Radius(5).
+												Width(arrowWidth).Height(20).Radius(5).
+												Margin(0, -arrowShift, 0, arrowShift).
 												AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
 											if chev.Hovered() {
 												if isSelFolder {
@@ -646,7 +669,9 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 												ui.Icon(c, chevIcon).FontSize(9.5).TextColor(icColor)
 											})
 										}
-										ui.Icon(c, folderIcon(fSnap.Name, fSnap.SpecialUse, fSnap.NoSelect)).FontSize(13).TextColor(icColor).Shrink(0)
+										ui.Row(c).Width(iconWidth).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+											ui.Icon(c, folderIcon(fSnap.Name, fSnap.SpecialUse, fSnap.NoSelect)).FontSize(13).TextColor(icColor).Shrink(0)
+										})
 										t := ui.Text(c, fSnap.DisplayName).FontSize(12).TextColor(lblColor).SingleLine().MinWidth(0).Grow(1)
 										if isSelFolder || fSnap.HasSelectedDescendant {
 											t.Bold()
