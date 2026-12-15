@@ -330,7 +330,7 @@ func TestEmptyNoSelectPlaceholdersHiddenUntilChildrenAppear(t *testing.T) {
 	}
 }
 
-func TestV6ToV8SchemaMigrationPreservesFoldersAndAppliesDefaults(t *testing.T) {
+func TestDevelopmentSchemaUpgradePreservesFoldersAndAppliesDefaults(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "mailo.db")
 
@@ -338,21 +338,22 @@ func TestV6ToV8SchemaMigrationPreservesFoldersAndAppliesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rawSQL.Exec(`
-		CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT 0);
-	`); err != nil {
+	defer rawSQL.Close()
+	if _, err := rawSQL.Exec(initialSchema); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range migrations {
-		if m.version > 6 {
-			continue
-		}
-		if _, err := rawSQL.Exec(m.sql); err != nil {
-			t.Fatalf("apply v%d: %v", m.version, err)
-		}
-		if _, err := rawSQL.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.version, m.name); err != nil {
-			t.Fatal(err)
-		}
+	// 还原开发版第六次迁移后的账户和文件夹结构。
+	if _, err := rawSQL.Exec(`
+		CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT 0);
+		INSERT INTO schema_migrations (version, name) VALUES (6, 'folder_incremental_sync');
+		ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
+		ALTER TABLE folders DROP COLUMN delimiter;
+		ALTER TABLE folders DROP COLUMN sort_order;
+		ALTER TABLE folders DROP COLUMN sort_parent;
+		ALTER TABLE folders DROP COLUMN missing;
+		ALTER TABLE folders DROP COLUMN needs_recheck;
+	`); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Now().Unix()
 	if _, err := rawSQL.Exec(`
@@ -374,10 +375,17 @@ func TestV6ToV8SchemaMigrationPreservesFoldersAndAppliesDefaults(t *testing.T) {
 
 	db, err := OpenDB(dir)
 	if err != nil {
-		t.Fatalf("OpenDB upgrade v6->v8 failed: %v", err)
+		t.Fatalf("开发版数据库升级失败：%v", err)
 	}
 	defer db.Close()
 
+	var version, obsolete int
+	if err := db.SQL().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("数据库版本异常，版本 %d，错误 %v", version, err)
+	}
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM pragma_table_info('accounts') WHERE name = 'oauth_client_id'`).Scan(&obsolete); err != nil || obsolete != 0 {
+		t.Fatalf("废弃的客户端标识列未清理，列数 %d，错误 %v", obsolete, err)
+	}
 	got, err := db.ListFolders("acc-v6")
 	if err != nil {
 		t.Fatal(err)

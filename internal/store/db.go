@@ -15,17 +15,9 @@ type DB struct {
 	path string
 }
 
-type migration struct {
-	version int
-	name    string
-	sql     string
-}
+const schemaVersion = 1
 
-var migrations = []migration{
-	{
-		version: 1,
-		name:    "accounts_and_proxies",
-		sql: `
+const initialSchema = `
 CREATE TABLE IF NOT EXISTS proxies (
 	id TEXT PRIMARY KEY,
 	scope TEXT NOT NULL CHECK(scope IN ('global', 'custom')),
@@ -51,19 +43,21 @@ CREATE TABLE IF NOT EXISTS accounts (
 	updated_at INTEGER NOT NULL,
 	UNIQUE(provider, normalized_email)
 );
-`,
-	},
-	{
-		version: 2,
-		name:    "folders_messages_inline_and_pending_ops",
-		sql: `
+
 CREATE TABLE IF NOT EXISTS folders (
 	account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 	name TEXT NOT NULL,
 	display_name TEXT NOT NULL,
 	special_use TEXT NOT NULL DEFAULT '',
 	no_select INTEGER NOT NULL DEFAULT 0,
+	delimiter TEXT,
+	sort_order INTEGER,
+	sort_parent TEXT NOT NULL DEFAULT '',
+	missing INTEGER NOT NULL DEFAULT 0,
+	needs_recheck INTEGER NOT NULL DEFAULT 0,
 	uid_validity INTEGER NOT NULL DEFAULT 0,
+	highest_modseq INTEGER NOT NULL DEFAULT 0,
+	last_uid_next INTEGER NOT NULL DEFAULT 0,
 	unread_count INTEGER NOT NULL DEFAULT 0,
 	unread_known INTEGER NOT NULL DEFAULT 0,
 	oldest_loaded_uid INTEGER NOT NULL DEFAULT 0,
@@ -121,15 +115,11 @@ CREATE TABLE IF NOT EXISTS pending_ops (
 	uid_validity INTEGER NOT NULL,
 	uid INTEGER NOT NULL,
 	target_seen INTEGER NOT NULL,
+	op_version INTEGER NOT NULL DEFAULT 1,
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (account_id, folder_name, uid_validity, uid)
 );
-`,
-	},
-	{
-		version: 3,
-		name:    "fts5_search_and_cache_settings",
-		sql: `
+
 CREATE TABLE IF NOT EXISTS app_settings (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -143,48 +133,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
 	body_plain,
 	tokenize='trigram'
 );
-`,
-	},
-	{
-		version: 4,
-		name:    "pending_ops_versioning",
-		sql: `
-ALTER TABLE pending_ops ADD COLUMN op_version INTEGER NOT NULL DEFAULT 1;
-`,
-	},
-	{
-		version: 5,
-		name:    "account_oauth_client_id",
-		sql: `
-ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT NOT NULL DEFAULT '';
-`,
-	},
-	{
-		version: 6,
-		name:    "folder_incremental_sync",
-		sql: `
-ALTER TABLE folders ADD COLUMN highest_modseq INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE folders ADD COLUMN last_uid_next INTEGER NOT NULL DEFAULT 0;
-`,
-	},
-	{
-		version: 7,
-		name:    "folder_hierarchy_and_sort",
-		sql: `
-ALTER TABLE folders ADD COLUMN delimiter TEXT;
-ALTER TABLE folders ADD COLUMN sort_order INTEGER;
-ALTER TABLE folders ADD COLUMN sort_parent TEXT NOT NULL DEFAULT '';
-ALTER TABLE folders ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
-`,
-	},
-	{
-		version: 8,
-		name:    "folder_recheck_flag",
-		sql: `
-ALTER TABLE folders ADD COLUMN needs_recheck INTEGER NOT NULL DEFAULT 0;
-`,
-	},
-}
+`
 
 // OpenDB opens (or creates) <dir>/mailo.db with 0600 permissions, WAL mode,
 // foreign keys enabled, and applies all pending schema migrations.
@@ -241,40 +190,74 @@ func (d *DB) SQL() *sql.DB {
 }
 
 func (d *DB) migrate() error {
-	if _, err := d.sql.Exec(`
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			applied_at INTEGER NOT NULL DEFAULT (unixepoch())
-		);
-	`); err != nil {
-		return fmt.Errorf("create schema_migrations: %w", err)
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
 	}
+	defer tx.Rollback()
 
-	for _, m := range migrations {
-		var exists int
-		err := d.sql.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
-		if err != nil {
-			return fmt.Errorf("check migration %d: %w", m.version, err)
+	var version int
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("读取数据库版本失败：%w", err)
+	}
+	switch version {
+	case schemaVersion:
+		return nil
+	case 0:
+		if err := upgradeDevelopmentDB(tx); err != nil {
+			return fmt.Errorf("整理开发版数据库失败：%w", err)
 		}
-		if exists > 0 {
-			continue
+		if _, err := tx.Exec(initialSchema); err != nil {
+			return fmt.Errorf("初始化数据库失败：%w", err)
 		}
-		tx, err := d.sql.Begin()
-		if err != nil {
+	default:
+		return fmt.Errorf("不支持数据库版本 %d，当前支持版本 %d", version, schemaVersion)
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return fmt.Errorf("记录数据库版本失败：%w", err)
+	}
+	return tx.Commit()
+}
+
+// 首版发布前的数据库使用独立迁移表，仅对已有表补列，其余表由首版建库脚本创建。
+func upgradeDevelopmentDB(tx *sql.Tx) error {
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')`).Scan(&exists); err != nil || !exists {
+		return err
+	}
+	var version int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
+		return err
+	}
+	if version < 0 || version > 8 {
+		return fmt.Errorf("未知的开发版数据库版本 %d", version)
+	}
+	if version >= 5 {
+		if _, err := tx.Exec(`ALTER TABLE accounts DROP COLUMN oauth_client_id`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
-		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.version, m.name); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %d: %w", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %d: %w", m.version, err)
+	}
+	if version >= 2 {
+		for _, step := range []struct {
+			version int
+			sql     string
+		}{
+			{4, `ALTER TABLE pending_ops ADD COLUMN op_version INTEGER NOT NULL DEFAULT 1`},
+			{6, `ALTER TABLE folders ADD COLUMN highest_modseq INTEGER NOT NULL DEFAULT 0;
+			     ALTER TABLE folders ADD COLUMN last_uid_next INTEGER NOT NULL DEFAULT 0`},
+			{7, `ALTER TABLE folders ADD COLUMN delimiter TEXT;
+			     ALTER TABLE folders ADD COLUMN sort_order INTEGER;
+			     ALTER TABLE folders ADD COLUMN sort_parent TEXT NOT NULL DEFAULT '';
+			     ALTER TABLE folders ADD COLUMN missing INTEGER NOT NULL DEFAULT 0`},
+			{8, `ALTER TABLE folders ADD COLUMN needs_recheck INTEGER NOT NULL DEFAULT 0`},
+		} {
+			if version < step.version {
+				if _, err := tx.Exec(step.sql); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	return nil
+	_, err := tx.Exec(`DROP TABLE schema_migrations`)
+	return err
 }
