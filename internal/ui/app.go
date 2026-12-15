@@ -40,7 +40,6 @@ type pendingReaderAction struct {
 	updateBlocked bool
 	updateSnippet bool
 	startDwell    bool
-	dwellEmail    *sample.Email
 	dwellAccount  *store.AccountRecord
 }
 
@@ -135,6 +134,8 @@ type PrototypeApp struct {
 	dwellTimer    *time.Timer
 	dwellGen      uint64
 	dwellDuration time.Duration
+	htmlDwellGen  uint64
+	htmlDwellAcc  *store.AccountRecord
 
 	// Pending toast message from non-view callbacks.
 	pendingToast string
@@ -914,6 +915,8 @@ func (a *PrototypeApp) invalidate() {
 }
 
 func (a *PrototypeApp) cancelDwellLocked() {
+	a.htmlDwellGen = 0
+	a.htmlDwellAcc = nil
 	if a.dwellTimer != nil {
 		a.dwellTimer.Stop()
 		a.dwellTimer = nil
@@ -974,6 +977,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		enabled := acc != nil && acc.Enabled
 		active := a.windowActive
 		if useHTML {
+			a.state.BodyPlainText = m.PlainText
 			a.state.BodyHTML = m.HTML
 			a.state.BodyInlines = m.InlineResources
 			a.queueReaderShowLocked(pendingReaderAction{
@@ -985,7 +989,6 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 				updateRemote:  true,
 				updateSnippet: true,
 				startDwell:    enabled && m.Unread,
-				dwellEmail:    m,
 			})
 		} else {
 			a.state.BodyPlainText = m.PlainText
@@ -1062,6 +1065,10 @@ func (a *PrototypeApp) queueReaderClearLocked(gen uint64) {
 
 // queueReaderShowLocked schedules a generation-guarded WebView HTML render to run on the UI thread.
 func (a *PrototypeApp) queueReaderShowLocked(act pendingReaderAction) {
+	if act.startDwell {
+		a.htmlDwellGen = act.gen
+		a.htmlDwellAcc = act.dwellAccount
+	}
 	actCopy := act
 	a.pendingReaderAction = &actCopy
 }
@@ -1103,45 +1110,72 @@ func (a *PrototypeApp) flushPendingReaderOnUI() bool {
 		}
 		return false
 	case readerActionShow:
-		var res render.SanitizeResult
-		rendered := false
-		if a.reader != nil {
-			res = a.reader.Show(webview.RenderInput{
-				RawHTML:         act.rawHTML,
-				InlineResources: act.inlines,
-				RemoteResources: act.remotes,
-				DarkMode:        dark,
-				LightBackground: lightPaper,
-			})
-			rendered = true
+		if a.reader == nil {
+			a.finishHTMLLoad(act.gen, act.key, false)
+			return false
 		}
+		res := a.reader.Show(webview.RenderInput{
+			RawHTML:         act.rawHTML,
+			InlineResources: act.inlines,
+			RemoteResources: act.remotes,
+			DarkMode:        dark,
+			LightBackground: lightPaper,
+		}, func(ok bool) {
+			a.finishHTMLLoad(act.gen, act.key, ok)
+		})
 		a.mu.Lock()
-		if a.state.CanCommitBody(act.gen, act.key) {
-			if rendered {
-				if act.updateRemote {
-					a.state.BodyBlockedRemote = res.BlockedRemoteCount
-					a.state.BodyRemoteURLs = res.RemoteImageURLs
-				} else if act.updateBlocked {
-					a.state.BodyBlockedRemote = res.BlockedRemoteCount
-				}
-				if act.updateSnippet {
-					if m := a.state.SelectedEmail(); m != nil && m.Key == act.key && m.Snippet == "" && res.PlainText != "" {
-						m.Snippet = truncateRunes(res.PlainText, 64)
-					}
-				}
+		if a.state.CanCommitBody(act.gen, act.key) && a.state.BodyHTMLMode {
+			if act.updateRemote {
+				a.state.BodyBlockedRemote = res.BlockedRemoteCount
+				a.state.BodyRemoteURLs = res.RemoteImageURLs
+			} else if act.updateBlocked {
+				a.state.BodyBlockedRemote = res.BlockedRemoteCount
 			}
-			// 仅在 HTML 正文首次实际在主线程展示完成后启动 500ms 已读计时；
-			// 主题切换或远程图片重绘（startDwell=false 或 BodyShownGen==act.gen）绝不重启计时。
-			firstShow := a.state.BodyShownGen != act.gen
-			a.state.BodyShownGen = act.gen
-			if firstShow && act.startDwell && act.dwellEmail != nil && act.dwellEmail.Unread && a.windowActive {
-				a.startDwellMarkReadLocked(act.dwellAccount, act.dwellEmail, act.gen)
+			if act.updateSnippet {
+				if m := a.state.SelectedEmail(); m != nil && m.Key == act.key && m.Snippet == "" && res.PlainText != "" {
+					m.Snippet = truncateRunes(res.PlainText, 64)
+				}
 			}
 		}
 		a.mu.Unlock()
-		return rendered
+		return true
 	}
 	return false
+}
+
+// 只有当前正文首次加载成功才允许启动已读计时，失败时保留未读状态。
+func (a *PrototypeApp) finishHTMLLoad(gen uint64, key sample.MessageKey, ok bool) {
+	a.mu.Lock()
+	if a.quitting || !a.state.CanCommitBody(gen, key) || !a.state.BodyHTMLMode {
+		a.mu.Unlock()
+		return
+	}
+	if !ok {
+		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
+		a.state.BodyHTMLMode = false
+		a.state.BodyRemoteURLs = nil
+		a.state.BodyBlockedRemote = 0
+		if strings.TrimSpace(a.state.BodyPlainText) == "" {
+			a.state.BodyPlainText = render.SanitizeHTML(a.state.BodyHTML, render.SanitizeOptions{}).PlainText
+			if strings.TrimSpace(a.state.BodyPlainText) == "" {
+				a.state.BodyPlainText = "正文加载失败，请重新打开邮件"
+			}
+		}
+		a.queueReaderClearLocked(gen)
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+	if a.state.BodyShownGen != gen {
+		a.state.BodyShownGen = gen
+		if m := a.state.SelectedEmail(); m != nil && m.Unread && a.windowActive && a.htmlDwellGen == gen {
+			a.startDwellMarkReadLocked(a.htmlDwellAcc, m, gen)
+		}
+		a.htmlDwellGen = 0
+		a.htmlDwellAcc = nil
+	}
+	a.mu.Unlock()
 }
 
 // clearReader clears the WebView immediately; MUST only be called from the UI/main thread.
@@ -1193,6 +1227,8 @@ func (a *PrototypeApp) rerenderActiveHTML() {
 			RemoteResources: remotes,
 			DarkMode:        dark,
 			LightBackground: lightPaper,
+		}, func(ok bool) {
+			a.finishHTMLLoad(gen, key, ok)
 		})
 	}
 }

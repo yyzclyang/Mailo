@@ -233,6 +233,7 @@ func RegisterScheme() error {
 
 // Reader wraps an Untrusted MyGo WebView configured for isolated HTML email rendering.
 type Reader struct {
+	onLoaded      func(bool)
 	view          *mygo.WebView
 	slot          *RenderSlot
 	onLinkBlocked func(rawURL string)
@@ -271,6 +272,17 @@ func NewReader(win *mygo.Window, onLinkOpened func(string), onLinkBlocked func(s
 	}
 
 	page := wv.Page()
+	page.OnDidFinishLoad(func() {
+		if !page.IsLoading() {
+			r.finishLoad(page.URL(), true)
+		}
+	})
+	page.OnDidFailLoad(func(err *mygo.LoadError) {
+		r.finishLoad(err.URL, false)
+	})
+	page.OnRenderProcessGone(func(string) {
+		r.finishLoad(r.slot.ActiveBodyURL(), false)
+	})
 	page.SetPermissionHandler(func(mygo.PermissionRequest) bool {
 		return false
 	})
@@ -324,11 +336,21 @@ func (r *Reader) WebView() *mygo.WebView {
 	return r.view
 }
 
-// Show sanitizes and renders an HTML email under a fresh per-render token.
-func (r *Reader) Show(input RenderInput) render.SanitizeResult {
+// 每次展示都有独立地址，忽略旧导航和空白页的迟到事件。
+func (r *Reader) finishLoad(url string, ok bool) {
+	if r.onLoaded == nil || url != r.slot.ActiveBodyURL() {
+		return
+	}
+	done := r.onLoaded
+	r.onLoaded = nil
+	done(ok)
+}
+
+func (r *Reader) Show(input RenderInput, done func(bool)) render.SanitizeResult {
 	bodyURL, res := r.slot.Activate(input)
-	if r != nil && r.view != nil {
-		_ = r.view.Page().LoadURL(bodyURL)
+	r.onLoaded = done
+	if err := r.view.Page().LoadURL(bodyURL); err != nil {
+		r.finishLoad(bodyURL, false)
 	}
 	return res
 }
@@ -338,6 +360,7 @@ func (r *Reader) Clear(darkMode bool) {
 	if r == nil {
 		return
 	}
+	r.onLoaded = nil
 	r.slot.Clear(darkMode)
 	if r.view != nil {
 		_ = r.view.Page().LoadURL(blankURL)
@@ -359,6 +382,7 @@ func (r *Reader) Destroy() {
 	if r == nil {
 		return
 	}
+	r.onLoaded = nil
 	r.slot.Clear(false)
 	if r.view != nil {
 		r.view.Destroy()

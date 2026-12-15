@@ -258,6 +258,7 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		a.invalidate()
 		return
 	}
+	bodyGen := a.state.BodyLoadGen
 	if len(ev.RemovedUIDs) > 0 {
 		var keys []sample.MessageKey
 		if targetFolder != nil {
@@ -292,7 +293,7 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 	if folderReset {
 		a.pendingListScrollReset = true
 	}
-	if folderReset || emailReset {
+	if folderReset || emailReset || a.state.BodyLoadGen != bodyGen {
 		a.cancelDwellLocked()
 		a.cancelRemoteImageFetchLocked()
 		a.queueReaderClearLocked(a.state.BodyLoadGen)
@@ -819,6 +820,7 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		enabled := rec.Enabled
 		isUnread := m.Unread
 		if useHTML {
+			a.state.BodyPlainText = m.PlainText
 			a.state.BodyHTML = m.HTML
 			a.state.BodyInlines = m.InlineResources
 			recCopy := rec
@@ -830,7 +832,6 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 				inlines:      m.InlineResources,
 				updateRemote: true,
 				startDwell:   enabled && isUnread,
-				dwellEmail:   m,
 				dwellAccount: &recCopy,
 			})
 		} else {
@@ -877,7 +878,8 @@ func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sam
 			a.mu.Unlock()
 			return
 		}
-		marked := a.state.MarkReadIfEnabled(m)
+		current := a.state.SelectedEmail()
+		marked := current != nil && a.state.MarkReadIfEnabled(current)
 		a.mu.Unlock()
 		if !marked {
 			return

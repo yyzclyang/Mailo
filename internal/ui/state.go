@@ -417,13 +417,7 @@ func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.Me
 				removedUnread++
 			}
 			if s.SelectedEmailKey == m.Key.String() {
-				s.SelectedEmailKey = ""
-				s.BodyLoadGen++
-				s.BodyHTMLMode = false
-				s.BodyPlainText = ""
-				s.BodyHTML = ""
-				s.BodyInlines = nil
-				s.BodyRemoteResources = nil
+				s.clearSelectedEmailOnly()
 			}
 			continue
 		}

@@ -981,8 +981,21 @@ func TestHTMLDwellStartsOnlyAfterUIShowAndNoRestartOnRerender(t *testing.T) {
 		t.Fatalf("HTML dwell timer must NOT start before UI Show: unread=%v timer=%v", unreadBeforeShow, timerBeforeShow)
 	}
 
-	// 模拟主线程 view() 实际消费并展示 HTML 正文，此后经过 dwellDuration 才标记已读。
+	// 未创建阅读器时必须降级并保留未读状态。
 	app.flushPendingReaderOnUI()
+	app.mu.Lock()
+	if app.dwellTimer != nil || app.state.BodyShownGen == gen || app.state.BodyHTMLMode || !em.Unread {
+		app.mu.Unlock()
+		t.Fatal("阅读器不可用时不应记录展示或标记已读")
+	}
+	// 模拟重新打开后收到当前正文的加载完成事件。
+	gen = app.state.BeginSelectEmail(em)
+	app.state.BodyLoading = false
+	app.state.BodyHTMLMode = true
+	app.queueReaderShowLocked(pendingReaderAction{kind: readerActionShow, gen: gen, key: em.Key, startDwell: true})
+	app.pendingReaderAction = nil
+	app.mu.Unlock()
+	app.finishHTMLLoad(gen, em.Key, true)
 	marked := false
 	deadline = time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1002,16 +1015,8 @@ func TestHTMLDwellStartsOnlyAfterUIShowAndNoRestartOnRerender(t *testing.T) {
 	// 手动标回未读后模拟远程图片/主题重绘（同一 gen），不得重启已读计时再次自动标已读。
 	app.mu.Lock()
 	em.Unread = true
-	app.queueReaderShowLocked(pendingReaderAction{
-		kind:          readerActionShow,
-		gen:           gen,
-		key:           em.Key,
-		rawHTML:       em.HTML,
-		updateBlocked: true,
-		startDwell:    false,
-	})
 	app.mu.Unlock()
-	app.flushPendingReaderOnUI()
+	app.finishHTMLLoad(gen, em.Key, true)
 	time.Sleep(160 * time.Millisecond)
 	app.mu.Lock()
 	stillUnread := em.Unread
