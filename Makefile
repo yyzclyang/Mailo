@@ -33,7 +33,7 @@ app: build
 	rm -rf $(APP_BUNDLE)
 	mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	cp $(BIN_DIR)/mailo $(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)
-	go run ./cmd/genicon docs/assets/mailo.png $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
+	go run ./cmd/genicon assets/images/mailo.png $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
 	printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \

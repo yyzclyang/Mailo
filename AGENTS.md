@@ -4,7 +4,7 @@ Mailo 是基于 Go 和 MyGo 的 macOS 邮件客户端。各邮箱独立连接和
 
 ## 项目结构
 
-- `cmd/mailo/` 是应用入口。打包时，`cmd/genicon/` 将 `docs/assets/mailo.png` 转为应用图标。界面图标定义在 `internal/ui/svg_icons.go`。
+- `cmd/mailo/` 是应用入口。打包时，`cmd/genicon/` 将 `assets/images/mailo.png` 转为应用图标。界面图标定义在 `internal/ui/svg_icons.go`。
 - `internal/ui/` 管理窗口和交互，`internal/platform/macos/` 封装钥匙串、系统代理和单实例控制。
 - `internal/mail/` 处理邮箱认证和 IMAP，`internal/netx/` 选择连接路径，`internal/sync/` 调度同步，`internal/store/` 管理 SQLite 和偏好设置。
 - `internal/render/` 解析和清理邮件，`internal/webview/` 使用隔离的 WKWebView 展示 HTML 正文。`internal/sample/` 提供示例邮件。
