@@ -828,6 +828,13 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 
 func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	a.mu.Lock()
+	// 顶部保持滚动距离，浏览历史时跟随原来的可见邮件。
+	a.listState.KeepOffset = a.listScroll.Y <= 4
+	if a.listState.KeepOffset && len(a.state.PendingNew) > 0 {
+		a.state.FlushPendingNew()
+		a.listDataGen++
+		a.listState.ScrollTo(0, ui.Start)
+	}
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
 	query := strings.TrimSpace(a.state.SearchQuery)
@@ -871,16 +878,6 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 		} else {
 			emails = a.state.VisibleEmails()
 		}
-		a.listSelected = a.state.SelectedIndex(emails)
-		a.mu.Unlock()
-	}
-
-	if pendingCount > 0 && a.listScroll.Y <= 4 {
-		a.mu.Lock()
-		a.state.FlushPendingNew()
-		a.listDataGen++
-		emails = a.state.VisibleEmails()
-		pendingCount = 0
 		a.listSelected = a.state.SelectedIndex(emails)
 		a.mu.Unlock()
 	}
@@ -959,12 +956,12 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 					AlignItems(ui.Center).
 					Cursor(ui.CursorPointer)
 				if banner.Clicked() {
-					a.mu.Lock()
-					a.state.FlushPendingNew()
-					a.listDataGen++
-					a.mu.Unlock()
-					a.listScroll.ScrollTo(0, 0, ui.Smooth)
-					a.listState.ScrollTo(0, ui.Start)
+					if len(emails) == 0 {
+						a.listScroll.Y = 0
+						a.invalidate()
+					} else {
+						a.listScroll.ScrollTo(0, 0, ui.Smooth)
+					}
 				}
 				banner.Children(func() {
 					ui.Textf(c, "↑ %d 封新邮件", pendingCount).FontSize(12).Bold().TextColor(p.Accent)

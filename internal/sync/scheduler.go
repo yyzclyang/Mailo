@@ -34,6 +34,22 @@ type SyncEvent struct {
 	DroppedPendingOps  int
 }
 
+// 手动和后台刷新都在目录及邮件同步成功后生成相同的界面事件。
+func (res *FolderSyncResult) SyncEvent(accountID, folderName string) SyncEvent {
+	return SyncEvent{
+		AccountID:          accountID,
+		FolderName:         folderName,
+		UIDValidity:        res.UIDValidity,
+		NewUIDs:            res.NewUIDs,
+		RemovedUIDs:        res.RemovedUIDs,
+		UnreadCount:        res.UnreadCount,
+		UnreadKnown:        res.UnreadKnown,
+		FoldersSynced:      true,
+		UIDValidityRebuilt: res.UIDValidityRebuilt,
+		DroppedPendingOps:  len(res.DroppedPendingOps),
+	}
+}
+
 type accountWorker struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -363,19 +379,7 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 			}
 			continue
 		}
-		s.emit(ctx, SyncEvent{
-			AccountID:          accountID,
-			FolderName:         inboxName,
-			UIDValidity:        res.UIDValidity,
-			NewUIDs:            res.NewUIDs,
-			RemovedUIDs:        res.RemovedUIDs,
-			UnreadCount:        res.UnreadCount,
-			UnreadKnown:        true,
-			Offline:            false,
-			FoldersSynced:      true,
-			UIDValidityRebuilt: res.UIDValidityRebuilt,
-			DroppedPendingOps:  len(res.DroppedPendingOps),
-		})
+		s.emit(ctx, res.SyncEvent(accountID, inboxName))
 
 		// Wait via IMAP IDLE when supported, else fall back cleanly to polling interval.
 		if !s.waitWithIdleOrPoll(ctx, acc, res.NumMessages, res.UIDNext, w.refreshCh, pollInterval) {

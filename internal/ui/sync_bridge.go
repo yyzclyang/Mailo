@@ -623,11 +623,7 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 			a.loadCachedAccountView(rec.ID)
 			return
 		}
-		a.setAccountConnError(rec.ID, "")
-		a.loadCachedAccountView(rec.ID)
-		if res.UIDValidityRebuilt && len(res.DroppedPendingOps) > 0 {
-			a.setToast(fmt.Sprintf("文件夹标识变更，已重建索引（%d 条旧已读操作未回放）", len(res.DroppedPendingOps)))
-		}
+		a.handleBackgroundSyncEvent(res.SyncEvent(rec.ID, targetFolder))
 	}(*accRec, folderName)
 }
 

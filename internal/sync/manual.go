@@ -31,6 +31,7 @@ type FolderSyncResult struct {
 	NewUIDs            []uint32
 	RemovedUIDs        []uint32
 	UnreadCount        int
+	UnreadKnown        bool
 	HasMore            bool
 }
 
@@ -407,6 +408,7 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		unreadKnown = true
 	}
 	res.UnreadCount = unreadCount
+	res.UnreadKnown = unreadKnown
 
 	folderRec, _ := e.db.GetFolder(acc.ID, folderName)
 	var oldestLoaded uint32
