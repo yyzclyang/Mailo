@@ -1,86 +1,184 @@
-name: 构建 Mailo 磁盘映像
+name: 构建 Mailo 磁盘映像与同步更新日志
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      operation:
+        description: 操作
+        type: choice
+        default: 构建磁盘映像
+        options:
+          - 构建磁盘映像
+          - 同步更新日志
+      version:
+        description: 同步时必填，填写已有版本（如 v0.1.1），将覆盖发布正文
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  dmg:
-    name: 打包 Mailo（Apple 芯片）
-    runs-on: macos-15
+  prepare:
+    name: 检查版本并准备发布说明
+    runs-on: ubuntu-latest
     outputs:
-      filename: ${{ steps.package.outputs.filename }}
+      suffix: ${{ steps.package.outputs.suffix }}
       commit: ${{ steps.package.outputs.commit }}
+      version: ${{ steps.package.outputs.version }}
+      tag: ${{ steps.package.outputs.tag }}
+      notes: ${{ steps.notes.outputs.body }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: 确定文件名并检查标签所属分支
+      - name: 确定构建和发布版本
         id: package
         shell: bash
+        env:
+          OPERATION: ${{ inputs.operation }}
+          VERSION: ${{ inputs.version }}
         run: |
           commit=$(git rev-parse --verify HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             if ! git merge-base --is-ancestor HEAD origin/master; then
               echo "标签指向的提交不在 master 上，跳过打包。"
               exit 0
             fi
-            if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+(\.[0-9]+){0,2})(-[A-Za-z0-9.-]+)?([+][A-Za-z0-9.-]+)?$ ]]; then
-              echo "版本标签格式无效，请使用 v1.2.3 或 v1.2.3-beta.1 等格式。"
+            tag="$GITHUB_REF_NAME"
+          elif [[ "$OPERATION" == 同步更新日志 ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/master ]]; then
+              echo "请从 master 分支同步更新日志。"
               exit 1
             fi
-            echo "APP_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
-            suffix="${GITHUB_REF_NAME#v}"
+            tag="$VERSION"
           else
-            suffix="${commit:0:6}"
+            echo "suffix=${commit:0:6}" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "DMG_SUFFIX=$suffix" >> "$GITHUB_ENV"
-          echo "filename=Mailo-$suffix.dmg" >> "$GITHUB_OUTPUT"
+          if [[ ! "$tag" =~ ^v([0-9]+(\.[0-9]+){0,2})(-[A-Za-z0-9.-]+)?([+][A-Za-z0-9.-]+)?$ ]]; then
+            echo "请填写有效的版本标签，如 v1.2.3 或 v1.2.3-beta.1。"
+            exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            echo "suffix=${tag#v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 提取并校验更新日志
+        id: notes
+        if: steps.package.outputs.tag != ''
+        shell: bash
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          awk -v tag="$TAG" '
+            /^##[[:space:]]/ {
+              active = ($2 == tag)
+              if (active) count++
+              next
+            }
+            active {
+              if (/^-[[:space:]]+[^[:space:]]/) content = 1
+              print
+            }
+            END {
+              if (count != 1 || !content) {
+                print tag " 必须有且仅有一个版本标题，并包含至少一条列表更新。" > "/dev/stderr"
+                exit 1
+              }
+            }
+          ' CHANGELOG.md > notes.md
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "refs/tags/$TAG^" 2>/dev/null || true)
+          {
+            echo
+            echo "### 下载与安装"
+            echo
+            echo "请下载下方的 DMG 文件，将 Mailo 拖入应用程序文件夹。支持搭载 Apple 芯片且运行 macOS 13 或更高版本的 Mac。"
+            echo
+            if [[ -n "$previous" ]]; then
+              printf '[查看完整变更](%s/compare/%s...%s) · ' "$url" "$previous" "$TAG"
+            fi
+            echo "[查看历史更新]($url/releases)"
+          } >> notes.md
+          body=$(jq -Rsc . notes.md)
+          echo "body=$body" >> "$GITHUB_OUTPUT"
+
+  dmg:
+    name: 打包 Mailo（Apple 芯片）
+    needs: prepare
+    if: needs.prepare.outputs.suffix != ''
+    runs-on: macos-15
+    env:
+      DMG_SUFFIX: ${{ needs.prepare.outputs.suffix }}
+    outputs:
+      filename: Mailo-${{ needs.prepare.outputs.suffix }}.dmg
+    steps:
+      - name: 检出构建提交
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 设置构建版本
+        if: needs.prepare.outputs.version != ''
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: 安装项目指定的 Go 版本
-        if: steps.package.outputs.filename != ''
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: 使用临时签名构建并校验磁盘映像
-        if: steps.package.outputs.filename != ''
         run: make dmg SIGN_IDENTITY=-
       - name: 上传磁盘映像
-        if: steps.package.outputs.filename != ''
         uses: actions/upload-artifact@v7
         with:
-          path: dist/${{ steps.package.outputs.filename }}
+          path: dist/Mailo-${{ env.DMG_SUFFIX }}.dmg
           archive: false
           if-no-files-found: error
 
   release:
     name: 发布到 GitHub Releases
-    needs: dmg
-    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.dmg.outputs.filename != ''
+    needs: [prepare, dmg]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' &&
+      ((github.event_name == 'push' && needs.dmg.result == 'success' && needs.dmg.outputs.filename != '') ||
+       (inputs.operation == '同步更新日志' && needs.dmg.result == 'skipped'))
     runs-on: ubuntu-latest
     concurrency:
-      group: mailo-release-${{ github.ref }}
+      group: mailo-release-refs/tags/${{ needs.prepare.outputs.tag }}
       cancel-in-progress: false
     permissions:
       contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      DMG: ${{ needs.dmg.outputs.filename }}
     steps:
+      - name: 写入发布说明
+        env:
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: jq -er 'select(type == "string" and length > 0)' <<< "$NOTES" > notes.md
       - name: 下载已校验的磁盘映像
+        if: env.DMG != ''
         uses: actions/download-artifact@v8
         with:
-          name: ${{ needs.dmg.outputs.filename }}
+          name: ${{ env.DMG }}
       - name: 发布版本或更新同名附件
+        id: publish
+        if: env.DMG != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          DMG: ${{ needs.dmg.outputs.filename }}
-          BUILD_COMMIT: ${{ needs.dmg.outputs.commit }}
+          BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           test -s "$DMG"
           repo="repos/$GH_REPO"
@@ -99,12 +197,13 @@ jobs:
 
           verify_tag
           if ! release=$(gh api "$repo/releases/tags/$GITHUB_REF_NAME"); then
-            flags=(--verify-tag --generate-notes --title "Mailo $GITHUB_REF_NAME")
+            flags=(--verify-tag --notes-file notes.md --title "Mailo $GITHUB_REF_NAME")
             if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
               flags+=(--prerelease)
             fi
             verify_tag
             gh release create "$GITHUB_REF_NAME" "$DMG" "${flags[@]}"
+            echo "created=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -142,3 +241,8 @@ jobs:
           rename_asset "$new" "$DMG"
           trap - EXIT
           gh api --method DELETE "$assets/$old" --silent
+      - name: 同步已有版本的发布正文
+        if: steps.publish.outputs.created != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --notes-file notes.md
