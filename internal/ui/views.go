@@ -499,17 +499,21 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								lbl.Bold()
 							}
 
+							showStatus := func(icon *ui.SVG, col ui.Color, tip string) {
+								status := ui.Icon(c, icon).FontSize(13).TextColor(col).Shrink(0)
+								accountTooltip(c, p, row, status, tip)
+							}
 							if !accSnap.Enabled {
-								ui.Text(c, "已暂停").FontSize(10.5).TextColor(mutedCol).Shrink(0)
+								showStatus(svgCirclePause, mutedCol, "已暂停")
 							} else if accSnap.HasInbox && !accSnap.InboxUnreadKnown {
-								ui.Text(c, "待同步").FontSize(10.5).TextColor(mutedCol).Shrink(0)
+								showStatus(svgClock, mutedCol, "待同步")
 							} else if accSnap.ConnError != "" {
-								errCol := p.Danger
-								if isAccountPill {
-									errCol = p.SidebarActiveText
+								warnCol := ui.RGB(0xB4, 0x68, 0x00)
+								// 选中背景与当前主题明暗相反。
+								if p.Dark != isAccountPill {
+									warnCol = ui.RGB(0xFF, 0xBF, 0x47)
 								}
-								status := ui.Text(c, "延迟").FontSize(10.5).TextColor(errCol).Shrink(0)
-								accountTooltip(c, p, row, status, accSnap.ConnError)
+								showStatus(svgCircleAlert, warnCol, accSnap.ConnError)
 							} else if accSnap.HasInbox && accSnap.InboxUnreadCount > 0 {
 								ui.Textf(c, "%d", accSnap.InboxUnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
 							}
