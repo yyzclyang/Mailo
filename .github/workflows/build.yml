@@ -137,6 +137,9 @@ jobs:
         with:
           go-version-file: go.mod
       - name: 使用临时签名构建并校验磁盘映像
+        env:
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: make dmg SIGN_IDENTITY=-
       - name: 上传磁盘映像
         uses: actions/upload-artifact@v7

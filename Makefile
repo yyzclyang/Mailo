@@ -24,10 +24,10 @@ test:
 
 build:
 	mkdir -p $(BIN_DIR)
-	$(MACOS_BUILD_ENV) go build $(VERSION_FLAGS) -o $(BIN_DIR)/mailo ./cmd/mailo
+	$(MACOS_BUILD_ENV) bash scripts/build.sh $(VERSION_FLAGS) -o $(BIN_DIR)/mailo ./cmd/mailo
 
-run:
-	$(MACOS_BUILD_ENV) go run $(VERSION_FLAGS) ./cmd/mailo
+run: build
+	$(BIN_DIR)/mailo
 
 app: build
 	rm -rf $(APP_BUNDLE)

@@ -56,6 +56,15 @@ func (d *DB) RetryCredentialUnlock() {
 	s.mu.Unlock()
 }
 
+// 重新授权前先确认能保存凭据，避免在浏览器授权成功后才发现钥匙串不可用。
+func (d *DB) UnlockCredentials(ctx context.Context) error {
+	if d.credentials == nil {
+		return nil
+	}
+	_, err := d.credentials.currentSession(ctx)
+	return err
+}
+
 // 系统授权由各账户共享，取消任一任务只结束该任务的等待。
 func (s *encryptedSecretStore) currentSession(ctx context.Context) (*credentialSession, error) {
 	if err := ctx.Err(); err != nil {
@@ -176,7 +185,11 @@ type accountTx struct {
 }
 
 func (d *DB) accountTransaction(secrets macos.SecretStore, fn func(*accountTx) error) error {
-	tx, err := d.sql.Begin()
+	return d.accountTransactionContext(context.Background(), secrets, fn)
+}
+
+func (d *DB) accountTransactionContext(ctx context.Context, secrets macos.SecretStore, fn func(*accountTx) error) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

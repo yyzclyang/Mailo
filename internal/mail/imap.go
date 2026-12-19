@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -189,14 +190,20 @@ func (s *Session) SendIMAPID() error {
 	return err
 }
 
-// AuthenticateXOAUTH2 authenticates an IMAP client using XOAUTH2 (for Microsoft Outlook/Hotmail).
+// 只有服务端明确拒绝认证时才报告授权问题，断线交由同步任务重试。
 func AuthenticateXOAUTH2(client *imapclient.Client, email, accessToken string) error {
-	return client.Authenticate(&xoauth2Client{user: email, token: accessToken})
+	auth := &xoauth2Client{user: email, token: accessToken}
+	err := client.Authenticate(auth)
+	if err == nil {
+		return nil
+	}
+	return auth.loginError(err)
 }
 
 type xoauth2Client struct {
-	user  string
-	token string
+	user   string
+	token  string
+	status int
 }
 
 func (a *xoauth2Client) Start() (string, []byte, error) {
@@ -205,8 +212,40 @@ func (a *xoauth2Client) Start() (string, []byte, error) {
 }
 
 func (a *xoauth2Client) Next(challenge []byte) ([]byte, error) {
-	// Per XOAUTH2 spec, acknowledge server error challenge with empty response so server returns NO.
+	// 只保留错误状态，并回空行等待服务器的最终响应。
+	var detail struct {
+		Status json.Number `json:"status"`
+	}
+	if json.Unmarshal(challenge, &detail) == nil {
+		a.status, _ = strconv.Atoi(detail.Status.String())
+	}
 	return nil, nil
+}
+
+func (a *xoauth2Client) loginError(err error) error {
+	var reply *imap.Error
+	var code imap.ResponseCode
+	var rejected, temporary bool
+	if errors.As(err, &reply) {
+		code = reply.Code
+		if code == "" && reply.Type == imap.StatusResponseTypeNo {
+			msg := strings.ToLower(reply.Text)
+			temporary = strings.Contains(msg, "temporar") || strings.Contains(msg, "try again") || strings.Contains(msg, "unavailable")
+			rejected = strings.Contains(msg, "authenticat") && strings.Contains(msg, "fail") ||
+				strings.Contains(msg, "invalid credentials") || strings.Contains(msg, "invalid token") ||
+				strings.Contains(msg, "login failed")
+		}
+	}
+	switch {
+	case a.status == 408 || a.status == 429 || a.status >= 500 || code == imap.ResponseCodeUnavailable || code == imap.ResponseCodeLimit || temporary:
+		return &netx.StageError{Stage: netx.StageMailbox, Message: "IMAP 服务暂时不可用，请稍后重试", Err: err}
+	case a.status == 403 || code == imap.ResponseCodeAuthorizationFailed || code == imap.ResponseCodeNoPerm:
+		return &netx.StageError{Stage: netx.StageAuth, Message: "缺少 IMAP 访问权限，请检查邮箱设置并重新授权", Err: ErrReauthRequired}
+	case a.status == 401 || code == imap.ResponseCodeAuthenticationFailed || code == imap.ResponseCodeExpired || rejected:
+		return &netx.StageError{Stage: netx.StageAuth, Message: "IMAP 拒绝访问令牌，请检查邮箱授权", Err: err}
+	default:
+		return &netx.StageError{Stage: netx.StageMailbox, Message: "IMAP 连接中断或服务暂时不可用", Err: err}
+	}
 }
 
 var _ sasl.Client = (*xoauth2Client)(nil)
@@ -406,11 +445,7 @@ func TestOAuthLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Policy
 		if ctx.Err() != nil {
 			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "连接测试已取消", Err: ctx.Err()}
 		}
-		return nil, &netx.StageError{
-			Stage:   netx.StageAuth,
-			Message: netx.ScrubSecrets(fmt.Sprintf("微软 IMAP OAuth 认证失败，请确认账户已启用 IMAP 访问并授予相应权限（%v）", err), accessToken, proxyPw),
-			Err:     err,
-		}
+		return nil, err
 	}
 
 	mbox, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()

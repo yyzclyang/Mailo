@@ -201,6 +201,10 @@ func (a *PrototypeApp) Setup() error {
 	mygo.App.SetName("Mailo")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	applyMyGoThemeSource(a.state.Prefs.ThemeMode)
+	if a.scheduler != nil {
+		stopWake := mygo.Power.OnResume(a.scheduler.NotifyWakeOrNetworkRecovery)
+		mygo.App.OnWillQuit(func(*mygo.QuitEvent) { stopWake() })
+	}
 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		a.mu.Lock()
@@ -729,8 +733,9 @@ func (a *PrototypeApp) triggerToggleRead() {
 		if recs, err := a.db.ListAccounts(); err == nil {
 			for _, rec := range recs {
 				if rec.ID == key.AccountID {
+					parent := a.accountContext(rec.ID)
 					go func(r store.AccountRecord) {
-						ctx, cancel := context.WithTimeout(a.accountContext(r.ID), 15*time.Second)
+						ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 						defer cancel()
 						if err := a.syncEngine.SetSeen(ctx, r, store.MessageIdentity{
 							AccountID:   key.AccountID,
@@ -849,11 +854,14 @@ func (a *PrototypeApp) openAddAccount() {
 	a.state.SettingsOpen = false
 	a.cancelAddTestLocked()
 	a.settings.AddOpen = true
+	a.settings.ReauthID = ""
+	a.settings.ReauthOAuth = false
+	a.resetAddCredentialsLocked()
+	a.settings.AddCustomName = ""
+	a.settings.AddCustomURL = ""
 	a.settings.AddStep = "email"
 	a.settings.AddShowProviders = false
 	a.settings.AddHelpOpen = false
-	a.settings.AddError = ""
-	a.settings.AddSuccess = ""
 	a.mu.Unlock()
 	if sw != nil {
 		sw.Close()

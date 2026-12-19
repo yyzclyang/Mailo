@@ -29,6 +29,11 @@ import (
 
 func startTestIMAPMemServer(t *testing.T, username, password string) (string, *x509.CertPool, *imapmemserver.User) {
 	t.Helper()
+	return startTestIMAPServer(t, username, password, nil)
+}
+
+func startTestIMAPServer(t *testing.T, username, password string, wrap func(imapserver.Session) imapserver.Session) (string, *x509.CertPool, *imapmemserver.User) {
+	t.Helper()
 
 	mem := imapmemserver.New()
 	user := imapmemserver.NewUser(username, password)
@@ -66,7 +71,11 @@ func startTestIMAPMemServer(t *testing.T, username, password string) (string, *x
 
 	srv := imapserver.New(&imapserver.Options{
 		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return mem.NewSession(), nil, nil
+			s := mem.NewSession()
+			if wrap != nil {
+				s = wrap(s)
+			}
+			return s, nil, nil
 		},
 		Caps: imap.CapSet{
 			imap.CapIMAP4rev1: {},

@@ -49,8 +49,9 @@ type Engine struct {
 
 	// Optional hook for tests to override IMAP host/port/TLS config per account.
 	ConnectOptionsFunc func(acc store.AccountRecord) *mail.ConnectOptions
-	// Optional OAuth bearer token provider (wired in Milestone 5 for Outlook/Hotmail).
-	OAuthTokenFunc func(ctx context.Context, acc store.AccountRecord) (string, error)
+	// 浏览器授权账户只用访问令牌登录。
+	OAuthTokenFunc   func(ctx context.Context, acc store.AccountRecord) (string, error)
+	RejectOAuthToken func(accountID, token string)
 
 	accMu       sync.Mutex
 	locks       map[string]*sync.Mutex                // per-account serialization for flag ops
@@ -223,10 +224,28 @@ func (e *Engine) registerSession(accountID string, sess *mail.Session) {
 	})
 }
 
-// OpenSession dials and authenticates an IMAP session strictly following acc's network policy.
+// 排队的任务可能持有暂停前的快照，联网前以当前账户状态和网络设置为准。
+func (e *Engine) enabledAccount(ctx context.Context, id string) (store.AccountRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return store.AccountRecord{}, err
+	}
+	acc, err := e.db.GetAccount(id)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if acc == nil || !acc.Enabled {
+		return store.AccountRecord{}, errors.New("账户已暂停或移除")
+	}
+	return *acc, ctx.Err()
+}
+
 func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mail.Session, error) {
 	if !acc.Enabled {
 		return nil, errors.New("账户已暂停")
+	}
+	acc, err := e.enabledAccount(ctx, acc.ID)
+	if err != nil {
+		return nil, err
 	}
 	spec, err := mail.ProviderByID(acc.Provider)
 	if err != nil {
@@ -267,7 +286,10 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 
 // 手动同步和后台常驻连接都要在等待凭据后重新检查取消状态。
 func (e *Engine) authenticateSession(ctx context.Context, acc store.AccountRecord, sess *mail.Session) error {
-	if acc.Provider == "outlook" && e.OAuthTokenFunc != nil {
+	if acc.UsesOAuth || acc.Provider == "outlook" {
+		if e.OAuthTokenFunc == nil {
+			return &netx.StageError{Stage: netx.StageConfig, Message: "未配置邮箱授权服务"}
+		}
 		token, err := e.OAuthTokenFunc(ctx, acc)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -275,10 +297,12 @@ func (e *Engine) authenticateSession(ctx context.Context, acc store.AccountRecor
 		if err != nil {
 			return err
 		}
-		if err := mail.AuthenticateXOAUTH2(sess.Client, acc.Email, token); err != nil {
-			return &netx.StageError{Stage: netx.StageAuth, Message: "微软 IMAP OAuth 认证失败，请重新登录", Err: err}
+		err = mail.AuthenticateXOAUTH2(sess.Client, acc.Email, token)
+		var stage *netx.StageError
+		if errors.As(err, &stage) && stage.Stage == netx.StageAuth && e.RejectOAuthToken != nil {
+			e.RejectOAuthToken(acc.ID, token)
 		}
-		return nil
+		return err
 	}
 	pw, err := e.secrets.GetContext(ctx, macos.AccountPasswordKey(acc.ID))
 	if ctx.Err() != nil {

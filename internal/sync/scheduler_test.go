@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -183,4 +184,116 @@ func TestSchedulerPauseSkipsNetworkRecoveryAndPollingFallbackWorks(t *testing.T)
 		}
 	}
 	_ = context.Background()
+}
+
+func TestPausedAccountRejectsQueuedSessions(t *testing.T) {
+	db, err := store.OpenDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "gmail", Email: "queued@gmail.com", Enabled: true, UsesOAuth: true, NetworkMode: netx.ModeDirect,
+	}, "refresh", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewEngine(db, secrets, netx.NewDialer())
+	engine.ConnectOptionsFunc = func(store.AccountRecord) *mail.ConnectOptions {
+		t.Fatal("已取消或暂停的任务尝试建立连接")
+		return nil
+	}
+	s := NewScheduler(engine, db, nil)
+	defer s.Stop()
+	queued := engine.AccountContext(acc.ID)
+	if err := db.SetAccountEnabled(acc.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	s.CancelAccount(acc.ID)
+	if _, err := engine.OpenSession(engine.AccountContext(acc.ID), acc); err == nil {
+		t.Fatal("旧的启用状态绕过暂停检查")
+	}
+	if err := db.SetAccountEnabled(acc.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.OpenSession(queued, acc); !errors.Is(err, context.Canceled) {
+		t.Fatalf("恢复后旧任务仍可运行：%v", err)
+	}
+	if err := db.DeleteAccount(acc.ID, secrets); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.OpenSession(t.Context(), acc); err == nil {
+		t.Fatal("已移除的账户仍可联网")
+	}
+}
+
+func TestSchedulerWorkerExitAndConcurrentResume(t *testing.T) {
+	db, err := store.OpenDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "gmail", Email: "resume@gmail.com", Enabled: true, NetworkMode: netx.ModeGlobal,
+	}, "test", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan SyncEvent, 8)
+	s := NewScheduler(NewEngine(db, secrets, netx.NewDialer()), db, func(ev SyncEvent) { events <- ev })
+	defer s.Stop()
+	resume := func() *accountWorker {
+		t.Helper()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if err := s.Reconcile(); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		// 未配置全局代理，任务应直接报告配置错误，不访问外网。
+		select {
+		case ev := <-events:
+			if !ev.Offline || ev.AccountID != acc.ID {
+				t.Fatal("未收到预期的账户事件")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("恢复后没有运行中的任务")
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		w := s.workers[acc.ID]
+		if w == nil || len(s.workers) != 1 {
+			t.Fatal("并发恢复未保留唯一任务")
+		}
+		return w
+	}
+	old := resume()
+	if err := db.SetAccountEnabled(acc.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	s.RefreshAccount(acc.ID)
+	select {
+	case <-old.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务没有自行退出")
+	}
+	if s.ActiveWorkerCount() != 0 {
+		t.Fatal("已退出的任务仍占用账户")
+	}
+	if err := db.SetAccountEnabled(acc.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	current := resume()
+	s.mu.Lock()
+	s.removeWorkerLocked(acc.ID, old)
+	preserved := s.workers[acc.ID] == current
+	s.mu.Unlock()
+	if !preserved {
+		t.Fatal("迟到的退出操作移除了新任务")
+	}
 }

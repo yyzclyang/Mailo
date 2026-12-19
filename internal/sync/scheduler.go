@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -90,8 +91,15 @@ func NewScheduler(engine *Engine, db *store.DB, onEvent func(SyncEvent)) *Schedu
 // Reconcile synchronizes running worker goroutines with the current enabled accounts in SQLite.
 // Paused or removed accounts are canceled immediately; enabled accounts get exactly one worker.
 func (s *Scheduler) Reconcile() error {
+	// 读取快照和更新任务表必须串行，避免旧快照覆盖刚恢复的账户。
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
 	recs, err := s.db.ListAccounts()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 
@@ -102,21 +110,10 @@ func (s *Scheduler) Reconcile() error {
 		}
 	}
 
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return nil
-	}
-
-	// Stop workers for paused or removed accounts.
-	var stopping []*accountWorker
-	var stoppingIDs []string
-	for id, w := range s.workers {
+	var stopping []<-chan struct{}
+	for id := range s.workers {
 		if _, ok := enabled[id]; !ok {
-			w.cancel()
-			stopping = append(stopping, w)
-			stoppingIDs = append(stoppingIDs, id)
-			delete(s.workers, id)
+			stopping = append(stopping, s.cancelAccountLocked(id))
 		}
 	}
 
@@ -136,11 +133,8 @@ func (s *Scheduler) Reconcile() error {
 	}
 	s.mu.Unlock()
 
-	for _, id := range stoppingIDs {
-		s.engine.CancelAccount(id)
-	}
-	for _, w := range stopping {
-		<-w.done
+	for _, done := range stopping {
+		<-done
 	}
 	return nil
 }
@@ -193,34 +187,36 @@ func (s *Scheduler) NotifyWakeOrNetworkRecovery() {
 // RestartAccount restarts a running worker cleanly (e.g. after proxy config changes),
 // immediately tearing down any active sockets and tasks for accountID.
 func (s *Scheduler) RestartAccount(accountID string) {
-	s.mu.Lock()
-	w, ok := s.workers[accountID]
-	if ok {
-		w.cancel()
-		delete(s.workers, accountID)
-	}
-	s.mu.Unlock()
-	s.engine.CancelAccount(accountID)
-	if ok {
-		<-w.done
-	}
+	s.StopAccount(accountID)
 	_ = s.Reconcile()
 }
 
 // StopAccount cancels and waits for an account's worker immediately (on pause or remove),
 // also tearing down any in-flight tasks or open IMAP sessions for accountID.
 func (s *Scheduler) StopAccount(accountID string) {
+	if done := s.CancelAccount(accountID); done != nil {
+		<-done
+	}
+}
+
+// 暂停时立即移除旧任务，不让延迟执行的取消操作误停刚恢复的账户。
+func (s *Scheduler) CancelAccount(accountID string) <-chan struct{} {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cancelAccountLocked(accountID)
+}
+
+func (s *Scheduler) cancelAccountLocked(accountID string) <-chan struct{} {
 	w, ok := s.workers[accountID]
 	if ok {
 		w.cancel()
 		delete(s.workers, accountID)
 	}
-	s.mu.Unlock()
 	s.engine.CancelAccount(accountID)
 	if ok {
-		<-w.done
+		return w.done
 	}
+	return nil
 }
 
 // FlushBeforeQuit briefly attempts to commit pending \Seen ops for all enabled accounts
@@ -281,21 +277,21 @@ func (s *Scheduler) emit(ctx context.Context, ev SyncEvent) {
 	}
 }
 
-func (s *Scheduler) currentAccount(accountID string) (store.AccountRecord, bool) {
-	recs, err := s.db.ListAccounts()
-	if err != nil {
-		return store.AccountRecord{}, false
+// 只有仍在任务表中的这一代任务可以移除自己。
+func (s *Scheduler) removeWorkerLocked(id string, w *accountWorker) {
+	if s.workers[id] == w {
+		delete(s.workers, id)
 	}
-	for _, r := range recs {
-		if r.ID == accountID && r.Enabled {
-			return r, true
-		}
-	}
-	return store.AccountRecord{}, false
 }
 
 func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountWorker) {
-	defer close(w.done)
+	defer func() {
+		w.cancel()
+		s.mu.Lock()
+		s.removeWorkerLocked(accountID, w)
+		s.mu.Unlock()
+		close(w.done)
+	}()
 
 	backoff := s.BaseBackoff
 	if backoff <= 0 {
@@ -315,10 +311,22 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 		if ctx.Err() != nil {
 			return
 		}
-		acc, ok := s.currentAccount(accountID)
-		if !ok {
+		s.mu.Lock()
+		current, err := s.db.GetAccount(accountID)
+		if err == nil && (current == nil || !current.Enabled) {
+			s.removeWorkerLocked(accountID, w)
+			s.mu.Unlock()
 			return
 		}
+		s.mu.Unlock()
+		if err != nil {
+			s.emit(ctx, SyncEvent{AccountID: accountID, Offline: true, Err: err})
+			if !waitOrRefresh(ctx, backoff, w.refreshCh) {
+				return
+			}
+			continue
+		}
+		acc := *current
 
 		// Sync folders + INBOX (including flushing pending ops).
 		syncCtx, syncCancel := context.WithTimeout(ctx, 30*time.Second)
@@ -354,6 +362,14 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 				Err:           syncErr,
 				FoldersSynced: folderErr == nil,
 			})
+			if errors.Is(syncErr, mail.ErrReauthRequired) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-w.refreshCh:
+					continue
+				}
+			}
 			wait := backoff
 			for i := 1; i < failures && wait < maxBackoff; i++ {
 				wait *= 2
@@ -417,6 +433,10 @@ func (s *Scheduler) waitWithIdleOrPoll(ctx context.Context, acc store.AccountRec
 		idleOpts.TLSConfig = baseOpts.TLSConfig
 	}
 
+	acc, err := s.engine.enabledAccount(ctx, acc.ID)
+	if err != nil {
+		return waitOrRefresh(ctx, pollInterval, refreshCh)
+	}
 	spec, err := mail.ProviderByID(acc.Provider)
 	if err != nil {
 		return waitOrRefresh(ctx, pollInterval, refreshCh)

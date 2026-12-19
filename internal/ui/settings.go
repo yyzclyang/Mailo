@@ -38,6 +38,9 @@ type SettingsUIState struct {
 	AddCustomUser    string
 	AddCustomPass    string
 	AddOAuthURL      string
+	AddGmailPassword bool
+	ReauthID         string
+	ReauthOAuth      bool
 	AddSaving        chan struct{}
 	AddTesting       bool
 	AddTestGen       uint64
@@ -131,6 +134,7 @@ func (a *PrototypeApp) ReloadAccountsFromDB() {
 		acc := &sample.Account{
 			ID:          rec.ID,
 			Provider:    rec.Provider,
+			UsesOAuth:   rec.UsesOAuth,
 			Email:       rec.Email,
 			DisplayName: rec.DisplayName,
 			NetworkMode: networkModeLabel(rec.NetworkMode),
@@ -377,7 +381,7 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 			})
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "密码").Width(56).FontSize(12).TextColor(p.TextMuted)
-				if ui.TextInput(c.Key("gp-pass"), &a.settings.GlobalPass).Grow(1).Placeholder("可选（留空保持不变）").Changed() {
+				if ui.TextInput(c.Key("gp-pass"), &a.settings.GlobalPass).Password().Grow(1).Placeholder("可选（留空保持不变）").Changed() {
 					a.settings.GlobalPassTouched = true
 				}
 			})
@@ -537,7 +541,7 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 									ui.Row(c).Gap(6).Children(func() {
 										ui.TextInput(c.Key("ne-user-"+accCopy.ID), &a.settings.NetEditCustomUser).Grow(1).Placeholder("用户名（可选）")
 										prevPass := a.settings.NetEditCustomPass
-										ui.TextInput(c.Key("ne-pass-"+accCopy.ID), &a.settings.NetEditCustomPass).Grow(1).Placeholder("密码（留空保持；改地址时自动清空）")
+										ui.TextInput(c.Key("ne-pass-"+accCopy.ID), &a.settings.NetEditCustomPass).Password().Grow(1).Placeholder("密码（留空保持；改地址时自动清空）")
 										if a.settings.NetEditCustomPass != prevPass {
 											a.settings.NetEditCustomPassTouched = true
 										}
@@ -569,6 +573,22 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
 						}
 						if toggleSwitch(c, "nt-"+accCopy.ID, "菜单栏未读提醒", accCopy.NotifyBadge, p) {
 							a.setAccountNotify(accCopy.ID, !accCopy.NotifyBadge)
+						}
+						if !accCopy.Enabled || a.useSampleFallback || (accCopy.Provider != "gmail" && !accCopy.UsesOAuth) {
+							return
+						}
+						label := "重新授权"
+						if accCopy.Provider == "gmail" {
+							label = "登录方式"
+						}
+						if pillButton(c, "reauth-"+accCopy.ID, label, "secondary", a.settings.AddSaving != nil, p) {
+							a.openAddAccount()
+							a.settings.ReauthID = accCopy.ID
+							a.settings.ReauthOAuth = accCopy.UsesOAuth
+							a.settings.AddGmailPassword = accCopy.Provider == "gmail" && !accCopy.UsesOAuth
+							a.settings.AddEmail = accCopy.Email
+							a.settings.AddProvider = accCopy.Provider
+							a.settings.AddStep = "credentials"
 						}
 					})
 				})
@@ -617,14 +637,13 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 	}
 	a.mu.Unlock()
 	if !enabled {
-		if a.syncEngine != nil && !a.useSampleFallback {
+		if a.scheduler != nil && !a.useSampleFallback {
+			a.scheduler.CancelAccount(id)
+		} else if a.syncEngine != nil && !a.useSampleFallback {
 			a.syncEngine.CancelAccount(id)
 		}
 		if a.oauthMgr != nil {
 			a.oauthMgr.ClearMemoryToken(id)
-		}
-		if a.scheduler != nil && !a.useSampleFallback {
-			go a.scheduler.StopAccount(id)
 		}
 	} else if a.scheduler != nil && !a.useSampleFallback {
 		go func() {

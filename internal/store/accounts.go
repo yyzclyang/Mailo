@@ -34,6 +34,7 @@ type ProxyRecord struct {
 type AccountRecord struct {
 	ID              string
 	Provider        string
+	UsesOAuth       bool
 	Email           string
 	NormalizedEmail string
 	DisplayName     string
@@ -303,7 +304,7 @@ func (d *DB) EffectivePolicy(ctx context.Context, acc AccountRecord, secrets mac
 // ListAccounts returns all saved accounts ordered by sort_order, created_at.
 func (d *DB) ListAccounts() ([]AccountRecord, error) {
 	rows, err := d.sql.Query(`
-		SELECT id, provider, email, normalized_email, display_name, sort_order,
+		SELECT id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
 		       created_at, updated_at
 		FROM accounts
@@ -321,7 +322,7 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 		var mode string
 		var created, updated int64
 		if err := rows.Scan(
-			&a.ID, &a.Provider, &a.Email, &a.NormalizedEmail, &a.DisplayName,
+			&a.ID, &a.Provider, &a.UsesOAuth, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 			&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
 			&created, &updated,
 		); err != nil {
@@ -353,12 +354,12 @@ func getAccount(q accountReader, accountID string) (*AccountRecord, error) {
 	var mode string
 	var created, updated int64
 	err := q.QueryRow(`
-		SELECT id, provider, email, normalized_email, display_name, sort_order,
+		SELECT id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
 		       created_at, updated_at
 		FROM accounts WHERE id = ?
 	`, accountID).Scan(
-		&a.ID, &a.Provider, &a.Email, &a.NormalizedEmail, &a.DisplayName,
+		&a.ID, &a.Provider, &a.UsesOAuth, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 		&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
 		&created, &updated,
 	)
@@ -403,6 +404,7 @@ func (d *DB) AddAccount(acc AccountRecord, secret string, secrets macos.SecretSt
 // 账户、登录凭据和可选的专属代理必须同时落盘。
 func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret string, proxy *netx.ProxyConfig, secrets macos.SecretStore) (AccountRecord, string, error) {
 	acc.Provider = strings.ToLower(strings.TrimSpace(acc.Provider))
+	acc.UsesOAuth = acc.Provider == "outlook" || (acc.Provider == "gmail" && acc.UsesOAuth)
 	acc.Email = strings.TrimSpace(acc.Email)
 	acc.NormalizedEmail = NormalizeEmail(acc.Email)
 	acc.DisplayName = strings.TrimSpace(acc.DisplayName)
@@ -423,11 +425,7 @@ func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret 
 		acc.CustomProxyID = p.record.ID
 	}
 	if secret != "" && (d.credentials != nil || secrets != nil) {
-		key := macos.AccountPasswordKey(acc.ID)
-		if acc.Provider == "outlook" {
-			key = macos.AccountRefreshTokenKey(acc.ID)
-		}
-		write, err = d.prepareCredential(ctx, key, secret)
+		write, err = d.prepareCredential(ctx, loginCredentialKey(acc.ID, acc.UsesOAuth), secret)
 		if err != nil {
 			return acc, "", fmt.Errorf("保存账户凭据失败：%w", err)
 		}
@@ -457,10 +455,10 @@ func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret 
 		acc.CreatedAt = time.Now()
 		acc.UpdatedAt = acc.CreatedAt
 		_, err = tx.Exec(`INSERT INTO accounts (
-			id, provider, email, normalized_email, display_name, sort_order,
+			id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
 			enabled, notify_badge, network_mode, custom_proxy_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
-			acc.ID, acc.Provider, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
+			acc.ID, acc.Provider, acc.UsesOAuth, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
 			acc.Enabled, acc.NotifyBadge, string(acc.NetworkMode), acc.CustomProxyID, acc.CreatedAt.Unix(), acc.UpdatedAt.Unix())
 		if err != nil || write == nil {
 			return err
@@ -468,6 +466,49 @@ func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret 
 		return write(tx)
 	})
 	return acc, duplicate, err
+}
+
+func loginCredentialKey(id string, oauth bool) string {
+	if oauth {
+		return macos.AccountRefreshTokenKey(id)
+	}
+	return macos.AccountPasswordKey(id)
+}
+
+// 只替换验证通过的登录方式和凭据，旧密文损坏时也能原地修复。
+func (d *DB) ReplaceAccountLogin(ctx context.Context, acc AccountRecord, oauth bool, secret string, secrets macos.SecretStore) error {
+	if acc.Provider != "gmail" && !(acc.Provider == "outlook" && oauth) {
+		return errors.New("此账户不支持该登录方式")
+	}
+	if secret == "" || (d.credentials == nil && secrets == nil) {
+		return errors.New("缺少登录凭据")
+	}
+	write, err := d.prepareCredential(ctx, loginCredentialKey(acc.ID, oauth), secret)
+	if err != nil {
+		return err
+	}
+	return d.accountTransactionContext(ctx, secrets, func(tx *accountTx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE accounts SET uses_oauth = ?, updated_at = ?
+			WHERE id = ? AND provider = ? AND email = ? AND enabled = 1 AND uses_oauth = ?`,
+			oauth, time.Now().Unix(), acc.ID, acc.Provider, acc.Email, acc.UsesOAuth)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("账户已暂停、移除或登录方式已变更，请重新打开设置")
+		}
+		if err := write(tx); err != nil {
+			return err
+		}
+		if oauth != acc.UsesOAuth {
+			return tx.deleteCredential(loginCredentialKey(acc.ID, acc.UsesOAuth))
+		}
+		return nil
+	})
 }
 
 // RenameAccount updates DisplayName; clearing it restores the full email address.

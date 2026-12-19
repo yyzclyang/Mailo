@@ -16,7 +16,7 @@ type DB struct {
 	credentials *encryptedSecretStore
 }
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const initialSchema = `
 CREATE TABLE IF NOT EXISTS credentials (
@@ -220,6 +220,13 @@ func (d *DB) migrate() error {
 		}
 		if _, err := tx.Exec(initialSchema); err != nil {
 			return fmt.Errorf("初始化数据库失败：%w", err)
+		}
+		fallthrough
+	case 1:
+		// 旧版 Gmail 使用应用专用密码，微软账户始终使用浏览器授权。
+		if _, err := tx.Exec(`ALTER TABLE accounts ADD COLUMN uses_oauth INTEGER NOT NULL DEFAULT 0;
+			UPDATE accounts SET uses_oauth = 1 WHERE provider = 'outlook'`); err != nil {
+			return fmt.Errorf("升级账户认证方式失败：%w", err)
 		}
 	default:
 		return fmt.Errorf("不支持数据库版本 %d，当前支持版本 %d", version, schemaVersion)

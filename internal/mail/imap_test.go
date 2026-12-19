@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"mailo/internal/netx"
 )
 
@@ -206,5 +208,41 @@ func TestDetectProviderFromEmail(t *testing.T) {
 		if ok != tc.wantOK || (ok && spec.ID != tc.wantID) {
 			t.Fatalf("DetectProviderFromEmail(%q) = (%q, %v), want (%q, %v)", tc.email, spec.ID, ok, tc.wantID, tc.wantOK)
 		}
+	}
+}
+
+func TestXOAUTH2LoginErrors(t *testing.T) {
+	no := func(code imap.ResponseCode, msg string) error {
+		return &imap.Error{Type: imap.StatusResponseTypeNo, Code: code, Text: msg}
+	}
+	for _, tc := range []struct {
+		name, challenge string
+		reply           error
+		stage           netx.Stage
+		reauth          bool
+	}{
+		{"拒绝访问令牌", `{"status":"401"}`, no("", "NO"), netx.StageAuth, false},
+		{"权限不足", `{"status":403}`, no(imap.ResponseCodeAuthenticationFailed, ""), netx.StageAuth, true},
+		{"限流", `{"status":"429"}`, no(imap.ResponseCodeAuthenticationFailed, ""), netx.StageMailbox, false},
+		{"服务故障", `{"status":"503"}`, no("", "AUTHENTICATE failed"), netx.StageMailbox, false},
+		{"无状态码", "", no("", "AUTHENTICATE failed"), netx.StageAuth, false},
+		{"明确失效", "", no(imap.ResponseCodeExpired, ""), netx.StageAuth, false},
+		{"暂时失败", "", no("", "Temporary authentication failure"), netx.StageMailbox, false},
+		{"服务不可用", "", no(imap.ResponseCodeUnavailable, ""), netx.StageMailbox, false},
+		{"连接中断", "", io.EOF, netx.StageMailbox, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &xoauth2Client{}
+			if tc.challenge != "" {
+				if res, err := auth.Next([]byte(tc.challenge)); err != nil || len(res) != 0 {
+					t.Fatal("未正确应答认证错误")
+				}
+			}
+			err := auth.loginError(tc.reply)
+			var stage *netx.StageError
+			if !errors.As(err, &stage) || stage.Stage != tc.stage || errors.Is(err, ErrReauthRequired) != tc.reauth {
+				t.Fatalf("认证错误分类不符：%v", err)
+			}
+		})
 	}
 }

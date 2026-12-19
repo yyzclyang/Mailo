@@ -75,6 +75,7 @@ type Folder struct {
 type Account struct {
 	ID          string
 	Provider    string // gmail | outlook | qq | 163
+	UsesOAuth   bool
 	Email       string
 	DisplayName string
 	NetworkMode string

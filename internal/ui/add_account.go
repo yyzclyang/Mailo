@@ -14,17 +14,21 @@ import (
 	"mailo/internal/store"
 )
 
-// addAccountModalView renders the standalone "添加账户" sheet separate from Settings:
-// Step 1 ("email"): email input + "继续" + "从列表中选取。" (expands in-place "或 / 选择提供商" grouped list).
-// Step 2 ("credentials"): credential input (auth code / app password / Microsoft OAuth) + network mode.
+func (s *SettingsUIState) useBrowserLogin() bool {
+	return s.AddProvider == "outlook" || (s.AddProvider == "gmail" && mail.GoogleOAuthAvailable() && !s.AddGmailPassword)
+}
+
 func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 	closeAdd := func() {
 		a.mu.Lock()
 		a.cancelAddTestLocked()
+		a.resetAddCredentialsLocked()
 		a.settings.AddOpen = false
 		a.settings.AddStep = "email"
 		a.settings.AddShowProviders = false
 		a.settings.AddHelpOpen = false
+		a.settings.ReauthID = ""
+		a.settings.ReauthOAuth = false
 		a.mu.Unlock()
 	}
 
@@ -52,6 +56,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 			spec, ok := mail.DetectProviderFromEmail(emailTrim)
 			a.mu.Lock()
 			a.cancelAddTestLocked()
+			a.resetAddCredentialsLocked()
 			if !ok {
 				a.settings.AddProvider = ""
 				a.settings.AddShowProviders = true
@@ -61,8 +66,6 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 			}
 			a.settings.AddProvider = spec.ID
 			a.settings.AddMode = string(spec.DefaultMode)
-			a.settings.AddError = ""
-			a.settings.AddSuccess = ""
 			a.settings.AddHelpOpen = false
 			a.settings.AddStep = "credentials"
 			a.mu.Unlock()
@@ -71,9 +74,8 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		selectProvider := func(providerID string) {
 			a.mu.Lock()
 			a.cancelAddTestLocked()
+			a.resetAddCredentialsLocked()
 			a.settings.AddProvider = providerID
-			a.settings.AddError = ""
-			a.settings.AddSuccess = ""
 			a.settings.AddHelpOpen = false
 			if spec, err := mail.ProviderByID(providerID); err == nil {
 				a.settings.AddMode = string(spec.DefaultMode)
@@ -162,15 +164,15 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							}
 							if authURL := a.settings.AddOAuthURL; authURL != "" {
 								ui.Column(c).Padding(10).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(6).Children(func() {
-									ui.Text(c, "正在等待浏览器完成微软授权…").FontSize(13).Bold().TextColor(p.Accent)
+									ui.Text(c, "正在等待浏览器完成授权…").FontSize(13).Bold().TextColor(p.Accent)
 									ui.Text(c, "请在打开的系统浏览器中登录并同意 IMAP 权限，完成后将自动返回 Mailo 并校验收件箱。").FontSize(11.5).TextColor(p.Text)
 									ui.Row(c).Gap(8).Children(func() {
-										if pillButton(c, "open-ms-login", "重新打开浏览器", "primary", false, p) {
+										if pillButton(c, "open-oauth-login", "重新打开浏览器", "primary", false, p) {
 											_ = mygo.Shell.OpenExternal(authURL)
 										}
-										if pillButton(c, "copy-ms-url", "复制授权链接", "secondary", false, p) {
+										if pillButton(c, "copy-oauth-url", "复制授权链接", "secondary", false, p) {
 											mygo.Clipboard.WriteText(authURL)
-											a.setToast("已复制微软授权链接")
+											a.setToast("已复制授权链接")
 										}
 									})
 								})
@@ -179,21 +181,55 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							}
 							return
 						}
-						ui.Column(c).Gap(5).Children(func() {
-							ui.Text(c, "电子邮件地址").FontSize(12).Bold().TextColor(p.Text)
-							ph := "user@qq.com"
-							switch spec.ID {
-							case "163":
-								ph = "user@163.com"
-							case "gmail":
-								ph = "user@gmail.com"
-							case "outlook":
-								ph = "user@outlook.com"
+						editing := a.settings.ReauthID != ""
+						if editing {
+							ui.Text(c, emailTrim).FontSize(13).TextColor(p.Text)
+							if spec.ID == "gmail" {
+								method := "应用专用密码"
+								if a.settings.ReauthOAuth {
+									method = "Google 账号登录"
+								}
+								ui.Text(c, "当前使用"+method+"。验证成功后才会替换凭据。").FontSize(12).TextColor(p.TextMuted)
+								if !mail.GoogleOAuthAvailable() {
+									ui.Text(c, "当前版本仅支持应用专用密码。").FontSize(12).TextColor(p.TextMuted)
+								}
 							}
-							ui.TextInput(c.Key("add-email-step2"), &a.settings.AddEmail).Placeholder(ph)
-						})
+							ui.Text(c, "本地邮件和网络设置会保留。").FontSize(12).TextColor(p.TextMuted)
+						} else {
+							ui.Column(c).Gap(5).Children(func() {
+								ui.Text(c, "电子邮件地址").FontSize(12).Bold().TextColor(p.Text)
+								ph := "user@qq.com"
+								switch spec.ID {
+								case "163":
+									ph = "user@163.com"
+								case "gmail":
+									ph = "user@gmail.com"
+								case "outlook":
+									ph = "user@outlook.com"
+								}
+								if ui.TextInput(c.Key("add-email-step2"), &a.settings.AddEmail).Placeholder(ph).Changed() {
+									// 更换邮箱地址后清空已填密码，避免将上一账户的密码发给新账户。
+									a.settings.AddPassword = ""
+									a.settings.AddError = ""
+									a.settings.AddSuccess = ""
+								}
+							})
+						}
 
-						if spec.ID != "outlook" {
+						if spec.ID == "gmail" && mail.GoogleOAuthAvailable() {
+							method := "oauth"
+							if a.settings.AddGmailPassword {
+								method = "password"
+							}
+							if picked, ok := segmentedControl(c, "gmail-login", []segOption{
+								{"oauth", "使用 Google 账号登录"},
+								{"password", "应用专用密码"},
+							}, method, p); ok {
+								a.settings.AddGmailPassword = picked == "password"
+								a.settings.AddPassword, a.settings.AddError = "", ""
+							}
+						}
+						if !a.settings.useBrowserLogin() {
 							passLabel := "授权码"
 							passPH := "网页邮箱生成的 IMAP 授权码"
 							if spec.ID == "gmail" {
@@ -202,8 +238,15 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							}
 							ui.Column(c).Gap(5).Children(func() {
 								ui.Text(c, passLabel).FontSize(12).Bold().TextColor(p.Text)
-								ui.TextInput(c.Key("add-pass"), &a.settings.AddPassword).Placeholder(passPH)
+								ui.TextInput(c.Key("add-pass"), &a.settings.AddPassword).Password().Placeholder(passPH)
 							})
+						}
+
+						if editing {
+							if a.settings.AddError != "" {
+								ui.Text(c, a.settings.AddError).FontSize(12).TextColor(p.Danger)
+							}
+							return
 						}
 
 						ui.Column(c).Gap(5).Children(func() {
@@ -220,10 +263,15 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 
 						if a.settings.AddMode == string(netx.ModeCustom) {
 							ui.Column(c).Gap(8).Children(func() {
-								ui.TextInput(c.Key("add-curl"), &a.settings.AddCustomURL).Placeholder("代理链接，例如 socks5://127.0.0.1:1080")
+								if ui.TextInput(c.Key("add-curl"), &a.settings.AddCustomURL).Placeholder("代理链接，例如 socks5://127.0.0.1:1080").Changed() {
+									// 代理地址变化后清空旧代理凭据，避免发送到新的代理服务器。
+									a.settings.AddCustomUser = ""
+									a.settings.AddCustomPass = ""
+									a.settings.AddError = ""
+								}
 								ui.Row(c).Gap(8).Children(func() {
 									ui.TextInput(c.Key("add-cuser"), &a.settings.AddCustomUser).Grow(1).Placeholder("代理账户（可选）")
-									ui.TextInput(c.Key("add-cpass"), &a.settings.AddCustomPass).Grow(1).Placeholder("代理密码（可选）")
+									ui.TextInput(c.Key("add-cpass"), &a.settings.AddCustomPass).Password().Grow(1).Placeholder("代理密码（可选）")
 								})
 							})
 						}
@@ -267,8 +315,11 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 									TextColor(p.Text).
 									Placeholder("user@example.com").
 									Label("输入电子邮件地址")
-								if inp.Changed() && a.settings.AddError != "" {
+								if inp.Changed() {
+									a.settings.AddPassword = ""
+									a.settings.AddGmailPassword = false
 									a.settings.AddError = ""
+									a.settings.AddSuccess = ""
 								}
 								if inp.Submitted() && emailTrim != "" {
 									advanceFromEmail()
@@ -369,7 +420,11 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							ui.Column(c).Margin(8, 0, 0, 0).Padding(11, 13).Radius(10).Background(p.Surface).Border(1, p.Divider).Gap(4).Children(func() {
 								ui.Text(c, "支持自动识别的邮箱类型").FontSize(12).Bold().TextColor(p.Text)
 								ui.Text(c, "• QQ / Foxmail、163：请在网页邮箱设置中开启 IMAP 并生成授权码。").FontSize(11.5).TextColor(p.TextMuted)
-								ui.Text(c, "• Gmail：开启两步验证后生成 Google 应用专用密码，默认走全局代理。").FontSize(11.5).TextColor(p.TextMuted)
+								gmailHelp := "• Gmail：开启两步验证后生成 Google 应用专用密码。"
+								if mail.GoogleOAuthAvailable() {
+									gmailHelp = "• Gmail：支持 Google 浏览器授权或应用专用密码。"
+								}
+								ui.Text(c, gmailHelp).FontSize(11.5).TextColor(p.TextMuted)
 								ui.Text(c, "• Outlook / Hotmail：采用微软 OAuth 2.0（PKCE）浏览器安全登录。").FontSize(11.5).TextColor(p.TextMuted)
 							})
 						}
@@ -400,11 +455,11 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 						ui.Text(c, "?").FontSize(13.5).Bold().TextColor(helpFg)
 					})
 				} else {
-					if sheetBtn("add-back", "返回", false, a.settings.AddTesting) {
+					if a.settings.ReauthID == "" && sheetBtn("add-back", "返回", false, a.settings.AddTesting) {
 						a.mu.Lock()
 						a.cancelAddTestLocked()
+						a.resetAddCredentialsLocked()
 						a.settings.AddStep = "email"
-						a.settings.AddError = ""
 						a.mu.Unlock()
 					}
 				}
@@ -421,7 +476,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 				if step == "credentials" {
 					if a.settings.AddTesting {
 						cancelLbl := "取消测试"
-						if a.settings.AddProvider == "outlook" {
+						if a.settings.useBrowserLogin() {
 							cancelLbl = "取消授权"
 						}
 						if sheetBtn("add-abort", cancelLbl, false, false) {
@@ -432,8 +487,13 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 						}
 					} else {
 						key, label := "add-submit", "登录"
-						if a.settings.AddProvider == "outlook" {
-							key, label = "add-ms-auth", "在浏览器中登录"
+						if a.settings.useBrowserLogin() {
+							key, label = "add-oauth", "在浏览器中登录"
+							if a.settings.ReauthID != "" && a.settings.ReauthOAuth {
+								label = "重新授权"
+							}
+						} else if a.settings.ReauthID != "" {
+							label = "验证并保存"
 						}
 						if sheetBtn(key, label, true, false) {
 							a.startAddAccountTestAndSave()
@@ -450,11 +510,24 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		}
 		a.mu.Lock()
 		a.cancelAddTestLocked()
+		a.resetAddCredentialsLocked()
 		a.settings.AddStep = "email"
 		a.settings.AddShowProviders = false
 		a.settings.AddHelpOpen = false
+		a.settings.ReauthID = ""
+		a.settings.ReauthOAuth = false
 		a.mu.Unlock()
 	}
+}
+
+// resetAddCredentialsLocked 清空添加账户表单的密码、自定义代理凭据并重置认证方式。
+func (a *PrototypeApp) resetAddCredentialsLocked() {
+	a.settings.AddPassword = ""
+	a.settings.AddGmailPassword = false
+	a.settings.AddCustomUser = ""
+	a.settings.AddCustomPass = ""
+	a.settings.AddError = ""
+	a.settings.AddSuccess = ""
 }
 
 func (a *PrototypeApp) cancelAddTestLocked() {
@@ -520,15 +593,22 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		return
 	}
 	password := form.AddPassword
-	if spec.ID == "outlook" {
+	oauth := form.useBrowserLogin()
+	if oauth {
 		password = ""
 	} else if password == "" {
 		form.AddError = "请填写" + spec.AuthLabel
 		return
 	}
+	reauth, previousOAuth := form.ReauthID, form.ReauthOAuth
 	if id, dup, err := a.db.FindDuplicateAccount(spec.ID, email); err != nil {
 		form.AddError = "检查已有账户失败：" + err.Error()
 		return
+	} else if reauth != "" {
+		if id != reauth || (spec.ID != "gmail" && spec.ID != "outlook") {
+			form.AddError = "账户信息已变更，请重新打开设置"
+			return
+		}
 	} else if dup {
 		form.AddError = "该邮箱账户已添加，已定位到现有账户"
 		a.mu.Lock()
@@ -541,8 +621,12 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 	a.db.RetryCredentialUnlock()
 	name, raw := strings.TrimSpace(form.AddCustomName), strings.TrimSpace(form.AddCustomURL)
 	user, pass := strings.TrimSpace(form.AddCustomUser), form.AddCustomPass
-	rec := store.AccountRecord{Provider: spec.ID, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
-	task, cancel := context.WithCancel(context.Background())
+	rec := store.AccountRecord{Provider: spec.ID, UsesOAuth: oauth, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
+	parent := context.Background()
+	if reauth != "" {
+		parent = a.accountContext(reauth)
+	}
+	task, cancel := context.WithCancel(parent)
 	form.AddTestGen++
 	gen := form.AddTestGen
 	form.AddCancel = cancel
@@ -551,13 +635,33 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 
 	go func() {
 		defer cancel()
-		policy, loginErr := a.buildPendingPolicy(task, mode, name, raw, user, pass)
+		var policy netx.Policy
+		var loginErr error
+		if reauth != "" {
+			existing, err := a.db.GetAccount(reauth)
+			if err != nil || existing == nil || !existing.Enabled || existing.UsesOAuth != previousOAuth || existing.Provider != spec.ID || existing.Email != email {
+				loginErr = errors.New("账户已暂停、移除或变更，请重新打开设置")
+			} else if err := a.db.UnlockCredentials(task); err != nil {
+				loginErr = fmt.Errorf("无法解锁本地凭据：%w", err)
+			} else {
+				rec = *existing
+				policy, loginErr = a.db.EffectivePolicy(task, rec, a.secrets)
+			}
+		} else {
+			policy, loginErr = a.buildPendingPolicy(task, mode, name, raw, user, pass)
+		}
 		var tok *mail.OAuthTokenSet
 		var sess *mail.PKCEAuthSession
 		timeout := 20 * time.Second
-		if loginErr == nil && spec.ID == "outlook" && task.Err() == nil {
+		var cfg mail.OAuthConfig
+		if loginErr == nil && oauth && task.Err() == nil {
 			timeout = 10 * time.Minute
-			sess, loginErr = mail.StartPKCEAuthSession(mail.MicrosoftOAuthConfig{}, email)
+			if spec.ID == "gmail" {
+				cfg, loginErr = mail.GoogleOAuthConfig()
+			}
+			if loginErr == nil && task.Err() == nil {
+				sess, loginErr = mail.StartPKCEAuthSession(cfg, email)
+			}
 		}
 		ctx, stop := context.WithTimeout(task, timeout)
 		defer stop()
@@ -584,7 +688,7 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 					_, loginErr = mail.TestOAuthLogin(ctx, a.dialer, policy, rec.Provider, email, tok.AccessToken, nil)
 				}
 			}
-		} else if loginErr == nil && ctx.Err() == nil && spec.ID != "outlook" {
+		} else if loginErr == nil && ctx.Err() == nil && !oauth {
 			_, loginErr = mail.TestPasswordLogin(ctx, a.dialer, policy, rec.Provider, email, password, nil)
 		}
 
@@ -641,14 +745,30 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 		return
 	}
 	form.AddOpen = false
-	form.AddEmail, form.AddPassword, form.AddCustomPass = "", "", ""
-	a.mu.Lock()
-	a.useSampleFallback = false
-	a.mu.Unlock()
+	form.AddEmail, form.AddPassword = "", ""
+	form.AddCustomName, form.AddCustomURL, form.AddCustomUser, form.AddCustomPass = "", "", "", ""
+	form.AddGmailPassword = false
+	form.ReauthOAuth = false
+	editing := form.ReauthID != ""
+	if editing {
+		form.ReauthID = ""
+		if a.scheduler != nil {
+			a.scheduler.CancelAccount(acc.ID)
+		} else if a.syncEngine != nil {
+			a.syncEngine.CancelAccount(acc.ID)
+		}
+		a.setAccountConnError(acc.ID, "")
+	} else {
+		a.mu.Lock()
+		a.useSampleFallback = false
+		a.mu.Unlock()
+	}
 	a.ReloadAccountsFromDB()
-	a.mu.Lock()
-	a.state.SelectAccount(acc.ID)
-	a.mu.Unlock()
+	if !editing {
+		a.mu.Lock()
+		a.state.SelectAccount(acc.ID)
+		a.mu.Unlock()
+	}
 	if a.scheduler != nil {
 		go func() {
 			if err := a.scheduler.Reconcile(); err != nil {
@@ -658,16 +778,29 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 	} else {
 		a.syncAccountManual(acc.ID, "INBOX")
 	}
-	a.setToast("已添加账户：" + acc.Email)
+	if editing {
+		a.setToast("已更新账户登录凭据：" + acc.Email)
+	} else {
+		a.setToast("已添加账户：" + acc.Email)
+	}
 }
 
 func (a *PrototypeApp) saveVerifiedAccount(ctx context.Context, rec store.AccountRecord, policy netx.Policy, password string, tok *mail.OAuthTokenSet) (store.AccountRecord, string, error) {
+	if tok != nil {
+		password = tok.RefreshToken
+	}
+	if rec.ID != "" {
+		err := a.oauthMgr.ReplaceLogin(ctx, rec.ID, tok, func(ctx context.Context) error {
+			return a.db.ReplaceAccountLogin(ctx, rec, tok != nil, password, a.secrets)
+		})
+		if err == nil {
+			rec.UsesOAuth = tok != nil
+		}
+		return rec, "", err
+	}
 	var proxy *netx.ProxyConfig
 	if rec.NetworkMode == netx.ModeCustom {
 		proxy = policy.Proxy
-	}
-	if tok != nil {
-		password = tok.RefreshToken
 	}
 	acc, dupID, err := a.db.AddAccountWithProxy(ctx, rec, password, proxy, a.secrets)
 	if err != nil {

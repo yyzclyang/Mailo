@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,10 +25,14 @@ func (a *PrototypeApp) initSyncComponents() {
 	}
 	if a.db != nil && a.syncEngine == nil {
 		a.syncEngine = msync.NewEngine(a.db, a.secrets, a.dialer)
+		a.syncEngine.RejectOAuthToken = a.oauthMgr.RejectAccessToken
 		a.syncEngine.OAuthTokenFunc = func(ctx context.Context, acc store.AccountRecord) (string, error) {
 			pol, err := a.db.EffectivePolicy(ctx, acc, a.secrets)
 			if err != nil {
 				return "", err
+			}
+			if acc.Provider == "gmail" {
+				return a.oauthMgr.GmailAccessToken(ctx, acc.ID, pol)
 			}
 			return a.oauthMgr.AccessToken(ctx, acc.ID, pol)
 		}
@@ -57,7 +62,9 @@ func (a *PrototypeApp) startBackgroundScheduler() {
 func (a *PrototypeApp) handleBackgroundSyncEvent(ev msync.SyncEvent) {
 	if ev.Offline {
 		msg := "同步延迟"
-		if ev.Err != nil {
+		if errors.Is(ev.Err, mail.ErrReauthRequired) {
+			msg = ev.Err.Error() + "（设置 → 邮箱账户）"
+		} else if ev.Err != nil {
 			msg = "同步延迟：" + ev.Err.Error()
 		}
 		a.setAccountConnError(ev.AccountID, msg)
@@ -598,12 +605,16 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 		return
 	}
 
+	parent := a.accountContext(accountID)
 	go func(rec store.AccountRecord, folder string) {
 		defer releaseKey()
-		ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 
 		syncedFolders, err := a.syncEngine.SyncFolders(ctx, rec)
+		if parent.Err() != nil {
+			return
+		}
 		if err != nil {
 			a.setAccountConnError(rec.ID, err.Error())
 			a.setToast("同步文件夹失败：" + err.Error())
@@ -616,6 +627,9 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 			return
 		}
 		res, err := a.syncEngine.SyncFolder(ctx, rec, targetFolder, msync.DefaultPageSize)
+		if parent.Err() != nil {
+			return
+		}
 		if err != nil {
 			a.setAccountConnError(rec.ID, err.Error())
 			a.setToast("同步邮件失败：" + err.Error())
@@ -680,6 +694,7 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 	a.mu.Unlock()
 	a.invalidate()
 
+	parent := a.accountContext(accountID)
 	go func(accID, fName, fKey string) {
 		finishErr := func(msg string) {
 			a.mu.Lock()
@@ -714,7 +729,7 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(a.accountContext(target.ID), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		_, hasMore, err := a.syncEngine.LoadOlderPage(ctx, *target, fName, msync.DefaultPageSize)
 		if err != nil {
@@ -769,8 +784,9 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		UID:         m.Key.UID,
 	}
 
+	parent := a.accountContext(accRec.ID)
 	go func(rec store.AccountRecord) {
-		ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 
 		bodyRec, inlines, err := a.syncEngine.FetchBody(ctx, rec, id)
@@ -863,9 +879,11 @@ func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sam
 	a.dwellGen++
 	dwellGen := a.dwellGen
 	var recCopy store.AccountRecord
+	var parent context.Context
 	hasRealAcc := rec != nil
 	if hasRealAcc {
 		recCopy = *rec
+		parent = a.accountContext(rec.ID)
 	}
 	a.dwellTimer = time.AfterFunc(a.dwellDelay(), func() {
 		a.mu.Lock()
@@ -885,7 +903,7 @@ func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sam
 
 		if hasRealAcc && a.syncEngine != nil && !a.useSampleFallback {
 			go func() {
-				ctx, cancel := context.WithTimeout(a.accountContext(recCopy.ID), 15*time.Second)
+				ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 				defer cancel()
 				if err := a.syncEngine.SetSeen(ctx, recCopy, store.MessageIdentity{
 					AccountID:   m.Key.AccountID,
@@ -956,7 +974,7 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 			break
 		}
 	}
-	if accRec == nil {
+	if accRec == nil || !accRec.Enabled {
 		cancel()
 		resetLoading()
 		return
@@ -1046,6 +1064,7 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 	if home != "" {
 		defaultPath = filepath.Join(home, "Downloads", safeName)
 	}
+	parent := a.accountContext(accRec.ID)
 	go func(rec store.AccountRecord) {
 		dst, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Parent:      a.win,
@@ -1053,10 +1072,10 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 			DefaultPath: defaultPath,
 			ButtonLabel: "保存",
 		})
-		if err != nil || dst == "" {
+		if err != nil || dst == "" || parent.Err() != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(a.accountContext(rec.ID), 60*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 		defer cancel()
 		_, data, err := a.syncEngine.FetchAttachment(ctx, rec, store.MessageIdentity{
 			AccountID:   m.Key.AccountID,
