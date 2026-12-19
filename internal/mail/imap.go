@@ -20,7 +20,7 @@ import (
 )
 
 // 直接使用 Go 工具构建时保留默认版本，打包时由链接器注入应用版本。
-var clientVersion = "0.1.1"
+var clientVersion = "0.2.0"
 
 // ProviderSpec describes connection defaults for each supported email provider (design 0003).
 type ProviderSpec struct {
