@@ -70,6 +70,7 @@ type Scheduler struct {
 
 	mu      sync.Mutex
 	workers map[string]*accountWorker
+	live    map[string]map[*accountWorker]struct{} // 所有未退出的任务，包括已取消的旧任务
 	onEvent func(SyncEvent)
 	stopped bool
 }
@@ -84,6 +85,7 @@ func NewScheduler(engine *Engine, db *store.DB, onEvent func(SyncEvent)) *Schedu
 		BaseBackoff:  DefaultBaseBackoff,
 		MaxBackoff:   DefaultMaxBackoff,
 		workers:      make(map[string]*accountWorker),
+		live:         make(map[string]map[*accountWorker]struct{}),
 		onEvent:      onEvent,
 	}
 }
@@ -105,7 +107,7 @@ func (s *Scheduler) Reconcile() error {
 
 	enabled := make(map[string]store.AccountRecord, len(recs))
 	for _, r := range recs {
-		if r.Enabled {
+		if r.Enabled && !s.engine.IsAccountBlocked(r.ID) {
 			enabled[r.ID] = r
 		}
 	}
@@ -119,7 +121,7 @@ func (s *Scheduler) Reconcile() error {
 
 	// Start workers for newly enabled accounts.
 	for id, rec := range enabled {
-		if _, exists := s.workers[id]; exists {
+		if _, exists := s.workers[id]; exists || s.engine.IsAccountBlocked(id) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -129,6 +131,10 @@ func (s *Scheduler) Reconcile() error {
 			refreshCh: make(chan struct{}, 1),
 		}
 		s.workers[id] = w
+		if s.live[id] == nil {
+			s.live[id] = make(map[*accountWorker]struct{})
+		}
+		s.live[id][w] = struct{}{}
 		go s.runWorker(ctx, rec.ID, w)
 	}
 	s.mu.Unlock()
@@ -149,6 +155,10 @@ func (s *Scheduler) ActiveWorkerCount() int {
 // RefreshAccount coalesces and triggers an immediate sync on accountID if it is enabled.
 func (s *Scheduler) RefreshAccount(accountID string) {
 	s.mu.Lock()
+	if s.engine.IsAccountBlocked(accountID) {
+		s.mu.Unlock()
+		return
+	}
 	w, ok := s.workers[accountID]
 	s.mu.Unlock()
 	if !ok {
@@ -161,11 +171,14 @@ func (s *Scheduler) RefreshAccount(accountID string) {
 	}
 }
 
-// RefreshAllEnabled wakes all enabled account workers (strictly skipping paused accounts).
+// RefreshAllEnabled 只唤醒已启用且未在移除中的账户。
 func (s *Scheduler) RefreshAllEnabled() {
 	s.mu.Lock()
 	ws := make([]*accountWorker, 0, len(s.workers))
-	for _, w := range s.workers {
+	for id, w := range s.workers {
+		if s.engine.IsAccountBlocked(id) {
+			continue
+		}
 		ws = append(ws, w)
 	}
 	s.mu.Unlock()
@@ -188,14 +201,31 @@ func (s *Scheduler) NotifyWakeOrNetworkRecovery() {
 // immediately tearing down any active sockets and tasks for accountID.
 func (s *Scheduler) RestartAccount(accountID string) {
 	s.StopAccount(accountID)
+	if s.engine.IsAccountBlocked(accountID) {
+		return
+	}
 	_ = s.Reconcile()
 }
 
 // StopAccount cancels and waits for an account's worker immediately (on pause or remove),
 // also tearing down any in-flight tasks or open IMAP sessions for accountID.
 func (s *Scheduler) StopAccount(accountID string) {
-	if done := s.CancelAccount(accountID); done != nil {
-		<-done
+	s.mu.Lock()
+	delete(s.workers, accountID)
+	ws := make([]*accountWorker, 0, len(s.live[accountID]))
+	for w := range s.live[accountID] {
+		ws = append(ws, w)
+	}
+	s.mu.Unlock()
+
+	for _, w := range ws {
+		w.cancel()
+	}
+	if s.engine != nil {
+		s.engine.CancelAccount(accountID)
+	}
+	for _, w := range ws {
+		<-w.done
 	}
 }
 
@@ -219,8 +249,7 @@ func (s *Scheduler) cancelAccountLocked(accountID string) <-chan struct{} {
 	return nil
 }
 
-// FlushBeforeQuit briefly attempts to commit pending \Seen ops for all enabled accounts
-// (strictly skipping manually paused accounts) before application exit.
+// FlushBeforeQuit 退出前限时提交已读更改，跳过暂停或正在移除的账户。
 func (s *Scheduler) FlushBeforeQuit(timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
@@ -234,7 +263,7 @@ func (s *Scheduler) FlushBeforeQuit(timeout time.Duration) {
 
 	var wg sync.WaitGroup
 	for _, r := range recs {
-		if !r.Enabled {
+		if !r.Enabled || s.engine.IsAccountBlocked(r.ID) {
 			continue
 		}
 		wg.Add(1)
@@ -251,13 +280,17 @@ func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	s.stopped = true
 	ws := make([]*accountWorker, 0, len(s.workers))
-	for id, w := range s.workers {
-		w.cancel()
-		ws = append(ws, w)
-		delete(s.workers, id)
+	clear(s.workers)
+	for _, set := range s.live {
+		for w := range set {
+			ws = append(ws, w)
+		}
 	}
 	s.mu.Unlock()
 
+	for _, w := range ws {
+		w.cancel()
+	}
 	s.engine.CancelAllAccounts()
 	for _, w := range ws {
 		<-w.done
@@ -289,6 +322,12 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 		w.cancel()
 		s.mu.Lock()
 		s.removeWorkerLocked(accountID, w)
+		if set := s.live[accountID]; set != nil {
+			delete(set, w)
+			if len(set) == 0 {
+				delete(s.live, accountID)
+			}
+		}
 		s.mu.Unlock()
 		close(w.done)
 	}()
@@ -312,6 +351,11 @@ func (s *Scheduler) runWorker(ctx context.Context, accountID string, w *accountW
 			return
 		}
 		s.mu.Lock()
+		if s.stopped || s.engine.IsAccountBlocked(accountID) {
+			s.removeWorkerLocked(accountID, w)
+			s.mu.Unlock()
+			return
+		}
 		current, err := s.db.GetAccount(accountID)
 		if err == nil && (current == nil || !current.Enabled) {
 			s.removeWorkerLocked(accountID, w)
@@ -433,8 +477,12 @@ func (s *Scheduler) waitWithIdleOrPoll(ctx context.Context, acc store.AccountRec
 		idleOpts.TLSConfig = baseOpts.TLSConfig
 	}
 
-	acc, err := s.engine.enabledAccount(ctx, acc.ID)
+	accountID := acc.ID
+	acc, err := s.engine.enabledAccount(ctx, accountID)
 	if err != nil {
+		if ctx.Err() != nil || s.engine.IsAccountBlocked(accountID) {
+			return false
+		}
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 	spec, err := mail.ProviderByID(acc.Provider)
@@ -443,9 +491,15 @@ func (s *Scheduler) waitWithIdleOrPoll(ctx context.Context, acc store.AccountRec
 	}
 	policy, err := s.db.EffectivePolicy(ctx, acc, s.engine.secrets)
 	if err != nil {
+		if ctx.Err() != nil || s.engine.IsAccountBlocked(acc.ID) {
+			return false
+		}
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 
+	if ctx.Err() != nil || s.engine.IsAccountBlocked(acc.ID) {
+		return false
+	}
 	// 仅限制建连时间，建立后由账户上下文控制会话生命周期。
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	defer dialCancel()
@@ -453,11 +507,20 @@ func (s *Scheduler) waitWithIdleOrPoll(ctx context.Context, acc store.AccountRec
 	sess, err := mail.DialIMAP(dialCtx, s.engine.dialer, policy, spec, idleOpts)
 	dialTimer.Stop()
 	if err != nil {
+		if ctx.Err() != nil || s.engine.IsAccountBlocked(acc.ID) {
+			return false
+		}
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 	defer sess.Close()
+	if !s.engine.registerSession(acc.ID, sess) {
+		return false
+	}
 	if err := s.engine.authenticateSession(dialCtx, acc, sess); err != nil {
 		_ = sess.Close()
+		if ctx.Err() != nil || s.engine.IsAccountBlocked(acc.ID) {
+			return false
+		}
 		return waitOrRefresh(ctx, pollInterval, refreshCh)
 	}
 	if spec.RequiresIMAPID || sess.Client.Caps().Has(imap.CapID) {

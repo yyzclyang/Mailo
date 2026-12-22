@@ -74,6 +74,7 @@ type Folder struct {
 // Account represents a mail account in the sidebar.
 type Account struct {
 	ID          string
+	GroupID     string
 	Provider    string // gmail | outlook | qq | 163
 	UsesOAuth   bool
 	Email       string

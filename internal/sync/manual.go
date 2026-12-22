@@ -40,6 +40,18 @@ type accountCancelEntry struct {
 	cancel context.CancelFunc
 }
 
+var canceledAccountCtx = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
+// ErrAccountUnavailable 表示账户当前已暂停、正在移除或已删除，禁止新操作或联网。
+var ErrAccountUnavailable = errors.New("账户已暂停或移除")
+
+// ErrAccountRemoved 表示账户已从本地数据库移除，不再写入或重建记录。
+var ErrAccountRemoved = errors.New("账户已移除")
+
 // Engine executes IMAP folder listing, pagination, body/attachment loading, and
 // bidirectional \Seen flag synchronization for real accounts.
 type Engine struct {
@@ -58,6 +70,7 @@ type Engine struct {
 	folderLocks map[string]*sync.Mutex                // per-account serialization for LIST / folder reconcile
 	accCtxs     map[string]accountCancelEntry         // per-account cancellable root contexts
 	sessions    map[string]map[*mail.Session]struct{} // active IMAP sessions per account
+	blocked     map[string]bool                       // 正在移除中的账户屏蔽表，禁止新建上下文、会话与联网任务
 }
 
 // NewEngine creates a sync Engine backed by db, secrets, and dialer.
@@ -70,6 +83,7 @@ func NewEngine(db *store.DB, secrets macos.SecretStore, dialer *netx.Dialer) *En
 		folderLocks: make(map[string]*sync.Mutex),
 		accCtxs:     make(map[string]accountCancelEntry),
 		sessions:    make(map[string]map[*mail.Session]struct{}),
+		blocked:     make(map[string]bool),
 	}
 }
 
@@ -137,11 +151,56 @@ func (e *Engine) guardFolderVerified(accountID, folderName string) error {
 	return nil
 }
 
+// MarkAccountBlocked 仅在内存中标记账户进入移除屏蔽态并取消现有根上下文，不执行网络关闭，避免阻塞调用方主线程。
+func (e *Engine) MarkAccountBlocked(accountID string) {
+	if accountID == "" {
+		return
+	}
+	e.accMu.Lock()
+	if e.blocked == nil {
+		e.blocked = make(map[string]bool)
+	}
+	e.blocked[accountID] = true
+	var cancel context.CancelFunc
+	if entry, ok := e.accCtxs[accountID]; ok {
+		cancel = entry.cancel
+		delete(e.accCtxs, accountID)
+	}
+	e.accMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// UnblockAccount 解除指定账户的移除屏蔽态（删库失败恢复同步或删库完成清理表项时调用）。
+func (e *Engine) UnblockAccount(accountID string) {
+	if accountID == "" {
+		return
+	}
+	e.accMu.Lock()
+	delete(e.blocked, accountID)
+	e.accMu.Unlock()
+}
+
+// IsAccountBlocked 判断账户当前是否处于移除屏蔽态。
+func (e *Engine) IsAccountBlocked(accountID string) bool {
+	if accountID == "" {
+		return false
+	}
+	e.accMu.Lock()
+	blocked := e.blocked[accountID]
+	e.accMu.Unlock()
+	return blocked
+}
+
 // AccountContext returns the current cancellable root context for accountID.
 // Calling CancelAccount(accountID) cancels this context and closes all active sessions for the account.
 func (e *Engine) AccountContext(accountID string) context.Context {
 	e.accMu.Lock()
 	defer e.accMu.Unlock()
+	if e.blocked[accountID] {
+		return canceledAccountCtx
+	}
 	if entry, ok := e.accCtxs[accountID]; ok {
 		return entry.ctx
 	}
@@ -202,8 +261,12 @@ func (e *Engine) CancelAllAccounts() {
 	}
 }
 
-func (e *Engine) registerSession(accountID string, sess *mail.Session) {
+func (e *Engine) registerSession(accountID string, sess *mail.Session) bool {
 	e.accMu.Lock()
+	if e.blocked[accountID] {
+		e.accMu.Unlock()
+		return false
+	}
 	set := e.sessions[accountID]
 	if set == nil {
 		set = make(map[*mail.Session]struct{})
@@ -222,19 +285,23 @@ func (e *Engine) registerSession(accountID string, sess *mail.Session) {
 		}
 		e.accMu.Unlock()
 	})
+	return true
 }
 
-// 排队的任务可能持有暂停前的快照，联网前以当前账户状态和网络设置为准。
+// 排队的任务可能持有暂停或移除前的快照，联网前以当前屏蔽状态、账户状态和网络设置为准。
 func (e *Engine) enabledAccount(ctx context.Context, id string) (store.AccountRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return store.AccountRecord{}, err
+	}
+	if e.IsAccountBlocked(id) {
+		return store.AccountRecord{}, ErrAccountUnavailable
 	}
 	acc, err := e.db.GetAccount(id)
 	if err != nil {
 		return store.AccountRecord{}, err
 	}
-	if acc == nil || !acc.Enabled {
-		return store.AccountRecord{}, errors.New("账户已暂停或移除")
+	if acc == nil || !acc.Enabled || e.IsAccountBlocked(id) {
+		return store.AccountRecord{}, ErrAccountUnavailable
 	}
 	return *acc, ctx.Err()
 }
@@ -260,11 +327,20 @@ func (e *Engine) OpenSession(ctx context.Context, acc store.AccountRecord) (*mai
 		opts = e.ConnectOptionsFunc(acc)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.IsAccountBlocked(acc.ID) {
+		return nil, ErrAccountUnavailable
+	}
 	sess, err := mail.DialIMAP(ctx, e.dialer, policy, spec, opts)
 	if err != nil {
 		return nil, err
 	}
-	e.registerSession(acc.ID, sess)
+	if !e.registerSession(acc.ID, sess) {
+		_ = sess.Close()
+		return nil, ErrAccountUnavailable
+	}
 	if err := ctx.Err(); err != nil {
 		_ = sess.Close()
 		return nil, err
@@ -699,6 +775,9 @@ func (e *Engine) FetchBody(ctx context.Context, acc store.AccountRecord, id stor
 	if !acc.Enabled {
 		return nil, nil, errors.New("账户已暂停，启用后可加载正文")
 	}
+	if e.IsAccountBlocked(acc.ID) {
+		return nil, nil, ErrAccountUnavailable
+	}
 
 	plain, html, snippet, atts, inl, ok, err := e.fetchSelectiveBodyPeek(ctx, acc, id)
 	if err != nil {
@@ -749,6 +828,9 @@ func (e *Engine) FetchAttachment(ctx context.Context, acc store.AccountRecord, i
 	}
 	if !acc.Enabled {
 		return "", nil, errors.New("账户已暂停，启用后可下载附件")
+	}
+	if e.IsAccountBlocked(acc.ID) {
+		return "", nil, ErrAccountUnavailable
 	}
 
 	// Fast path: fetch ONLY the target MIME part via BODY.PEEK[<PartID>] when recorded in metadata.
@@ -1133,16 +1215,42 @@ func (e *Engine) fetchRawMessagePeek(ctx context.Context, acc store.AccountRecor
 	return raw, nil
 }
 
-// SetSeen persists the local \Seen intent immediately and submits pending ops to the server
-// in per-account serialized order.
+// QueueAcceptedSeen 将已被界面接受的已读更改立即持久化到本地数据库，不依赖联网上下文；
+// 若账户已从数据库移除则返回 ErrAccountRemoved，绝不为已移除账户重建记录。
+func (e *Engine) QueueAcceptedSeen(id store.MessageIdentity, seen bool) error {
+	cur, err := e.db.GetAccount(id.AccountID)
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		return ErrAccountRemoved
+	}
+	_, err = e.db.QueuePendingFlagOp(id, seen)
+	return err
+}
+
+// SetSeen 拦截暂停与移除期间的新操作，先将已读更改持久化到本地待同步队列，再尝试联网同步。
 func (e *Engine) SetSeen(ctx context.Context, acc store.AccountRecord, id store.MessageIdentity, seen bool) error {
 	if !acc.Enabled {
+		return errors.New("账户已暂停")
+	}
+	if e.IsAccountBlocked(acc.ID) {
+		return ErrAccountUnavailable
+	}
+	cur, err := e.db.GetAccount(acc.ID)
+	if err != nil {
+		return err
+	}
+	if cur == nil {
+		return ErrAccountRemoved
+	}
+	if !cur.Enabled {
 		return errors.New("账户已暂停")
 	}
 	if _, err := e.db.QueuePendingFlagOp(id, seen); err != nil {
 		return err
 	}
-	_, err := e.SyncPendingOps(ctx, acc)
+	_, err = e.SyncPendingOps(ctx, *cur)
 	return err
 }
 
@@ -1153,9 +1261,18 @@ func (e *Engine) SyncPendingOps(ctx context.Context, acc store.AccountRecord) (i
 	if !acc.Enabled {
 		return 0, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if e.IsAccountBlocked(acc.ID) {
+		return 0, ErrAccountUnavailable
+	}
 	lock := e.accountLock(acc.ID)
 	lock.Lock()
 	defer lock.Unlock()
+	if e.IsAccountBlocked(acc.ID) {
+		return 0, ErrAccountUnavailable
+	}
 
 	ops, err := e.db.ListPendingFlagOps(acc.ID)
 	if err != nil || len(ops) == 0 {

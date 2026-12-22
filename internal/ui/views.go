@@ -68,6 +68,7 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
 	paused := acc != nil && !acc.Enabled
+	deleting := acc != nil && a.deletingAccounts[acc.ID]
 	a.mu.Unlock()
 
 	bar := c.TitleBar()
@@ -107,7 +108,7 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 				a.mu.Unlock()
 				a.savePrefs()
 			}
-			if iconAction(c, "tb-refresh", svgRefresh, "刷新当前账户 (⌘R)", paused || acc == nil, p) {
+			if iconAction(c, "tb-refresh", svgRefresh, "刷新当前账户 (⌘R)", paused || deleting || acc == nil, p) {
 				a.triggerRefreshCurrent()
 			}
 
@@ -238,10 +239,13 @@ type sidebarFolderSnap struct {
 
 type sidebarAccountSnap struct {
 	ID               string
+	GroupID          string
 	Provider         string
 	Email            string
+	DisplayName      string
 	Label            string
 	Enabled          bool
+	Deleting         bool
 	Expanded         bool
 	ConnError        string
 	HasInbox         bool
@@ -251,21 +255,86 @@ type sidebarAccountSnap struct {
 	ValidateAcc      *sample.Account
 }
 
-func (a *PrototypeApp) snapshotSidebarLocked() ([]sidebarAccountSnap, string, string) {
-	snaps := make([]sidebarAccountSnap, 0, len(a.state.Accounts))
+type sidebarGroupSnap struct {
+	ID                    string
+	Name                  string
+	SidebarCollapsed      bool
+	UnreadCount           int
+	HasActiveAccount      bool
+	Accounts              []sidebarAccountSnap
+	LastVisibleAccountID  string
+	LastVisibleFolderName string
+}
+
+type sidebarSnapshot struct {
+	Groups      []sidebarGroupSnap
+	Ungrouped   []sidebarAccountSnap
+	ValGroups   []*AccountGroup
+	ValAccounts []*sample.Account
+	DeletingIDs map[string]bool
+	SelAccID    string
+	SelFolder   string
+	TotalAccs   int
+}
+
+func (a *PrototypeApp) snapshotSidebarLocked() sidebarSnapshot {
+	valGroups := make([]*AccountGroup, 0, len(a.state.Groups))
+	groupIndex := make(map[string]int, len(a.state.Groups))
+	groupSnaps := make([]sidebarGroupSnap, 0, len(a.state.Groups))
+	for _, g := range a.state.Groups {
+		if g == nil {
+			continue
+		}
+		groupIndex[g.ID] = len(groupSnaps)
+		valGroups = append(valGroups, &AccountGroup{
+			ID:                g.ID,
+			Name:              g.Name,
+			SidebarCollapsed:  g.SidebarCollapsed,
+			SettingsCollapsed: g.SettingsCollapsed,
+		})
+		groupSnaps = append(groupSnaps, sidebarGroupSnap{
+			ID:               g.ID,
+			Name:             g.Name,
+			SidebarCollapsed: g.SidebarCollapsed,
+			UnreadCount:      a.state.GroupSidebarUnread(g.ID),
+			HasActiveAccount: g.SidebarCollapsed && a.state.GroupHasActiveAccount(g.ID),
+		})
+	}
+
+	deletingIDs := make(map[string]bool, len(a.deletingAccounts))
+	for id, active := range a.deletingAccounts {
+		if active {
+			deletingIDs[id] = true
+		}
+	}
+
+	valAccounts := make([]*sample.Account, 0, len(a.state.Accounts))
+	var ungrouped []sidebarAccountSnap
+	totalAccs := 0
+
 	for _, acc := range a.state.Accounts {
 		if acc == nil {
 			continue
 		}
+		totalAccs++
+		gid := acc.GroupID
+		if gid != "" {
+			if _, ok := groupIndex[gid]; !ok {
+				gid = ""
+			}
+		}
 		snap := sidebarAccountSnap{
-			ID:        acc.ID,
-			Provider:  acc.Provider,
-			Email:     acc.Email,
-			Label:     acc.Label(),
-			Enabled:   acc.Enabled,
-			Expanded:  acc.Expanded,
-			ConnError: acc.ConnError,
-			Folders:   make([]sidebarFolderSnap, 0, len(acc.Folders)),
+			ID:          acc.ID,
+			GroupID:     gid,
+			Provider:    acc.Provider,
+			Email:       acc.Email,
+			DisplayName: acc.DisplayName,
+			Label:       acc.Label(),
+			Enabled:     acc.Enabled,
+			Deleting:    deletingIDs[acc.ID],
+			Expanded:    acc.Expanded,
+			ConnError:   acc.ConnError,
+			Folders:     make([]sidebarFolderSnap, 0, len(acc.Folders)),
 		}
 		if inbox := acc.Inbox(); inbox != nil {
 			snap.HasInbox = true
@@ -316,12 +385,44 @@ func (a *PrototypeApp) snapshotSidebarLocked() ([]sidebarAccountSnap, string, st
 		}
 		snap.ValidateAcc = &sample.Account{
 			ID:       acc.ID,
+			GroupID:  gid,
 			Provider: acc.Provider,
 			Folders:  valFolders,
 		}
-		snaps = append(snaps, snap)
+		valAccounts = append(valAccounts, &sample.Account{
+			ID:      acc.ID,
+			GroupID: gid,
+		})
+		if idx, ok := groupIndex[gid]; ok {
+			groupSnaps[idx].Accounts = append(groupSnaps[idx].Accounts, snap)
+		} else {
+			ungrouped = append(ungrouped, snap)
+		}
 	}
-	return snaps, a.state.SelectedAccountID, a.state.SelectedFolder
+
+	// 计算每个展开分组的最后一个可见行，供整组拖动排在后面时把横线画到子树最底部。
+	for i := range groupSnaps {
+		gs := &groupSnaps[i]
+		if gs.SidebarCollapsed || len(gs.Accounts) == 0 {
+			continue
+		}
+		lastAcc := gs.Accounts[len(gs.Accounts)-1]
+		gs.LastVisibleAccountID = lastAcc.ID
+		if lastAcc.Expanded && len(lastAcc.Folders) > 0 {
+			gs.LastVisibleFolderName = lastAcc.Folders[len(lastAcc.Folders)-1].Name
+		}
+	}
+
+	return sidebarSnapshot{
+		Groups:      groupSnaps,
+		Ungrouped:   ungrouped,
+		ValGroups:   valGroups,
+		ValAccounts: valAccounts,
+		DeletingIDs: deletingIDs,
+		SelAccID:    a.state.SelectedAccountID,
+		SelFolder:   a.state.SelectedFolder,
+		TotalAccs:   totalAccs,
+	}
 }
 
 func lastSiblingForSource(acc *sample.Account, srcName string) string {
@@ -374,9 +475,55 @@ func accountTooltip(c *ui.Context, p Palette, row, trigger ui.Element, text stri
 	})
 }
 
+func (a *PrototypeApp) renderSidebarInlineInput(c *ui.Context, p Palette, key, placeholder string, leftPad float32, disabled bool, leading func()) {
+	ui.Column(c.Key(key+"-wrap")).Padding(2, 4, 2, leftPad).Gap(3).Children(func() {
+		ui.Row(c.Key(key+"-box")).
+			Height(28).
+			Padding(0, 8).
+			Gap(5).
+			Radius(7).
+			Background(p.Content).
+			Border(1.5, p.Accent).
+			AlignItems(ui.Center).
+			Children(func() {
+				if leading != nil {
+					leading()
+				}
+				inp := ui.TextInputBase(c.Key(key), &a.sidebarEdit.draft).
+					Bind(&a.sidebarEditHandle).
+					Grow(1).
+					FontSize(12).
+					TextColor(p.Text).
+					Placeholder(placeholder).
+					Disabled(disabled)
+				if !disabled {
+					if a.sidebarEdit.needFocus {
+						a.sidebarEditHandle.Focus()
+						a.sidebarEdit.needFocus = false
+					}
+					if inp.Changed() {
+						a.sidebarEdit.errMsg = ""
+					}
+					if inp.Shortcut(0, ui.KeyEscape) {
+						a.cancelSidebarEdit()
+						return
+					}
+					if inp.Submitted() {
+						a.commitSidebarEdit()
+						return
+					}
+				}
+			})
+		if a.sidebarEdit.errMsg != "" {
+			ui.Text(c, a.sidebarEdit.errMsg).FontSize(11).TextColor(p.Danger).Padding(0, 4)
+		}
+	})
+}
+
 func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 	const (
 		rowLeft     = 4
+		groupIndent = 8
 		arrowWidth  = 22
 		iconWidth   = 16
 		rowGap      = 5
@@ -385,20 +532,591 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 		depthStep   = 12
 	)
 	a.mu.Lock()
-	accounts, selAccID, selFolder := a.snapshotSidebarLocked()
+	snap := a.snapshotSidebarLocked()
+	prevFolderPreview := a.folderDropPreview
+	prevAccountPreview := a.accountDropPreview
+	prevGroupPreview := a.groupDropPreview
 	a.mu.Unlock()
 
 	if c.KeyDown(ui.KeyEscape) {
-		a.folderDragCanceled = true
-		a.folderDropPreview = nil
+		if a.sidebarEdit.kind != sidebarEditNone {
+			if a.sidebarEdit.kind != sidebarEditRenameAccount || !snap.DeletingIDs[a.sidebarEdit.targetID] {
+				a.cancelSidebarEdit()
+			}
+		} else {
+			a.folderDragCanceled = true
+			a.wasDraggingGroupedAcc = false
+			prevFolderPreview = nil
+			prevAccountPreview = nil
+			prevGroupPreview = nil
+			a.mu.Lock()
+			a.folderDropPreview = nil
+			a.accountDropPreview = nil
+			a.groupDropPreview = nil
+			a.mu.Unlock()
+		}
 	}
-	prevPreview := a.folderDropPreview
-	var nextPreview *FolderDropSpec
-	var pendingDrop *FolderDropSpec
+
+	var nextFolderPreview *FolderDropSpec
+	var pendingFolderDrop *FolderDropSpec
+	var nextAccountPreview *AccountDropSpec
+	var pendingAccountDrop *AccountDropSpec
+	var nextGroupPreview *GroupDropSpec
+	var pendingGroupDrop *GroupDropSpec
 	anyDragging := false
+	draggingGroupedAcc := false
+
+	blankContextMenu := func(m *ui.Menu) {
+		if m.Item("添加邮箱").ID("sb-blank-add").Chosen() {
+			a.openAddAccount()
+		}
+		if m.Item("新建分组").ID("sb-blank-new-group").Chosen() {
+			a.beginCreateGroup()
+		}
+	}
+
+	halfInsertAfter := func(el ui.Element) bool {
+		_, py, over := el.PointerPosition()
+		h := el.Bounds().H
+		if over && h > 0 && py < h/2 {
+			return false
+		}
+		return true
+	}
+
+	renderAccountAndFolders := func(accSnap sidebarAccountSnap, parentGroup *sidebarGroupSnap) {
+		accLeft := float32(rowLeft)
+		if accSnap.GroupID != "" {
+			accLeft += groupIndent
+		}
+
+		isEditingAcc := a.sidebarEdit.kind == sidebarEditRenameAccount && a.sidebarEdit.targetID == accSnap.ID
+		if isEditingAcc {
+			a.renderSidebarInlineInput(c, p, "sb-ren-acc-"+accSnap.ID, "留空恢复完整邮箱地址", accLeft, accSnap.Deleting, func() {
+				renderProviderIcon(c, accSnap.Provider, iconWidth)
+			})
+		} else {
+			isActiveAcc := snap.SelAccID == accSnap.ID
+			// High-contrast active pill sits on the collapsed account row OR on its active expanded folder (never both).
+			isAccountPill := isActiveAcc && !accSnap.Expanded
+			textCol := p.Text
+			mutedCol := p.TextMuted
+			row := ui.Row(c.Key("acc-"+accSnap.ID)).
+				Padding(3.5, 8, 3.5, accLeft).
+				Gap(rowGap).
+				Radius(8).
+				AlignItems(ui.Center).
+				Cursor(ui.CursorPointer)
+			accountTooltip(c, p, row, row, accSnap.Email)
+			if isAccountPill {
+				row.Background(p.SidebarActiveBg)
+				textCol = p.SidebarActiveText
+				mutedCol = p.SidebarActiveText.Alpha(0.72)
+			} else if row.Hovered() {
+				row.Background(p.Hover)
+			}
+
+			row.ContextMenu(func(m *ui.Menu) {
+				m.Submenu("移动到分组", func(sub *ui.Menu) {
+					for _, g := range snap.Groups {
+						grpID := g.ID
+						if sub.Item(g.Name).ID("mv-grp-"+grpID).Checked(accSnap.GroupID == grpID).Disabled(accSnap.Deleting).Chosen() && !accSnap.Deleting {
+							a.moveAccountToGroup(accSnap.ID, grpID)
+						}
+					}
+					if len(snap.Groups) > 0 {
+						sub.Separator()
+					}
+					if sub.Item("未分组").ID("mv-ungrouped").Checked(accSnap.GroupID == "").Disabled(accSnap.Deleting).Chosen() && !accSnap.Deleting {
+						a.moveAccountToGroup(accSnap.ID, "")
+					}
+				}).Disabled(accSnap.Deleting)
+				if m.Item("重命名邮箱").ID("acc-rename").Disabled(accSnap.Deleting).Chosen() && !accSnap.Deleting {
+					a.beginRenameSidebarAccount(accSnap.ID, accSnap.DisplayName)
+				}
+				if m.Item("新建分组").ID("acc-new-group").Chosen() {
+					a.beginCreateGroup()
+				}
+			})
+
+			accLineBefore := prevAccountPreview != nil && prevAccountPreview.Kind == accountDropRelative &&
+				prevAccountPreview.AnchorAccountID == accSnap.ID && !prevAccountPreview.InsertAfter
+			accLineAfter := prevAccountPreview != nil && prevAccountPreview.Kind == accountDropRelative &&
+				prevAccountPreview.AnchorAccountID == accSnap.ID && prevAccountPreview.InsertAfter &&
+				(!accSnap.Expanded || len(accSnap.Folders) == 0)
+			grpLineAfterOnAcc := parentGroup != nil && prevGroupPreview != nil &&
+				prevGroupPreview.TargetGroupID == parentGroup.ID && prevGroupPreview.InsertAfter &&
+				parentGroup.LastVisibleAccountID == accSnap.ID && parentGroup.LastVisibleFolderName == ""
+
+			var expandClicked bool
+			row.Children(func() {
+				chevIcon := svgChevronRight
+				if accSnap.Expanded {
+					chevIcon = svgChevronDown
+				}
+				// 仅放大箭头热区（22×22），不包裹服务商图标；点图标或邮箱名仍打开收件箱。
+				chev := ui.Row(c.Key("exp-" + accSnap.ID)).
+					Width(arrowWidth).Height(22).Radius(6).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+				if chev.Hovered() {
+					if isAccountPill {
+						chev.Background(p.SidebarActiveText.Alpha(0.14))
+					} else {
+						chev.Background(p.Hover)
+					}
+				}
+				if chev.Clicked() {
+					expandClicked = true
+				}
+				chev.Children(func() {
+					ui.Icon(c, chevIcon).FontSize(10.5).TextColor(mutedCol)
+				})
+
+				renderProviderIcon(c, accSnap.Provider, iconWidth)
+
+				lbl := ui.Text(c, accSnap.Label).
+					FontSize(12).
+					TextColor(textCol).
+					SingleLine().
+					MinWidth(0).
+					Grow(1)
+				if isActiveAcc {
+					lbl.Bold()
+				}
+
+				showStatus := func(icon *ui.SVG, col ui.Color, tip string) {
+					status := ui.Icon(c, icon).FontSize(13).TextColor(col).Shrink(0)
+					accountTooltip(c, p, row, status, tip)
+				}
+				if accSnap.Deleting {
+					showStatus(svgClock, mutedCol, "移除中...")
+				} else if !accSnap.Enabled {
+					showStatus(svgCirclePause, mutedCol, "已暂停")
+				} else if accSnap.HasInbox && !accSnap.InboxUnreadKnown {
+					showStatus(svgClock, mutedCol, "待同步")
+				} else if accSnap.ConnError != "" {
+					warnCol := ui.RGB(0xB4, 0x68, 0x00)
+					// 选中背景与当前主题明暗相反。
+					if p.Dark != isAccountPill {
+						warnCol = ui.RGB(0xFF, 0xBF, 0x47)
+					}
+					showStatus(svgCircleAlert, warnCol, accSnap.ConnError)
+				} else if accSnap.HasInbox && accSnap.InboxUnreadCount > 0 {
+					ui.Textf(c, "%d", accSnap.InboxUnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
+				}
+
+				if accLineBefore {
+					ui.Box(c.Key("acc-drop-before-" + accSnap.ID)).
+						Absolute().Top(0).Left(accLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+				}
+				if accLineAfter {
+					ui.Box(c.Key("acc-drop-after-" + accSnap.ID)).
+						Absolute().Bottom(0).Left(accLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+				}
+				if grpLineAfterOnAcc {
+					ui.Box(c.Key("grp-drop-after-acc-" + accSnap.ID)).
+						Absolute().Bottom(0).Left(rowLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+				}
+			})
+
+			if !accSnap.Deleting {
+				row.Drag(accountDragPayload{AccountID: accSnap.ID})
+				if row.Dragging() {
+					anyDragging = true
+					if accSnap.GroupID != "" {
+						draggingGroupedAcc = true
+					}
+				}
+			}
+
+			if payload, ok := ui.DragOver[accountDragPayload](row); ok {
+				anyDragging = true
+				if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] {
+					if spec, valid := ValidateAccountDropRelative(snap.ValGroups, snap.ValAccounts, payload.AccountID, accSnap.GroupID, accSnap.ID, halfInsertAfter(row)); valid {
+						specCopy := spec
+						nextAccountPreview = &specCopy
+					}
+				}
+			}
+			if payload, ok := ui.Drop[accountDragPayload](row); ok {
+				if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] {
+					if spec, valid := ValidateAccountDropRelative(snap.ValGroups, snap.ValAccounts, payload.AccountID, accSnap.GroupID, accSnap.ID, halfInsertAfter(row)); valid {
+						specCopy := spec
+						pendingAccountDrop = &specCopy
+					}
+				}
+			}
+			if accSnap.GroupID != "" {
+				if payload, ok := ui.DragOver[groupDragPayload](row); ok {
+					anyDragging = true
+					if !a.folderDragCanceled {
+						if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, accSnap.GroupID, true); valid {
+							specCopy := spec
+							nextGroupPreview = &specCopy
+						}
+					}
+				}
+				if payload, ok := ui.Drop[groupDragPayload](row); ok {
+					if !a.folderDragCanceled {
+						if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, accSnap.GroupID, true); valid {
+							specCopy := spec
+							pendingGroupDrop = &specCopy
+						}
+					}
+				}
+			}
+
+			if expandClicked {
+				a.mu.Lock()
+				for _, item := range a.state.Accounts {
+					if item.ID == accSnap.ID {
+						item.Expanded = !item.Expanded
+						break
+					}
+				}
+				a.mu.Unlock()
+			} else if row.Clicked() {
+				a.mu.Lock()
+				changed := a.state.SelectAccount(accSnap.ID)
+				if changed {
+					a.resetListScrollLocked()
+					a.cancelDwellLocked()
+					a.cancelRemoteImageFetchLocked()
+				}
+				dark := a.darkMode
+				a.mu.Unlock()
+				if changed {
+					a.clearReader(dark)
+				}
+			}
+		}
+
+		if accSnap.Expanded {
+			for j := range accSnap.Folders {
+				fSnap := accSnap.Folders[j]
+				isLastVisibleFolder := j == len(accSnap.Folders)-1
+				// 折叠箭头占用图标左侧的预留空间，同级图标始终居中对齐。
+				indent := accLeft + float32(arrowWidth+rowGap+folderInset+fSnap.DisplayDepth*depthStep)
+				isInbox := store.IsInboxFolder(fSnap.Name, fSnap.NoSelect)
+
+				lineBeforeMatch := prevFolderPreview != nil && prevFolderPreview.AccountID == accSnap.ID && prevFolderPreview.LineRowName == fSnap.Name && !prevFolderPreview.LineAfter
+				lineAfterMatch := prevFolderPreview != nil && prevFolderPreview.AccountID == accSnap.ID && prevFolderPreview.LineAfter &&
+					(prevFolderPreview.LineRowName == fSnap.Name || (fSnap.Collapsed && prevFolderPreview.LineRowName == fSnap.SubtreeEndName))
+				accLineAfterOnFolder := isLastVisibleFolder && prevAccountPreview != nil &&
+					prevAccountPreview.Kind == accountDropRelative &&
+					prevAccountPreview.AnchorAccountID == accSnap.ID && prevAccountPreview.InsertAfter
+				grpLineAfterOnFolder := parentGroup != nil && prevGroupPreview != nil &&
+					prevGroupPreview.TargetGroupID == parentGroup.ID && prevGroupPreview.InsertAfter &&
+					parentGroup.LastVisibleAccountID == accSnap.ID && parentGroup.LastVisibleFolderName == fSnap.Name
+
+				renderOverlayDropLines := func() {
+					// 使用绝对定位覆盖绘制插入线，不改变列表布局与指针命中区，避免边界闪烁。
+					if lineBeforeMatch {
+						ui.Box(c.Key("f-drop-before-" + accSnap.ID + "-" + fSnap.Name)).
+							Absolute().Top(0).Left(indent).Right(10).Height(2).Radius(1).Background(p.Accent)
+					}
+					if lineAfterMatch {
+						ui.Box(c.Key("f-drop-after-" + accSnap.ID + "-" + fSnap.Name)).
+							Absolute().Bottom(0).Left(indent).Right(10).Height(2).Radius(1).Background(p.Accent)
+					}
+					if accLineAfterOnFolder {
+						ui.Box(c.Key("acc-drop-after-f-" + accSnap.ID + "-" + fSnap.Name)).
+							Absolute().Bottom(0).Left(accLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+					}
+					if grpLineAfterOnFolder {
+						ui.Box(c.Key("grp-drop-after-f-" + accSnap.ID + "-" + fSnap.Name)).
+							Absolute().Bottom(0).Left(rowLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+					}
+				}
+
+				var fRow ui.Element
+				var folderToggleClicked bool
+				rowIndent := indent
+				if fSnap.HasChildren {
+					rowIndent -= arrowWidth + rowGap
+				}
+				if fSnap.NoSelect {
+					fRow = ui.Row(c.Key("f-ns-"+accSnap.ID+"-"+fSnap.Name)).
+						Padding(3, 10, 3, rowIndent).
+						Gap(rowGap).
+						Radius(6).
+						AlignItems(ui.Center)
+					if fSnap.HasChildren {
+						fRow.Cursor(ui.CursorPointer)
+						if fRow.Hovered() {
+							fRow.Background(p.Hover)
+						}
+					}
+					if fSnap.DuplicateDisplayName || fSnap.FlattenedFromVirtualRoot || fSnap.DisplayName != fSnap.Name {
+						fRow.Tooltip(fSnap.Name)
+					}
+					fRow.Children(func() {
+						if fSnap.HasChildren {
+							chevIcon := svgChevronDown
+							if fSnap.Collapsed {
+								chevIcon = svgChevronRight
+							}
+							chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
+								Width(arrowWidth).Height(18).Radius(5).
+								Margin(0, -arrowShift, 0, arrowShift).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+							if chev.Clicked() {
+								folderToggleClicked = true
+							}
+							chev.Children(func() {
+								ui.Icon(c, chevIcon).FontSize(9.5).TextColor(p.TextSub)
+							})
+						}
+						nsColor := p.TextSub
+						if fSnap.HasSelectedDescendant {
+							nsColor = p.Text
+						}
+						nsText := ui.Text(c, fSnap.DisplayName).FontSize(11).TextColor(nsColor).SingleLine().MinWidth(0).Grow(1)
+						if fSnap.HasSelectedDescendant {
+							nsText.Bold()
+							ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
+						}
+						renderOverlayDropLines()
+					})
+					if fSnap.HasChildren && (folderToggleClicked || fRow.Clicked()) {
+						a.mu.Lock()
+						a.state.ToggleFolderCollapsed(accSnap.ID, fSnap.Name)
+						a.mu.Unlock()
+					}
+				} else {
+					isSelFolder := snap.SelAccID == accSnap.ID && snap.SelFolder == fSnap.Name
+					fPadTop := float32(6)
+					if fSnap.HasChildren {
+						fPadTop = 4
+					}
+					fRow = ui.Row(c.Key("f-"+accSnap.ID+"-"+fSnap.Name)).
+						Padding(fPadTop, 10, fPadTop, rowIndent).
+						Gap(rowGap).
+						Radius(8).
+						AlignItems(ui.Center).
+						Cursor(ui.CursorPointer)
+					if fSnap.DuplicateDisplayName || fSnap.FlattenedFromVirtualRoot || fSnap.DisplayName != fSnap.Name {
+						fRow.Tooltip(fSnap.Name)
+					}
+					if isSelFolder {
+						fRow.Background(p.SidebarActiveBg)
+					} else if fRow.Hovered() {
+						fRow.Background(p.Hover)
+					}
+					fRow.Children(func() {
+						icColor := p.TextMuted
+						lblColor := p.Text
+						badgeColor := p.TextMuted
+						if isSelFolder {
+							icColor = p.SidebarActiveText
+							lblColor = p.SidebarActiveText
+							badgeColor = p.SidebarActiveText
+						}
+						if fSnap.HasChildren {
+							chevIcon := svgChevronDown
+							if fSnap.Collapsed {
+								chevIcon = svgChevronRight
+							}
+							// 箭头热区独立于文件夹图标。
+							chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
+								Width(arrowWidth).Height(20).Radius(5).
+								Margin(0, -arrowShift, 0, arrowShift).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+							if chev.Hovered() {
+								if isSelFolder {
+									chev.Background(p.SidebarActiveText.Alpha(0.14))
+								} else {
+									chev.Background(p.Hover)
+								}
+							}
+							if chev.Clicked() {
+								folderToggleClicked = true
+							}
+							chev.Children(func() {
+								ui.Icon(c, chevIcon).FontSize(9.5).TextColor(icColor)
+							})
+						}
+						ui.Row(c).Width(iconWidth).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Icon(c, folderIcon(fSnap.Name, fSnap.SpecialUse, fSnap.NoSelect)).FontSize(13).TextColor(icColor).Shrink(0)
+						})
+						t := ui.Text(c, fSnap.DisplayName).FontSize(12).TextColor(lblColor).SingleLine().MinWidth(0).Grow(1)
+						if isSelFolder || fSnap.HasSelectedDescendant {
+							t.Bold()
+						}
+						if !isSelFolder && fSnap.HasSelectedDescendant {
+							ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
+						}
+						if isInbox && accSnap.Enabled && fSnap.UnreadKnown && fSnap.UnreadCount > 0 {
+							b := ui.Textf(c, "%d", fSnap.UnreadCount).FontSize(11.5).TextColor(badgeColor).Shrink(0)
+							if isSelFolder {
+								b.Bold()
+							}
+						}
+						renderOverlayDropLines()
+					})
+					if folderToggleClicked {
+						a.mu.Lock()
+						a.state.ToggleFolderCollapsed(accSnap.ID, fSnap.Name)
+						a.mu.Unlock()
+					} else if fRow.Clicked() {
+						a.mu.Lock()
+						changed := a.state.SelectFolder(accSnap.ID, fSnap.Name)
+						useSample := a.useSampleFallback
+						if changed {
+							a.resetListScrollLocked()
+							a.cancelDwellLocked()
+							a.cancelRemoteImageFetchLocked()
+						}
+						dark := a.darkMode
+						a.mu.Unlock()
+						if changed {
+							a.clearReader(dark)
+						}
+						if !useSample && accSnap.Enabled && !accSnap.Deleting && ((changed && !fSnap.HasEmails) || fSnap.NeedsRecheck) {
+							a.syncAccountManual(accSnap.ID, fSnap.Name)
+						}
+					}
+				}
+
+				// 绑定拖拽源（收件箱固定首位不可拖动，移除中的邮箱禁止拖动，普通 NoSelect 父节点可整树拖动）。
+				if !isInbox && !accSnap.Deleting {
+					fRow.Drag(folderDragPayload{AccountID: accSnap.ID, FolderName: fSnap.Name})
+					if fRow.Dragging() {
+						anyDragging = true
+					}
+				}
+
+				// 预览与释放共用同一校验器，支持行上半区(insertBefore)与下半区(insertAfter)；收件箱仅接受 insertAfter。
+				rowInsertAfter := func() bool {
+					if isInbox {
+						return true
+					}
+					return halfInsertAfter(fRow)
+				}
+				if payload, ok := ui.DragOver[folderDragPayload](fRow); ok {
+					anyDragging = true
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] && payload.AccountID == accSnap.ID {
+						if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, fSnap.Name, rowInsertAfter()); valid {
+							specCopy := spec
+							nextFolderPreview = &specCopy
+						}
+					}
+				}
+				if payload, ok := ui.Drop[folderDragPayload](fRow); ok {
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] && payload.AccountID == accSnap.ID {
+						if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, fSnap.Name, rowInsertAfter()); valid {
+							specCopy := spec
+							pendingFolderDrop = &specCopy
+						}
+					}
+				}
+				// 展开的子文件夹同样作为所属邮箱/所属分组子树的一部分接收邮箱与整组拖动（排除移除中的来源与锚点）。
+				if payload, ok := ui.DragOver[accountDragPayload](fRow); ok {
+					anyDragging = true
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] {
+						if spec, valid := ValidateAccountDropRelative(snap.ValGroups, snap.ValAccounts, payload.AccountID, accSnap.GroupID, accSnap.ID, true); valid {
+							specCopy := spec
+							nextAccountPreview = &specCopy
+						}
+					}
+				}
+				if payload, ok := ui.Drop[accountDragPayload](fRow); ok {
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] {
+						if spec, valid := ValidateAccountDropRelative(snap.ValGroups, snap.ValAccounts, payload.AccountID, accSnap.GroupID, accSnap.ID, true); valid {
+							specCopy := spec
+							pendingAccountDrop = &specCopy
+						}
+					}
+				}
+				if accSnap.GroupID != "" {
+					if payload, ok := ui.DragOver[groupDragPayload](fRow); ok {
+						anyDragging = true
+						if !a.folderDragCanceled {
+							if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, accSnap.GroupID, true); valid {
+								specCopy := spec
+								nextGroupPreview = &specCopy
+							}
+						}
+					}
+					if payload, ok := ui.Drop[groupDragPayload](fRow); ok {
+						if !a.folderDragCanceled {
+							if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, accSnap.GroupID, true); valid {
+								specCopy := spec
+								pendingGroupDrop = &specCopy
+							}
+						}
+					}
+				}
+			}
+
+			// 账户文件夹列表末尾的隐形拖放区，方便将目录直接拖至当前同级最末位。
+			if len(accSnap.Folders) > 1 {
+				tailZone := ui.Row(c.Key("f-tail-" + accSnap.ID)).Height(10)
+				if payload, ok := ui.DragOver[folderDragPayload](tailZone); ok {
+					anyDragging = true
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] && payload.AccountID == accSnap.ID {
+						if lastName := lastSiblingForSource(accSnap.ValidateAcc, payload.FolderName); lastName != "" {
+							if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, lastName, true); valid {
+								specCopy := spec
+								nextFolderPreview = &specCopy
+							}
+						}
+					}
+				}
+				if payload, ok := ui.Drop[folderDragPayload](tailZone); ok {
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] && payload.AccountID == accSnap.ID {
+						if lastName := lastSiblingForSource(accSnap.ValidateAcc, payload.FolderName); lastName != "" {
+							if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, lastName, true); valid {
+								specCopy := spec
+								pendingFolderDrop = &specCopy
+							}
+						}
+					}
+				}
+				if payload, ok := ui.DragOver[accountDragPayload](tailZone); ok {
+					anyDragging = true
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] {
+						if spec, valid := ValidateAccountDropRelative(snap.ValGroups, snap.ValAccounts, payload.AccountID, accSnap.GroupID, accSnap.ID, true); valid {
+							specCopy := spec
+							nextAccountPreview = &specCopy
+						}
+					}
+				}
+				if payload, ok := ui.Drop[accountDragPayload](tailZone); ok {
+					if !a.folderDragCanceled && !accSnap.Deleting && !snap.DeletingIDs[payload.AccountID] {
+						if spec, valid := ValidateAccountDropRelative(snap.ValGroups, snap.ValAccounts, payload.AccountID, accSnap.GroupID, accSnap.ID, true); valid {
+							specCopy := spec
+							pendingAccountDrop = &specCopy
+						}
+					}
+				}
+				if accSnap.GroupID != "" {
+					if payload, ok := ui.DragOver[groupDragPayload](tailZone); ok {
+						anyDragging = true
+						if !a.folderDragCanceled {
+							if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, accSnap.GroupID, true); valid {
+								specCopy := spec
+								nextGroupPreview = &specCopy
+							}
+						}
+					}
+					if payload, ok := ui.Drop[groupDragPayload](tailZone); ok {
+						if !a.folderDragCanceled {
+							if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, accSnap.GroupID, true); valid {
+								specCopy := spec
+								pendingGroupDrop = &specCopy
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 
 	ui.Column(c).Fill().Padding(4, 0, 10, 0).Gap(2).Children(func() {
-		ui.Row(c).Padding(4, 12, 4, 16).AlignItems(ui.Center).Children(func() {
+		headerRow := ui.Row(c.Key("sb-header")).Padding(4, 12, 4, 16).AlignItems(ui.Center)
+		headerRow.ContextMenu(blankContextMenu)
+		headerRow.Children(func() {
 			ui.Text(c, "邮箱").FontSize(11.5).TextColor(p.TextMuted).Grow(1)
 			addBtn := ui.Row(c.Key("sb-add-acc")).
 				Width(22).Height(22).Radius(6).
@@ -417,8 +1135,11 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 			})
 		})
 
-		if len(accounts) == 0 {
-			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(16).Gap(10).Children(func() {
+		showEmptyOnboarding := snap.TotalAccs == 0 && len(snap.Groups) == 0 && a.sidebarEdit.kind != sidebarEditCreateGroup
+		if showEmptyOnboarding {
+			emptyCol := ui.Column(c.Key("sb-empty")).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(16).Gap(10)
+			emptyCol.ContextMenu(blankContextMenu)
+			emptyCol.Children(func() {
 				ui.Icon(c, svgInbox).FontSize(26).TextColor(p.TextSub)
 				ui.Text(c, "暂无邮箱账户").FontSize(13).TextColor(p.TextMuted)
 				if ui.PrimaryButton(c, "添加邮箱").Clicked() {
@@ -439,344 +1160,209 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 					Active:     p.TextSub.Alpha(0.62),
 				}).
 				Grow(1)
+			scrollEl.ContextMenu(blankContextMenu)
 			scrollEl.Children(func() {
-				ui.Column(c).Gap(2).Children(func() {
-					for i := range accounts {
-						accSnap := accounts[i]
-						isActiveAcc := selAccID == accSnap.ID
-						// High-contrast active pill sits on the collapsed account row OR on its active expanded folder (never both).
-						isAccountPill := isActiveAcc && !accSnap.Expanded
-						textCol := p.Text
-						mutedCol := p.TextMuted
-						row := ui.Row(c.Key("acc-"+accSnap.ID)).
-							Padding(3.5, 8, 3.5, rowLeft).
-							Gap(rowGap).
-							Radius(8).
-							AlignItems(ui.Center).
-							Cursor(ui.CursorPointer)
-						accountTooltip(c, p, row, row, accSnap.Email)
-						if isAccountPill {
-							row.Background(p.SidebarActiveBg)
-							textCol = p.SidebarActiveText
-							mutedCol = p.SidebarActiveText.Alpha(0.72)
-						} else if row.Hovered() {
-							row.Background(p.Hover)
-						}
+				ui.Column(c).MinHeightPercent(100).Gap(2).Children(func() {
+					for gi := range snap.Groups {
+						grpSnap := snap.Groups[gi]
+						isEditingGroup := a.sidebarEdit.kind == sidebarEditRenameGroup && a.sidebarEdit.targetID == grpSnap.ID
+						if isEditingGroup {
+							a.renderSidebarInlineInput(c, p, "sb-ren-grp-"+grpSnap.ID, "输入分组名称", rowLeft, false, nil)
+						} else {
+							dropOnGroup := prevAccountPreview != nil && prevAccountPreview.Kind == accountDropOnGroup &&
+								prevAccountPreview.TargetGroupID == grpSnap.ID
+							grpLineBefore := prevGroupPreview != nil && prevGroupPreview.TargetGroupID == grpSnap.ID && !prevGroupPreview.InsertAfter
+							grpLineAfterHere := prevGroupPreview != nil && prevGroupPreview.TargetGroupID == grpSnap.ID && prevGroupPreview.InsertAfter &&
+								grpSnap.LastVisibleAccountID == ""
 
-						var expandClicked bool
-						row.Children(func() {
-							chevIcon := svgChevronRight
-							if accSnap.Expanded {
-								chevIcon = svgChevronDown
+							gRow := ui.Row(c.Key("grp-"+grpSnap.ID)).
+								Padding(5, 8, 5, rowLeft).
+								Gap(rowGap).
+								Radius(7).
+								AlignItems(ui.Center).
+								Cursor(ui.CursorPointer)
+							if gi > 0 {
+								gRow.Margin(4, 0, 0, 0)
 							}
-							// 仅放大箭头热区（22×22），不包裹服务商图标；点图标或邮箱名仍打开收件箱。
-							chev := ui.Row(c.Key("exp-" + accSnap.ID)).
-								Width(arrowWidth).Height(22).Radius(6).
-								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-							if chev.Hovered() {
-								if isAccountPill {
-									chev.Background(p.SidebarActiveText.Alpha(0.14))
-								} else {
-									chev.Background(p.Hover)
+							if dropOnGroup {
+								gRow.Background(p.Accent.Alpha(0.14)).Border(1, p.Accent.Alpha(0.55))
+							} else if gRow.Hovered() {
+								gRow.Background(p.Hover)
+							}
+							gRow.ContextMenu(func(m *ui.Menu) {
+								if m.Item("添加邮箱").ID("grp-add-acc").Chosen() {
+									a.openAddAccountWithGroup(grpSnap.ID)
 								}
-							}
-							if chev.Clicked() {
-								expandClicked = true
-							}
-							chev.Children(func() {
-								ui.Icon(c, chevIcon).FontSize(10.5).TextColor(mutedCol)
+								if m.Item("新建分组").ID("grp-new-group").Chosen() {
+									a.beginCreateGroup()
+								}
+								if m.Item("重命名分组").ID("grp-rename").Chosen() {
+									a.beginRenameGroup(grpSnap.ID, grpSnap.Name)
+								}
+								m.Separator()
+								if m.Item("删除分组").ID("grp-delete").Danger().Chosen() {
+									a.deleteAccountGroup(grpSnap.ID)
+								}
+							})
+							gRow.Children(func() {
+								chevIcon := svgChevronDown
+								if grpSnap.SidebarCollapsed {
+									chevIcon = svgChevronRight
+								}
+								ui.Row(c).Width(18).Height(18).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+									ui.Icon(c, chevIcon).FontSize(10).TextColor(p.TextSub)
+								})
+
+								nameCol := p.TextMuted
+								if grpSnap.HasActiveAccount || dropOnGroup {
+									nameCol = p.Text
+								}
+								lbl := ui.Text(c, grpSnap.Name).FontSize(11.5).TextColor(nameCol).SingleLine().MinWidth(0).Grow(1)
+								if grpSnap.HasActiveAccount {
+									lbl.Bold()
+									ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
+								}
+								if grpSnap.UnreadCount > 0 {
+									ui.Textf(c, "%d", grpSnap.UnreadCount).FontSize(11.5).Bold().TextColor(p.TextMuted).Shrink(0)
+								}
+
+								if grpLineBefore {
+									ui.Box(c.Key("grp-drop-before-" + grpSnap.ID)).
+										Absolute().Top(0).Left(rowLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+								}
+								if grpLineAfterHere {
+									ui.Box(c.Key("grp-drop-after-hdr-" + grpSnap.ID)).
+										Absolute().Bottom(0).Left(rowLeft).Right(8).Height(2).Radius(1).Background(p.Accent)
+								}
 							})
 
-							renderProviderIcon(c, accSnap.Provider, iconWidth)
-
-							lbl := ui.Text(c, accSnap.Label).
-								FontSize(12).
-								TextColor(textCol).
-								SingleLine().
-								MinWidth(0).
-								Grow(1)
-							if isActiveAcc {
-								lbl.Bold()
+							gRow.Drag(groupDragPayload{GroupID: grpSnap.ID})
+							if gRow.Dragging() {
+								anyDragging = true
 							}
-
-							showStatus := func(icon *ui.SVG, col ui.Color, tip string) {
-								status := ui.Icon(c, icon).FontSize(13).TextColor(col).Shrink(0)
-								accountTooltip(c, p, row, status, tip)
-							}
-							if !accSnap.Enabled {
-								showStatus(svgCirclePause, mutedCol, "已暂停")
-							} else if accSnap.HasInbox && !accSnap.InboxUnreadKnown {
-								showStatus(svgClock, mutedCol, "待同步")
-							} else if accSnap.ConnError != "" {
-								warnCol := ui.RGB(0xB4, 0x68, 0x00)
-								// 选中背景与当前主题明暗相反。
-								if p.Dark != isAccountPill {
-									warnCol = ui.RGB(0xFF, 0xBF, 0x47)
-								}
-								showStatus(svgCircleAlert, warnCol, accSnap.ConnError)
-							} else if accSnap.HasInbox && accSnap.InboxUnreadCount > 0 {
-								ui.Textf(c, "%d", accSnap.InboxUnreadCount).FontSize(11.5).Bold().TextColor(textCol).Shrink(0)
-							}
-						})
-
-						if expandClicked {
-							a.mu.Lock()
-							for _, item := range a.state.Accounts {
-								if item.ID == accSnap.ID {
-									item.Expanded = !item.Expanded
-									break
+							if payload, ok := ui.DragOver[accountDragPayload](gRow); ok {
+								anyDragging = true
+								if !a.folderDragCanceled && !snap.DeletingIDs[payload.AccountID] {
+									if spec, valid := ValidateAccountDropOnGroup(snap.ValGroups, snap.ValAccounts, payload.AccountID, grpSnap.ID); valid {
+										specCopy := spec
+										nextAccountPreview = &specCopy
+									}
 								}
 							}
-							a.mu.Unlock()
-						} else if row.Clicked() {
-							a.mu.Lock()
-							changed := a.state.SelectAccount(accSnap.ID)
-							if changed {
-								a.resetListScrollLocked()
-								a.cancelDwellLocked()
-								a.cancelRemoteImageFetchLocked()
+							if payload, ok := ui.Drop[accountDragPayload](gRow); ok {
+								if !a.folderDragCanceled && !snap.DeletingIDs[payload.AccountID] {
+									if spec, valid := ValidateAccountDropOnGroup(snap.ValGroups, snap.ValAccounts, payload.AccountID, grpSnap.ID); valid {
+										specCopy := spec
+										pendingAccountDrop = &specCopy
+									}
+								}
 							}
-							dark := a.darkMode
-							a.mu.Unlock()
-							if changed {
-								a.clearReader(dark)
+							if payload, ok := ui.DragOver[groupDragPayload](gRow); ok {
+								anyDragging = true
+								if !a.folderDragCanceled {
+									if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, grpSnap.ID, halfInsertAfter(gRow)); valid {
+										specCopy := spec
+										nextGroupPreview = &specCopy
+									}
+								}
+							}
+							if payload, ok := ui.Drop[groupDragPayload](gRow); ok {
+								if !a.folderDragCanceled {
+									if spec, valid := ValidateGroupDrop(snap.ValGroups, payload.GroupID, grpSnap.ID, halfInsertAfter(gRow)); valid {
+										specCopy := spec
+										pendingGroupDrop = &specCopy
+									}
+								}
+							}
+							if gRow.Clicked() {
+								a.toggleGroupCollapse(grpSnap.ID, store.GroupCollapseSidebar)
 							}
 						}
 
-						if accSnap.Expanded {
-							for j := range accSnap.Folders {
-								fSnap := accSnap.Folders[j]
-								// 折叠箭头占用图标左侧的预留空间，同级图标始终居中对齐。
-								indent := float32(rowLeft + arrowWidth + rowGap + folderInset + fSnap.DisplayDepth*depthStep)
-								isInbox := store.IsInboxFolder(fSnap.Name, fSnap.NoSelect)
+						if !grpSnap.SidebarCollapsed {
+							grpRef := grpSnap
+							for ai := range grpSnap.Accounts {
+								renderAccountAndFolders(grpSnap.Accounts[ai], &grpRef)
+							}
+						}
+					}
 
-								lineBeforeMatch := prevPreview != nil && prevPreview.AccountID == accSnap.ID && prevPreview.LineRowName == fSnap.Name && !prevPreview.LineAfter
-								lineAfterMatch := prevPreview != nil && prevPreview.AccountID == accSnap.ID && prevPreview.LineAfter &&
-									(prevPreview.LineRowName == fSnap.Name || (fSnap.Collapsed && prevPreview.LineRowName == fSnap.SubtreeEndName))
+					if a.sidebarEdit.kind == sidebarEditCreateGroup {
+						a.renderSidebarInlineInput(c, p, "sb-create-grp", "输入分组名称", rowLeft, false, nil)
+					}
 
-								renderOverlayDropLines := func() {
-									// 使用绝对定位覆盖绘制插入线，不改变列表布局与指针命中区，避免边界闪烁。
-									if lineBeforeMatch {
-										ui.Box(c.Key("f-drop-before-" + accSnap.ID + "-" + fSnap.Name)).
-											Absolute().Top(0).Left(indent).Right(10).Height(2).Radius(1).Background(p.Accent)
-									}
-									if lineAfterMatch {
-										ui.Box(c.Key("f-drop-after-" + accSnap.ID + "-" + fSnap.Name)).
-											Absolute().Bottom(0).Left(indent).Right(10).Height(2).Radius(1).Background(p.Accent)
-									}
-								}
-
-								var fRow ui.Element
-								var folderToggleClicked bool
-								rowIndent := indent
-								if fSnap.HasChildren {
-									rowIndent -= arrowWidth + rowGap
-								}
-								if fSnap.NoSelect {
-									fRow = ui.Row(c.Key("f-ns-"+accSnap.ID+"-"+fSnap.Name)).
-										Padding(3, 10, 3, rowIndent).
-										Gap(rowGap).
-										Radius(6).
-										AlignItems(ui.Center)
-									if fSnap.HasChildren {
-										fRow.Cursor(ui.CursorPointer)
-										if fRow.Hovered() {
-											fRow.Background(p.Hover)
-										}
-									}
-									if fSnap.DuplicateDisplayName || fSnap.FlattenedFromVirtualRoot || fSnap.DisplayName != fSnap.Name {
-										fRow.Tooltip(fSnap.Name)
-									}
-									fRow.Children(func() {
-										if fSnap.HasChildren {
-											chevIcon := svgChevronDown
-											if fSnap.Collapsed {
-												chevIcon = svgChevronRight
-											}
-											chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
-												Width(arrowWidth).Height(18).Radius(5).
-												Margin(0, -arrowShift, 0, arrowShift).
-												AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-											if chev.Clicked() {
-												folderToggleClicked = true
-											}
-											chev.Children(func() {
-												ui.Icon(c, chevIcon).FontSize(9.5).TextColor(p.TextSub)
-											})
-										}
-										nsColor := p.TextSub
-										if fSnap.HasSelectedDescendant {
-											nsColor = p.Text
-										}
-										nsText := ui.Text(c, fSnap.DisplayName).FontSize(11).TextColor(nsColor).SingleLine().MinWidth(0).Grow(1)
-										if fSnap.HasSelectedDescendant {
-											nsText.Bold()
-											ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
-										}
-										renderOverlayDropLines()
-									})
-									if fSnap.HasChildren && (folderToggleClicked || fRow.Clicked()) {
-										a.mu.Lock()
-										a.state.ToggleFolderCollapsed(accSnap.ID, fSnap.Name)
-										a.mu.Unlock()
-									}
-								} else {
-									isSelFolder := selAccID == accSnap.ID && selFolder == fSnap.Name
-									fPadTop := float32(6)
-									if fSnap.HasChildren {
-										fPadTop = 4
-									}
-									fRow = ui.Row(c.Key("f-"+accSnap.ID+"-"+fSnap.Name)).
-										Padding(fPadTop, 10, fPadTop, rowIndent).
-										Gap(rowGap).
-										Radius(8).
-										AlignItems(ui.Center).
-										Cursor(ui.CursorPointer)
-									if fSnap.DuplicateDisplayName || fSnap.FlattenedFromVirtualRoot || fSnap.DisplayName != fSnap.Name {
-										fRow.Tooltip(fSnap.Name)
-									}
-									if isSelFolder {
-										fRow.Background(p.SidebarActiveBg)
-									} else if fRow.Hovered() {
-										fRow.Background(p.Hover)
-									}
-									fRow.Children(func() {
-										icColor := p.TextMuted
-										lblColor := p.Text
-										badgeColor := p.TextMuted
-										if isSelFolder {
-											icColor = p.SidebarActiveText
-											lblColor = p.SidebarActiveText
-											badgeColor = p.SidebarActiveText
-										}
-										if fSnap.HasChildren {
-											chevIcon := svgChevronDown
-											if fSnap.Collapsed {
-												chevIcon = svgChevronRight
-											}
-											// 箭头热区独立于文件夹图标。
-											chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
-												Width(arrowWidth).Height(20).Radius(5).
-												Margin(0, -arrowShift, 0, arrowShift).
-												AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-											if chev.Hovered() {
-												if isSelFolder {
-													chev.Background(p.SidebarActiveText.Alpha(0.14))
-												} else {
-													chev.Background(p.Hover)
-												}
-											}
-											if chev.Clicked() {
-												folderToggleClicked = true
-											}
-											chev.Children(func() {
-												ui.Icon(c, chevIcon).FontSize(9.5).TextColor(icColor)
-											})
-										}
-										ui.Row(c).Width(iconWidth).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
-											ui.Icon(c, folderIcon(fSnap.Name, fSnap.SpecialUse, fSnap.NoSelect)).FontSize(13).TextColor(icColor).Shrink(0)
-										})
-										t := ui.Text(c, fSnap.DisplayName).FontSize(12).TextColor(lblColor).SingleLine().MinWidth(0).Grow(1)
-										if isSelFolder || fSnap.HasSelectedDescendant {
-											t.Bold()
-										}
-										if !isSelFolder && fSnap.HasSelectedDescendant {
-											ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent).Shrink(0)
-										}
-										if isInbox && accSnap.Enabled && fSnap.UnreadKnown && fSnap.UnreadCount > 0 {
-											b := ui.Textf(c, "%d", fSnap.UnreadCount).FontSize(11.5).TextColor(badgeColor).Shrink(0)
-											if isSelFolder {
-												b.Bold()
-											}
-										}
-										renderOverlayDropLines()
-									})
-									if folderToggleClicked {
-										a.mu.Lock()
-										a.state.ToggleFolderCollapsed(accSnap.ID, fSnap.Name)
-										a.mu.Unlock()
-									} else if fRow.Clicked() {
-										a.mu.Lock()
-										changed := a.state.SelectFolder(accSnap.ID, fSnap.Name)
-										useSample := a.useSampleFallback
-										if changed {
-											a.resetListScrollLocked()
-											a.cancelDwellLocked()
-											a.cancelRemoteImageFetchLocked()
-										}
-										dark := a.darkMode
-										a.mu.Unlock()
-										if changed {
-											a.clearReader(dark)
-										}
-										if !useSample && accSnap.Enabled && ((changed && !fSnap.HasEmails) || fSnap.NeedsRecheck) {
-											a.syncAccountManual(accSnap.ID, fSnap.Name)
-										}
-									}
-								}
-
-								// 绑定拖拽源（收件箱固定首位不可拖动，普通 NoSelect 父节点可整树拖动）。
-								if !isInbox {
-									fRow.Drag(folderDragPayload{AccountID: accSnap.ID, FolderName: fSnap.Name})
-									if fRow.Dragging() {
-										anyDragging = true
-									}
-								}
-
-								// 预览与释放共用同一校验器，支持行上半区(insertBefore)与下半区(insertAfter)；收件箱仅接受 insertAfter。
-								rowInsertAfter := func() bool {
-									if isInbox {
-										return true
-									}
-									_, py, over := fRow.PointerPosition()
-									h := fRow.Bounds().H
-									if over && h > 0 && py < h/2 {
-										return false
-									}
-									return true
-								}
-								if payload, ok := ui.DragOver[folderDragPayload](fRow); ok {
-									anyDragging = true
-									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
-										if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, fSnap.Name, rowInsertAfter()); valid {
-											specCopy := spec
-											nextPreview = &specCopy
-										}
-									}
-								}
-								if payload, ok := ui.Drop[folderDragPayload](fRow); ok {
-									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
-										if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, fSnap.Name, rowInsertAfter()); valid {
-											specCopy := spec
-											pendingDrop = &specCopy
-										}
-									}
+					// 最后一组下方单独保留「移出分组」提示区，与组内末尾横线、文件夹末尾落点分开。
+					// 释放帧里 row.Dragging() 已变为 false，需借助 wasDraggingGroupedAcc 保持该落点参与 Drop 命中。
+					if len(snap.Groups) > 0 && !a.folderDragCanceled && (draggingGroupedAcc || a.wasDraggingGroupedAcc) {
+						ungroupActive := prevAccountPreview != nil && prevAccountPreview.Kind == accountDropUngroupZone
+						zoneBg := p.Surface
+						zoneBorder := p.Divider
+						zoneFg := p.TextMuted
+						zoneText := "拖到此处移出分组"
+						if ungroupActive {
+							zoneBg = p.Accent.Alpha(0.14)
+							zoneBorder = p.Accent
+							zoneFg = p.Accent
+							zoneText = "松手移出分组"
+						}
+						ungroupZone := ui.Row(c.Key("sb-ungroup-zone")).
+							Height(30).
+							Margin(6, 2, 4, 2).
+							Padding(0, 10).
+							Radius(8).
+							Background(zoneBg).
+							Border(1, zoneBorder).
+							AlignItems(ui.Center).
+							Justify(ui.Center)
+						ungroupZone.Children(func() {
+							t := ui.Text(c, zoneText).FontSize(11.5).TextColor(zoneFg)
+							if ungroupActive {
+								t.Bold()
+							}
+						})
+						if payload, ok := ui.DragOver[accountDragPayload](ungroupZone); ok {
+							anyDragging = true
+							if !snap.DeletingIDs[payload.AccountID] {
+								if spec, valid := ValidateAccountDropUngroup(snap.ValGroups, snap.ValAccounts, payload.AccountID); valid {
+									specCopy := spec
+									nextAccountPreview = &specCopy
 								}
 							}
-
-							// 账户文件夹列表末尾的隐形拖放区，方便将目录直接拖至当前同级最末位。
-							if len(accSnap.Folders) > 1 {
-								tailZone := ui.Row(c.Key("f-tail-" + accSnap.ID)).Height(10)
-								if payload, ok := ui.DragOver[folderDragPayload](tailZone); ok {
-									anyDragging = true
-									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
-										if lastName := lastSiblingForSource(accSnap.ValidateAcc, payload.FolderName); lastName != "" {
-											if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, lastName, true); valid {
-												specCopy := spec
-												nextPreview = &specCopy
-											}
-										}
-									}
+						}
+						if payload, ok := ui.Drop[accountDragPayload](ungroupZone); ok {
+							if !snap.DeletingIDs[payload.AccountID] {
+								if spec, valid := ValidateAccountDropUngroup(snap.ValGroups, snap.ValAccounts, payload.AccountID); valid {
+									specCopy := spec
+									pendingAccountDrop = &specCopy
 								}
-								if payload, ok := ui.Drop[folderDragPayload](tailZone); ok {
-									if !a.folderDragCanceled && payload.AccountID == accSnap.ID {
-										if lastName := lastSiblingForSource(accSnap.ValidateAcc, payload.FolderName); lastName != "" {
-											if spec, valid := ValidateFolderDrop(accSnap.ValidateAcc, payload.FolderName, lastName, true); valid {
-												specCopy := spec
-												pendingDrop = &specCopy
-											}
-										}
-									}
+							}
+						}
+					}
+
+					if len(snap.Groups) > 0 && len(snap.Ungrouped) > 0 {
+						ui.Box(c).Height(4)
+					}
+					for uiIdx := range snap.Ungrouped {
+						renderAccountAndFolders(snap.Ungrouped[uiIdx], nil)
+					}
+
+					// 底部空白占位既接收空白右键，也在拖动分组内邮箱到最下方时作为「移出分组」落点。
+					tailBlank := ui.Box(c.Key("sb-blank-tail")).Grow(1).MinHeight(36)
+					if len(snap.Groups) > 0 {
+						if payload, ok := ui.DragOver[accountDragPayload](tailBlank); ok {
+							anyDragging = true
+							if !a.folderDragCanceled && !snap.DeletingIDs[payload.AccountID] {
+								if spec, valid := ValidateAccountDropUngroup(snap.ValGroups, snap.ValAccounts, payload.AccountID); valid {
+									specCopy := spec
+									nextAccountPreview = &specCopy
+								}
+							}
+						}
+						if payload, ok := ui.Drop[accountDragPayload](tailBlank); ok {
+							if !a.folderDragCanceled && !snap.DeletingIDs[payload.AccountID] {
+								if spec, valid := ValidateAccountDropUngroup(snap.ValGroups, snap.ValAccounts, payload.AccountID); valid {
+									specCopy := spec
+									pendingAccountDrop = &specCopy
 								}
 							}
 						}
@@ -811,18 +1397,48 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 		// Sidebar ends cleanly without bottom Settings button (Settings is accessible via Mailo menu & ⌘,).
 	})
 
+	a.wasDraggingGroupedAcc = draggingGroupedAcc && !a.folderDragCanceled
 	if !anyDragging {
 		a.folderDragCanceled = false
-		nextPreview = nil
+		nextFolderPreview = nil
+		nextAccountPreview = nil
+		nextGroupPreview = nil
 	}
-	if !dropSpecsEqual(a.folderDropPreview, nextPreview) {
-		a.folderDropPreview = nextPreview
+	previewChanged := !dropSpecsEqual(prevFolderPreview, nextFolderPreview) ||
+		!accountDropSpecsEqual(prevAccountPreview, nextAccountPreview) ||
+		!groupDropSpecsEqual(prevGroupPreview, nextGroupPreview)
+	if previewChanged {
+		a.mu.Lock()
+		a.folderDropPreview = nextFolderPreview
+		a.accountDropPreview = nextAccountPreview
+		a.groupDropPreview = nextGroupPreview
+		a.mu.Unlock()
 		c.Invalidate()
 	}
 	// 遍历完整个侧栏后再执行重排与落库。
-	if pendingDrop != nil && !a.folderDragCanceled {
-		a.folderDropPreview = nil
-		a.reorderFolder(pendingDrop.AccountID, pendingDrop.SourceName, pendingDrop.TargetName, pendingDrop.InsertAfter)
+	if !a.folderDragCanceled {
+		switch {
+		case pendingFolderDrop != nil:
+			a.mu.Lock()
+			a.folderDropPreview = nil
+			a.mu.Unlock()
+			a.reorderFolder(pendingFolderDrop.AccountID, pendingFolderDrop.SourceName, pendingFolderDrop.TargetName, pendingFolderDrop.InsertAfter)
+		case pendingAccountDrop != nil:
+			a.mu.Lock()
+			a.accountDropPreview = nil
+			a.mu.Unlock()
+			switch pendingAccountDrop.Kind {
+			case accountDropOnGroup, accountDropUngroupZone:
+				a.moveAccountToGroup(pendingAccountDrop.SourceAccountID, pendingAccountDrop.TargetGroupID)
+			case accountDropRelative:
+				a.moveAccountRelative(pendingAccountDrop.SourceAccountID, pendingAccountDrop.TargetGroupID, pendingAccountDrop.AnchorAccountID, pendingAccountDrop.InsertAfter)
+			}
+		case pendingGroupDrop != nil:
+			a.mu.Lock()
+			a.groupDropPreview = nil
+			a.mu.Unlock()
+			a.reorderAccountGroup(pendingGroupDrop.SourceGroupID, pendingGroupDrop.TargetGroupID, pendingGroupDrop.InsertAfter)
+		}
 	}
 }
 
@@ -1110,10 +1726,11 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 				olderErr = a.olderErrorMsg
 			}
 			hasMore := folder.HasMore
+			deleting := a.deletingAccounts[acc.ID]
 			a.mu.Unlock()
 
 			nearBottom := curMaxY > 0 && curY > 0 && curY >= curMaxY-80
-			if !a.useSampleFallback && acc.Enabled && !unreadOnly && hasMore && !isLoadingOlder && !waitGrow && olderErr == "" && nearBottom {
+			if !a.useSampleFallback && acc.Enabled && !deleting && !unreadOnly && hasMore && !isLoadingOlder && !waitGrow && olderErr == "" && nearBottom {
 				if a.loadOlderPageCurrent() {
 					isLoadingOlder = true
 				}
@@ -1129,24 +1746,27 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 			} else if olderErr != "" {
 				ui.Row(c.Key("older-error")).Height(34).Padding(0, 12).
 					AlignItems(ui.Center).Justify(ui.Center).Background(p.Content).Children(func() {
-					retry := ui.Row(c.Key("older-retry")).Padding(4, 10).Radius(6).Cursor(ui.CursorPointer).Tooltip(olderErr)
-					if retry.Hovered() {
-						retry.Background(p.Hover)
-					}
-					if retry.Clicked() {
-						a.mu.Lock()
-						a.olderErrorKey = ""
-						a.olderErrorMsg = ""
-						a.olderWaitScrollGrow = false
-						a.mu.Unlock()
-						a.loadOlderPageCurrent()
+					retry := ui.Row(c.Key("older-retry")).Padding(4, 10).Radius(6).Tooltip(olderErr)
+					if !deleting {
+						retry.Cursor(ui.CursorPointer)
+						if retry.Hovered() {
+							retry.Background(p.Hover)
+						}
+						if retry.Clicked() {
+							a.mu.Lock()
+							a.olderErrorKey = ""
+							a.olderErrorMsg = ""
+							a.olderWaitScrollGrow = false
+							a.mu.Unlock()
+							a.loadOlderPageCurrent()
+						}
 					}
 					retry.Children(func() {
 						ui.Text(c, "加载更早邮件失败，点击重试").FontSize(11.5).TextColor(p.Danger)
 					})
 				})
 			} else if !a.useSampleFallback && atFooterZone {
-				if hasMore && acc.Enabled {
+				if hasMore && acc.Enabled && !deleting {
 					ui.Row(c.Key("older-more-hint")).Height(32).Padding(0, 12).
 						AlignItems(ui.Center).Justify(ui.Center).Background(p.Content).Children(func() {
 						more := ui.Row(c.Key("load-more")).Padding(3, 10).Radius(6).Cursor(ui.CursorPointer)
@@ -1185,6 +1805,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 	blockedRemote := a.state.BodyBlockedRemote
 	lightPaper := a.state.LightPaperBg
 	paused := acc != nil && !acc.Enabled
+	deleting := acc != nil && a.deletingAccounts[acc.ID]
 	a.mu.Unlock()
 
 	ui.Column(c).Fill().Background(p.Content).Children(func() {
@@ -1205,7 +1826,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 				readIcon = svgMailOpen
 				readTip = "标为已读 (⌘⇧U)"
 			}
-			if iconAction(c, "rd-toggle-read", readIcon, readTip, paused, p) {
+			if iconAction(c, "rd-toggle-read", readIcon, readTip, paused || deleting, p) {
 				a.triggerToggleRead()
 			}
 
@@ -1264,7 +1885,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 					ui.Icon(c, svgImageOff).FontSize(14).TextColor(p.Accent).Shrink(0)
 					ui.Textf(c, "已阻止 %d 处远程图片，保护隐私与网络边界", blockedRemote).
 						FontSize(12).TextColor(p.Text).Grow(1)
-					if ui.Button(c, "加载图片").Disabled(paused || a.remoteImgLoading).Clicked() {
+					if ui.Button(c, "加载图片").Disabled(paused || deleting || a.remoteImgLoading).Clicked() {
 						a.loadRemoteImagesForCurrent()
 					}
 				})
@@ -1283,7 +1904,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 							Background(p.Surface).
 							Border(1, p.Divider).
 							AlignItems(ui.Center)
-						if !paused {
+						if !paused && !deleting {
 							chip.Cursor(ui.CursorPointer)
 							if chip.Hovered() {
 								chip.Background(p.SurfaceStrong)
@@ -1306,6 +1927,13 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 		if loading {
 			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				ui.Text(c, "正在加载正文…").FontSize(13).TextColor(p.TextMuted)
+			})
+			return
+		}
+
+		if deleting && !m.BodyCached {
+			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
+				ui.Text(c, "账户正在移除中，已停止联网加载正文").FontSize(14).TextColor(p.TextMuted)
 			})
 			return
 		}

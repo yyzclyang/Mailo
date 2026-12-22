@@ -60,6 +60,13 @@ func (a *PrototypeApp) startBackgroundScheduler() {
 }
 
 func (a *PrototypeApp) handleBackgroundSyncEvent(ev msync.SyncEvent) {
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[ev.AccountID] {
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
+
 	if ev.Offline {
 		msg := "同步延迟"
 		if errors.Is(ev.Err, mail.ErrReauthRequired) {
@@ -159,7 +166,7 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 
 	needAsyncFolderReload := false
 	a.mu.Lock()
-	if a.quitting {
+	if a.quitting || a.deletingAccounts[ev.AccountID] {
 		a.mu.Unlock()
 		return
 	}
@@ -334,7 +341,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 	}
 
 	a.mu.Lock()
-	if a.quitting {
+	if a.quitting || a.deletingAccounts[accountID] {
 		a.mu.Unlock()
 		return
 	}
@@ -386,7 +393,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 
 	for {
 		a.mu.Lock()
-		if a.quitting {
+		if a.quitting || a.deletingAccounts[accountID] {
 			releaseLoadLocked()
 			a.mu.Unlock()
 			return
@@ -410,7 +417,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		folders, err := a.db.ListFolders(accountID)
 		if err != nil {
 			a.mu.Lock()
-			if a.accountLoadDirty[accountID] && !a.quitting {
+			if a.accountLoadDirty[accountID] && !a.quitting && !a.deletingAccounts[accountID] {
 				a.mu.Unlock()
 				continue
 			}
@@ -437,7 +444,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 		}
 
 		a.mu.Lock()
-		if a.quitting {
+		if a.quitting || a.deletingAccounts[accountID] {
 			releaseLoadLocked()
 			a.mu.Unlock()
 			return
@@ -555,7 +562,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 
 		// 释放所有权前再次检查提交窗口内是否又收到新请求，避免丢失任何一次补刷。
 		a.mu.Lock()
-		if a.accountLoadDirty[accountID] && !a.quitting {
+		if a.accountLoadDirty[accountID] && !a.quitting && !a.deletingAccounts[accountID] {
 			a.mu.Unlock()
 			continue
 		}
@@ -572,6 +579,10 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 	}
 	syncKey := folderPaginationKey(accountID, folderName)
 	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[accountID] {
+		a.mu.Unlock()
+		return
+	}
 	if a.manualFolderSyncing == nil {
 		a.manualFolderSyncing = make(map[string]bool)
 	}
@@ -676,7 +687,7 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 	a.mu.Lock()
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
-	if acc == nil || folder == nil || !acc.Enabled || !folder.HasMore {
+	if acc == nil || folder == nil || !acc.Enabled || a.deletingAccounts[acc.ID] || !folder.HasMore {
 		a.mu.Unlock()
 		return false
 	}
@@ -686,6 +697,8 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 		a.mu.Unlock()
 		return false
 	}
+	a.olderLoadingGen++
+	reqGen := a.olderLoadingGen
 	a.olderLoadingKey = key
 	if a.olderErrorKey == key {
 		a.olderErrorKey = ""
@@ -695,21 +708,72 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 	a.invalidate()
 
 	parent := a.accountContext(accountID)
-	go func(accID, fName, fKey string) {
-		finishErr := func(msg string) {
-			a.mu.Lock()
-			if a.olderLoadingKey == fKey {
-				a.olderLoadingKey = ""
+	go func(accID, fName, fKey string, gen uint64) {
+		isCurrentReqLocked := func() bool {
+			return a.olderLoadingKey == fKey && a.olderLoadingGen == gen
+		}
+		accountExistsLocked := func() bool {
+			for _, item := range a.state.Accounts {
+				if item != nil && item.ID == accID {
+					return true
+				}
 			}
-			a.olderErrorKey = fKey
-			a.olderErrorMsg = msg
+			return false
+		}
+		finishCanceled := func() {
+			a.mu.Lock()
+			if !isCurrentReqLocked() {
+				a.mu.Unlock()
+				return
+			}
+			a.olderLoadingKey = ""
 			a.mu.Unlock()
-			a.setToast("加载历史邮件失败：" + msg)
+			a.invalidate()
+		}
+		finishErr := func(err error) {
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			a.mu.Lock()
+			// 统一确认 key 与 gen 仍为当前请求，过期请求不改状态也不弹提示，避免干扰同邮箱重试。
+			if !isCurrentReqLocked() {
+				a.mu.Unlock()
+				return
+			}
+			a.olderLoadingKey = ""
+			canceled := parent.Err() != nil ||
+				errors.Is(err, context.Canceled) ||
+				errors.Is(err, msync.ErrAccountUnavailable) ||
+				a.quitting ||
+				a.deletingAccounts[accID] ||
+				a.syncEngine.IsAccountBlocked(accID)
+			if canceled {
+				a.mu.Unlock()
+				a.invalidate()
+				return
+			}
+			// 仅当仍停留在同一账户与目录时写入分页错误条，避免旧回调污染新账户分页状态。
+			if curF := a.state.CurrentFolder(); curF != nil && a.state.SelectedAccountID == accID && curF.Name == fName {
+				a.olderErrorKey = fKey
+				a.olderErrorMsg = msg
+			}
+			shouldToast := !a.quitting && accountExistsLocked()
+			a.mu.Unlock()
+			if shouldToast && msg != "" {
+				a.setToast("加载历史邮件失败：" + msg)
+			} else {
+				a.invalidate()
+			}
 		}
 
+		if parent.Err() != nil {
+			finishCanceled()
+			return
+		}
 		recs, err := a.db.ListAccounts()
 		if err != nil {
-			finishErr(err.Error())
+			finishErr(err)
 			return
 		}
 		var target *store.AccountRecord
@@ -719,13 +783,8 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 				break
 			}
 		}
-		if target == nil {
-			a.mu.Lock()
-			if a.olderLoadingKey == fKey {
-				a.olderLoadingKey = ""
-			}
-			a.mu.Unlock()
-			a.invalidate()
+		if target == nil || !target.Enabled {
+			finishCanceled()
 			return
 		}
 
@@ -733,26 +792,47 @@ func (a *PrototypeApp) loadOlderPageCurrent() bool {
 		defer cancel()
 		_, hasMore, err := a.syncEngine.LoadOlderPage(ctx, *target, fName, msync.DefaultPageSize)
 		if err != nil {
-			finishErr(err.Error())
+			finishErr(err)
 			return
 		}
+		a.mu.Lock()
+		if !isCurrentReqLocked() {
+			a.mu.Unlock()
+			return
+		}
+		if parent.Err() != nil || a.quitting || a.deletingAccounts[accID] || a.syncEngine.IsAccountBlocked(accID) {
+			a.olderLoadingKey = ""
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.mu.Unlock()
 
 		// Reload cached emails BEFORE releasing olderLoadingKey, and latch current MaxY
 		// so the immediately following frame (before layout expands MaxY) cannot re-trigger.
 		a.loadCachedAccountView(target.ID)
 
 		a.mu.Lock()
-		if f := a.state.CurrentFolder(); f != nil && a.state.SelectedAccountID == target.ID && f.Name == fName {
-			f.HasMore = hasMore
+		// 统一确认 key 与 gen 仍有效且未主动取消后再提交分页状态并释放标志，避免过期请求覆盖重试。
+		if !isCurrentReqLocked() {
+			a.mu.Unlock()
+			return
 		}
-		a.olderSettledMaxY = a.listScrollSnapshotMaxY
-		a.olderWaitScrollGrow = true
-		if a.olderLoadingKey == fKey {
-			a.olderLoadingKey = ""
+		canceled := parent.Err() != nil ||
+			a.quitting ||
+			a.deletingAccounts[target.ID] ||
+			a.syncEngine.IsAccountBlocked(target.ID)
+		if !canceled {
+			if f := a.state.CurrentFolder(); f != nil && a.state.SelectedAccountID == target.ID && f.Name == fName {
+				f.HasMore = hasMore
+				a.olderSettledMaxY = a.listScrollSnapshotMaxY
+				a.olderWaitScrollGrow = true
+			}
 		}
+		a.olderLoadingKey = ""
 		a.mu.Unlock()
 		a.invalidate()
-	}(accountID, folderName, key)
+	}(accountID, folderName, key, reqGen)
 
 	return true
 }
@@ -762,6 +842,27 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 	if a.db == nil || a.syncEngine == nil {
 		return
 	}
+	a.mu.Lock()
+	quitting := a.quitting
+	deleting := a.deletingAccounts[m.Key.AccountID]
+	accEnabled := false
+	if curAcc := a.state.CurrentAccount(); curAcc != nil && curAcc.ID == m.Key.AccountID {
+		accEnabled = curAcc.Enabled
+	}
+	if (quitting || deleting) && !m.BodyCached {
+		if a.state.CanCommitBody(gen, m.Key) {
+			a.state.BodyLoading = false
+			a.state.BodyHTMLMode = false
+			a.state.BodyPlainText = ""
+			if deleting {
+				a.recordDeleteInterruptedBodyLocked(m.Key.AccountID, m.Key, gen, accEnabled)
+			}
+		}
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+	a.mu.Unlock()
 	recs, err := a.db.ListAccounts()
 	if err != nil {
 		return
@@ -798,7 +899,15 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		if err != nil {
 			a.state.BodyLoading = false
 			a.state.BodyHTMLMode = false
-			a.state.BodyPlainText = err.Error()
+			// 移除期间被取消的未缓存正文不写入报错文本，登记原邮件身份与代次供失败后精确恢复。
+			canceledByDelete := a.deletingAccounts[rec.ID] &&
+				(parent.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, msync.ErrAccountUnavailable))
+			if canceledByDelete {
+				a.state.BodyPlainText = ""
+				a.recordDeleteInterruptedBodyLocked(rec.ID, m.Key, gen, rec.Enabled)
+			} else {
+				a.state.BodyPlainText = err.Error()
+			}
 			a.mu.Unlock()
 			a.invalidate()
 			return
@@ -829,7 +938,7 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		a.state.BodyLoading = false
 		a.state.BodyHTMLMode = useHTML
 		active := a.windowActive
-		enabled := rec.Enabled
+		enabled := rec.Enabled && !a.deletingAccounts[rec.ID]
 		isUnread := m.Unread
 		if useHTML {
 			a.state.BodyPlainText = m.PlainText
@@ -866,6 +975,98 @@ func (a *PrototypeApp) dwellDelay() time.Duration {
 	return 500 * time.Millisecond
 }
 
+// enqueueAcceptedSeenLocked 在持有 a.mu 时按界面接受顺序登记已读更改，
+// 由唯一后台队列串行落盘，杜绝自动已读与手动切换倒序写库，也不阻塞主线程。
+func (a *PrototypeApp) enqueueAcceptedSeenLocked(id store.MessageIdentity, targetSeen bool) {
+	if a.useSampleFallback || a.syncEngine == nil || a.db == nil {
+		return
+	}
+	a.seenSaveQueue = append(a.seenSaveQueue, seenSaveJob{
+		id:         id,
+		targetSeen: targetSeen,
+	})
+	if !a.seenSaveRunning {
+		a.seenSaveRunning = true
+		a.seenSaveIdle = make(chan struct{})
+		go a.drainSeenSaveQueue()
+	}
+}
+
+// waitSeenSaves 在退出前等待所有已登记的本地已读保存完成，确保 FlushBeforeQuit 能读到最新待同步队列。
+func (a *PrototypeApp) waitSeenSaves() {
+	a.mu.Lock()
+	ch := a.seenSaveIdle
+	a.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+// drainSeenSaveQueue 严格按界面接受顺序串行持久化已读更改到 SQLite；
+// 本地保存完成后异步触发联网同步，不阻塞后续本地保存，退出态不启动新联网。
+func (a *PrototypeApp) drainSeenSaveQueue() {
+	for {
+		a.mu.Lock()
+		if len(a.seenSaveQueue) == 0 {
+			a.seenSaveRunning = false
+			if a.seenSaveIdle != nil {
+				close(a.seenSaveIdle)
+				a.seenSaveIdle = nil
+			}
+			a.mu.Unlock()
+			return
+		}
+		job := a.seenSaveQueue[0]
+		a.seenSaveQueue = a.seenSaveQueue[1:]
+		a.mu.Unlock()
+
+		if err := a.syncEngine.QueueAcceptedSeen(job.id, job.targetSeen); err != nil {
+			if !errors.Is(err, msync.ErrAccountRemoved) {
+				a.mu.Lock()
+				quitting := a.quitting
+				a.mu.Unlock()
+				if !quitting {
+					a.setToast("保存已读状态失败：" + err.Error())
+					go a.loadCachedAccountView(job.id.AccountID)
+				}
+			}
+			continue
+		}
+
+		a.mu.Lock()
+		skipNet := a.quitting || a.deletingAccounts[job.id.AccountID]
+		a.mu.Unlock()
+		if skipNet {
+			continue
+		}
+
+		rec, err := a.db.GetAccount(job.id.AccountID)
+		if err != nil || rec == nil || !rec.Enabled {
+			continue
+		}
+		// 查库返回后在同一 a.mu 临界区内复核退出/移除态并取得上下文，
+		// 确保不会在 CancelAllAccounts/MarkAccountBlocked 之后新建未取消上下文。
+		a.mu.Lock()
+		if a.quitting || a.deletingAccounts[rec.ID] {
+			a.mu.Unlock()
+			continue
+		}
+		parent := a.accountContext(rec.ID)
+		a.mu.Unlock()
+		go func(r store.AccountRecord) {
+			ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+			defer cancel()
+			if _, err := a.syncEngine.SyncPendingOps(ctx, r); err != nil &&
+				ctx.Err() == nil &&
+				!errors.Is(err, context.Canceled) &&
+				!errors.Is(err, msync.ErrAccountUnavailable) {
+				a.setToast("已读状态将在联网后重试同步：" + err.Error())
+			}
+			a.loadCachedAccountView(r.ID)
+		}(*rec)
+	}
+}
+
 // startDwellMarkReadLocked schedules the foreground read dwell timer while holding a.mu.
 // rec == nil indicates sample mode (local state only, no IMAP SetSeen).
 func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sample.Email, gen uint64) {
@@ -878,44 +1079,30 @@ func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sam
 	}
 	a.dwellGen++
 	dwellGen := a.dwellGen
-	var recCopy store.AccountRecord
-	var parent context.Context
 	hasRealAcc := rec != nil
-	if hasRealAcc {
-		recCopy = *rec
-		parent = a.accountContext(rec.ID)
-	}
 	a.dwellTimer = time.AfterFunc(a.dwellDelay(), func() {
 		a.mu.Lock()
-		ok := a.dwellGen == dwellGen && a.windowActive && a.state.CanCommitBody(gen, m.Key)
+		ok := !a.quitting && !a.deletingAccounts[m.Key.AccountID] && a.dwellGen == dwellGen && a.windowActive && a.state.CanCommitBody(gen, m.Key)
 		if !ok {
 			a.mu.Unlock()
 			return
 		}
 		current := a.state.SelectedEmail()
 		marked := current != nil && a.state.MarkReadIfEnabled(current)
+		if marked && hasRealAcc {
+			a.enqueueAcceptedSeenLocked(store.MessageIdentity{
+				AccountID:   m.Key.AccountID,
+				FolderName:  m.Key.FolderName,
+				UIDValidity: m.Key.UIDValidity,
+				UID:         m.Key.UID,
+			}, true)
+		}
 		a.mu.Unlock()
 		if !marked {
 			return
 		}
 		a.refreshTray()
 		a.invalidate()
-
-		if hasRealAcc && a.syncEngine != nil && !a.useSampleFallback {
-			go func() {
-				ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-				defer cancel()
-				if err := a.syncEngine.SetSeen(ctx, recCopy, store.MessageIdentity{
-					AccountID:   m.Key.AccountID,
-					FolderName:  m.Key.FolderName,
-					UIDValidity: m.Key.UIDValidity,
-					UID:         m.Key.UID,
-				}, true); err != nil && ctx.Err() == nil {
-					a.setToast("已读状态将在联网后重试同步：" + err.Error())
-				}
-				a.loadCachedAccountView(recCopy.ID)
-			}()
-		}
 	})
 }
 
@@ -933,7 +1120,7 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 	m := a.state.SelectedEmail()
 	urls := append([]string(nil), a.state.BodyRemoteURLs...)
 	bodyGen := a.state.BodyLoadGen
-	if acc == nil || !acc.Enabled || m == nil || len(urls) == 0 {
+	if acc == nil || !acc.Enabled || a.deletingAccounts[acc.ID] || m == nil || len(urls) == 0 {
 		a.mu.Unlock()
 		return
 	}
@@ -1042,6 +1229,13 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 		a.saveAttachment(att)
 		return
 	}
+	a.mu.Lock()
+	deleting := a.quitting || a.deletingAccounts[m.Key.AccountID]
+	a.mu.Unlock()
+	if deleting {
+		a.setToast("账户正在移除中，无法下载附件")
+		return
+	}
 	recs, err := a.db.ListAccounts()
 	if err != nil {
 		return
@@ -1075,6 +1269,12 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 		if err != nil || dst == "" || parent.Err() != nil {
 			return
 		}
+		a.mu.Lock()
+		canceledBeforeFetch := a.quitting || a.deletingAccounts[rec.ID]
+		a.mu.Unlock()
+		if canceledBeforeFetch || a.syncEngine.IsAccountBlocked(rec.ID) {
+			return
+		}
 		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 		defer cancel()
 		_, data, err := a.syncEngine.FetchAttachment(ctx, rec, store.MessageIdentity{
@@ -1084,7 +1284,24 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 			UID:         m.Key.UID,
 		}, att.ID)
 		if err != nil {
+			a.mu.Lock()
+			quittingOrDeleting := a.quitting || a.deletingAccounts[rec.ID]
+			a.mu.Unlock()
+			// 因移除、暂停、换代理或退出主动取消时静默结束，仅保留超时和网络等真实错误提示。
+			if parent.Err() != nil ||
+				errors.Is(err, context.Canceled) ||
+				errors.Is(err, msync.ErrAccountUnavailable) ||
+				quittingOrDeleting ||
+				a.syncEngine.IsAccountBlocked(rec.ID) {
+				return
+			}
 			a.setToast("下载附件失败：" + err.Error())
+			return
+		}
+		a.mu.Lock()
+		canceledBeforeWrite := a.quitting || a.deletingAccounts[rec.ID]
+		a.mu.Unlock()
+		if parent.Err() != nil || canceledBeforeWrite || a.syncEngine.IsAccountBlocked(rec.ID) {
 			return
 		}
 		if err := os.WriteFile(dst, data, 0o600); err != nil {

@@ -16,7 +16,7 @@ type DB struct {
 	credentials *encryptedSecretStore
 }
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 const initialSchema = `
 CREATE TABLE IF NOT EXISTS credentials (
@@ -228,6 +228,11 @@ func (d *DB) migrate() error {
 			UPDATE accounts SET uses_oauth = 1 WHERE provider = 'outlook'`); err != nil {
 			return fmt.Errorf("升级账户认证方式失败：%w", err)
 		}
+		fallthrough
+	case 2:
+		if err := upgradeToV3(tx); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("不支持数据库版本 %d，当前支持版本 %d", version, schemaVersion)
 	}
@@ -235,6 +240,37 @@ func (d *DB) migrate() error {
 		return fmt.Errorf("记录数据库版本失败：%w", err)
 	}
 	return tx.Commit()
+}
+
+// upgradeToV3 创建本地邮箱分组表并为账户补充可为空的分组外键列。
+func upgradeToV3(tx *sql.Tx) error {
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS account_groups (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			normalized_name TEXT NOT NULL UNIQUE,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			sidebar_collapsed INTEGER NOT NULL DEFAULT 0,
+			settings_collapsed INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("创建邮箱分组表失败：%w", err)
+	}
+	var hasGroupID bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'group_id')`).Scan(&hasGroupID); err != nil {
+		return fmt.Errorf("检查账户分组列失败：%w", err)
+	}
+	if !hasGroupID {
+		if _, err := tx.Exec(`ALTER TABLE accounts ADD COLUMN group_id TEXT REFERENCES account_groups(id) ON DELETE SET NULL`); err != nil {
+			return fmt.Errorf("升级账户分组列失败：%w", err)
+		}
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_accounts_group_order ON accounts(group_id, sort_order, created_at)`); err != nil {
+		return fmt.Errorf("创建账户分组索引失败：%w", err)
+	}
+	return nil
 }
 
 // 首版发布前的数据库使用独立迁移表，仅对已有表补列，其余表由首版建库脚本创建。

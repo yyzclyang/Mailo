@@ -30,6 +30,7 @@ type SettingsUIState struct {
 	AddShowProviders bool   // expands in-place "或 / 选择提供商" grouped list under email input
 	AddHelpOpen      bool
 	AddProvider      string // "qq" | "163" | "gmail" | "outlook"
+	AddGroupID       string // 空字符串表示「未分组」
 	AddEmail         string
 	AddPassword      string
 	AddMode          string // "direct" | "global" | "custom" | "system"
@@ -48,9 +49,13 @@ type SettingsUIState struct {
 	AddError         string
 	AddSuccess       string
 
+	// 设置页「邮箱账户」当前展开的单行详情对应的账户编号
+	ExpandedAccountID string
+
 	// Rename inline state
 	RenameAccountID string
 	RenameDraft     string
+	RenameError     string
 
 	// Existing-account network mode editor state
 	NetEditAccountID         string
@@ -63,9 +68,10 @@ type SettingsUIState struct {
 	NetEditAllowImg          bool
 	NetEditError             string
 
-	// Confirm delete modal
-	ConfirmDeleteID    string
-	ConfirmDeleteEmail string
+	// 设置页移除账户确认气泡及按账户隔离的失败提示状态（与 ExpandedAccountID 解耦）
+	ConfirmDeleteID     string
+	ConfirmDeleteReveal bool
+	DeleteErrors        map[string]string
 
 	// Cache management tab state (design 0004)
 	CacheSummary          store.CacheSummary
@@ -108,69 +114,208 @@ func (a *PrototypeApp) loadNetworkFormFromDB() {
 	a.settings.GlobalAllowImg = gp.AllowRemoteImages
 }
 
-// ReloadAccountsFromDB refreshes the sidebar accounts from SQLite when DB is attached.
+func (a *PrototypeApp) clearSettingsRenameLocked() {
+	a.settings.RenameAccountID = ""
+	a.settings.RenameDraft = ""
+	a.settings.RenameError = ""
+}
+
+func (a *PrototypeApp) clearSettingsNetEditLocked() {
+	a.settings.NetEditAccountID = ""
+	a.settings.NetEditCustomPass = ""
+	a.settings.NetEditCustomPassTouched = false
+	a.settings.NetEditError = ""
+}
+
+func (a *PrototypeApp) clearSettingsConfirmDeleteLocked() {
+	a.settings.ConfirmDeleteID = ""
+	a.settings.ConfirmDeleteReveal = false
+}
+
+func (a *PrototypeApp) clearSettingsDeleteErrorsLocked() {
+	clear(a.settings.DeleteErrors)
+}
+
+// clearSettingsAccountDetailLocked 收起设置页邮箱详情并取消未保存的改名、网络编辑与移除确认。
+func (a *PrototypeApp) clearSettingsAccountDetailLocked() {
+	a.settings.ExpandedAccountID = ""
+	a.clearSettingsRenameLocked()
+	a.clearSettingsNetEditLocked()
+	a.clearSettingsConfirmDeleteLocked()
+}
+
+// isAccountVisibleInSettingsLocked 判断账户当前在设置页是否可见（存在且未位于已收起的分组中）。
+func (a *PrototypeApp) isAccountVisibleInSettingsLocked(accID string) bool {
+	if accID == "" {
+		return false
+	}
+	var target *sample.Account
+	for _, acc := range a.state.Accounts {
+		if acc != nil && acc.ID == accID {
+			target = acc
+			break
+		}
+	}
+	if target == nil {
+		return false
+	}
+	if target.GroupID != "" {
+		if g := a.state.GroupByID(target.GroupID); g != nil && g.SettingsCollapsed {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneSettingsAccountDetailLocked 清理设置页中已删除或处于已收起分组内的失效详情、编辑与确认状态。
+func (a *PrototypeApp) pruneSettingsAccountDetailLocked() {
+	if a.settings.ExpandedAccountID != "" && !a.isAccountVisibleInSettingsLocked(a.settings.ExpandedAccountID) {
+		a.settings.ExpandedAccountID = ""
+	}
+	if a.settings.RenameAccountID != "" && !a.isAccountVisibleInSettingsLocked(a.settings.RenameAccountID) {
+		a.clearSettingsRenameLocked()
+	}
+	if a.settings.NetEditAccountID != "" && !a.isAccountVisibleInSettingsLocked(a.settings.NetEditAccountID) {
+		a.clearSettingsNetEditLocked()
+	}
+	if a.settings.ConfirmDeleteID != "" && !a.isAccountVisibleInSettingsLocked(a.settings.ConfirmDeleteID) {
+		a.clearSettingsConfirmDeleteLocked()
+	}
+	for id := range a.settings.DeleteErrors {
+		if !a.isAccountVisibleInSettingsLocked(id) {
+			delete(a.settings.DeleteErrors, id)
+		}
+	}
+	// 重命名与网络编辑依附于展开详情；若已无展开账户，清理孤立编辑态避免拦截 Esc。
+	if a.settings.ExpandedAccountID == "" {
+		a.clearSettingsRenameLocked()
+		a.clearSettingsNetEditLocked()
+	}
+}
+
+// ReloadAccountsFromDB 在单次读取事务中刷新分组和邮箱列表，按版本丢弃过期读取并合批在途写入期间的重载请求。
 func (a *PrototypeApp) ReloadAccountsFromDB() {
 	if a.db == nil {
 		return
 	}
-	recs, err := a.db.ListAccounts()
-	if err != nil {
-		return
-	}
 
-	a.mu.Lock()
-	if len(recs) == 0 && a.useSampleFallback {
+	for {
+		a.mu.Lock()
+		if a.quitting {
+			a.mu.Unlock()
+			return
+		}
+		if a.accountGroupInFlight > 0 {
+			// 仍有在途写入，保留重载需求并等待写队列排空后再统一回读。
+			a.accountGroupReloadNeeded = true
+			a.mu.Unlock()
+			return
+		}
+		snapGen := a.accountGroupGen
 		a.mu.Unlock()
+
+		groupRecs, recs, err := a.db.ListGroupsAndAccounts()
+		if err != nil {
+			a.setToast("读取邮箱列表失败：" + err.Error())
+			return
+		}
+
+		a.mu.Lock()
+		if a.quitting {
+			a.mu.Unlock()
+			return
+		}
+		if a.accountGroupInFlight > 0 {
+			// 读取期间收到新写入，丢弃旧快照并保留重载需求，待新写入落盘后重试。
+			a.accountGroupReloadNeeded = true
+			a.mu.Unlock()
+			return
+		}
+		if a.accountGroupGen != snapGen {
+			// 读取期间已有新操作落盘，丢弃旧快照并基于最新状态重读，避免漏掉本次重载。
+			a.mu.Unlock()
+			continue
+		}
+		a.accountGroupReloadNeeded = false
+		if len(recs) == 0 && len(groupRecs) == 0 && a.useSampleFallback {
+			a.mu.Unlock()
+			return
+		}
+
+		groups := make([]*AccountGroup, 0, len(groupRecs))
+		for _, gr := range groupRecs {
+			groups = append(groups, &AccountGroup{
+				ID:                gr.ID,
+				Name:              gr.Name,
+				SidebarCollapsed:  gr.SidebarCollapsed,
+				SettingsCollapsed: gr.SettingsCollapsed,
+			})
+		}
+
+		prevByID := make(map[string]*sample.Account, len(a.state.Accounts))
+		for _, acc := range a.state.Accounts {
+			prevByID[acc.ID] = acc
+		}
+
+		accounts := make([]*sample.Account, 0, len(recs))
+		for _, rec := range recs {
+			acc := &sample.Account{
+				ID:          rec.ID,
+				GroupID:     rec.GroupID,
+				Provider:    rec.Provider,
+				UsesOAuth:   rec.UsesOAuth,
+				Email:       rec.Email,
+				DisplayName: rec.DisplayName,
+				NetworkMode: networkModeLabel(rec.NetworkMode),
+				Enabled:     rec.Enabled,
+				NotifyBadge: rec.NotifyBadge,
+				Expanded:    false,
+				Folders: []*sample.Folder{
+					{Name: "INBOX", DisplayName: "收件箱"},
+				},
+			}
+			if prev, ok := prevByID[rec.ID]; ok {
+				acc.Expanded = prev.Expanded
+				acc.Folders = prev.Folders
+				acc.ConnError = prev.ConnError
+			}
+			accounts = append(accounts, acc)
+		}
+		a.state.Groups = groups
+		a.state.Accounts = accounts
+
+		if a.pendingSelectAccountID != "" {
+			targetID := a.pendingSelectAccountID
+			a.pendingSelectAccountID = ""
+			a.state.SelectAccount(targetID)
+		}
+
+		// 清理已不存在或落入已收起分组的账户在设置页残留的展开、编辑与确认状态。
+		a.pruneSettingsAccountDetailLocked()
+
+		// Ensure selected account remains valid.
+		if a.state.CurrentAccount() == nil {
+			if len(accounts) > 0 {
+				a.state.SelectedAccountID = accounts[0].ID
+				if f := accounts[0].FirstSelectableFolder(); f != nil {
+					a.state.SelectedFolder = f.Name
+				} else {
+					a.state.SelectedFolder = "INBOX"
+				}
+			} else {
+				a.state.SelectedAccountID = ""
+				a.state.SelectedFolder = ""
+			}
+			a.state.clearSelectionAndPending()
+			a.listSelected = -1
+		}
+		a.mu.Unlock()
+
+		a.refreshTray()
+		a.scheduleAppMenuRefresh()
+		a.invalidate()
 		return
 	}
-
-	prevByID := make(map[string]*sample.Account, len(a.state.Accounts))
-	for _, acc := range a.state.Accounts {
-		prevByID[acc.ID] = acc
-	}
-
-	accounts := make([]*sample.Account, 0, len(recs))
-	for _, rec := range recs {
-		acc := &sample.Account{
-			ID:          rec.ID,
-			Provider:    rec.Provider,
-			UsesOAuth:   rec.UsesOAuth,
-			Email:       rec.Email,
-			DisplayName: rec.DisplayName,
-			NetworkMode: networkModeLabel(rec.NetworkMode),
-			Enabled:     rec.Enabled,
-			NotifyBadge: rec.NotifyBadge,
-			Expanded:    false,
-			Folders: []*sample.Folder{
-				{Name: "INBOX", DisplayName: "收件箱"},
-			},
-		}
-		if prev, ok := prevByID[rec.ID]; ok {
-			acc.Expanded = prev.Expanded
-			acc.Folders = prev.Folders
-			acc.ConnError = prev.ConnError
-		}
-		accounts = append(accounts, acc)
-	}
-	a.state.Accounts = accounts
-
-	// Ensure selected account remains valid.
-	if a.state.CurrentAccount() == nil {
-		if len(accounts) > 0 {
-			a.state.SelectedAccountID = accounts[0].ID
-			a.state.SelectedFolder = "INBOX"
-		} else {
-			a.state.SelectedAccountID = ""
-			a.state.SelectedFolder = ""
-		}
-		a.state.clearSelectionAndPending()
-		a.listSelected = -1
-	}
-	a.mu.Unlock()
-
-	a.refreshTray()
-	a.installAppMenu()
-	a.invalidate()
 }
 
 // settingsWindowView renders the native macOS Settings window using the real system
@@ -188,6 +333,33 @@ func (a *PrototypeApp) settingsWindowView(c *ui.Context) {
 	p := PaletteFor(c.Theme())
 
 	if c.Shortcut(0, ui.KeyEscape) {
+		handled := false
+		a.mu.Lock()
+		isAccountsTab := a.settings.Tab != "appearance" && a.settings.Tab != "network" && a.settings.Tab != "cache"
+		if isAccountsTab {
+			a.pruneSettingsAccountDetailLocked()
+			switch {
+			case a.settings.ConfirmDeleteID != "":
+				a.clearSettingsConfirmDeleteLocked()
+				handled = true
+			case a.settings.RenameAccountID != "":
+				// 移除中保留重命名草稿且禁止 Esc 清空，失败后可继续编辑。
+				if !a.deletingAccounts[a.settings.RenameAccountID] {
+					a.clearSettingsRenameLocked()
+				}
+				handled = true
+			case a.settings.NetEditAccountID != "":
+				// 移除中保留代理编辑草稿且禁止 Esc 清空，失败后可继续编辑。
+				if !a.deletingAccounts[a.settings.NetEditAccountID] {
+					a.clearSettingsNetEditLocked()
+				}
+				handled = true
+			}
+		}
+		a.mu.Unlock()
+		if handled {
+			return
+		}
 		a.closeSettingsWindow()
 		return
 	}
@@ -230,7 +402,13 @@ func (a *PrototypeApp) settingsWindowView(c *ui.Context) {
 						nav.Background(p.Hover)
 					}
 					if nav.Clicked() {
+						a.mu.Lock()
+						if a.settings.Tab != it.id && it.id != "accounts" {
+							a.clearSettingsAccountDetailLocked()
+							a.clearSettingsDeleteErrorsLocked()
+						}
 						a.settings.Tab = it.id
+						a.mu.Unlock()
 						if it.id == "network" {
 							a.loadNetworkFormFromDB()
 						} else if it.id == "cache" {
@@ -253,7 +431,9 @@ func (a *PrototypeApp) settingsWindowView(c *ui.Context) {
 		// Right spacious content area with draggable top strip.
 		ui.Column(c).Grow(1).MinWidth(0).Background(p.Content).Children(func() {
 			ui.Box(c).Height(22).DragWindow()
-			ui.Scroll(c.Key("settings-body")).Grow(1).MinWidth(0).Padding(0, 26, 24, 26).Children(func() {
+			bodyScroll := ui.Scroll(c.Key("settings-body")).Grow(1).MinWidth(0).Padding(0, 26, 24, 26)
+			scrollBounds := bodyScroll.Bounds()
+			bodyScroll.Children(func() {
 				switch a.settings.Tab {
 				case "appearance":
 					a.settingsAppearanceTab(c, p)
@@ -262,7 +442,7 @@ func (a *PrototypeApp) settingsWindowView(c *ui.Context) {
 				case "cache":
 					a.settingsCacheTab(c, p)
 				default:
-					a.settingsAccountsTab(c, p)
+					a.settingsAccountsTab(c, p, scrollBounds)
 				}
 			})
 		})
@@ -386,7 +566,7 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 				}
 			})
 			ui.Box(c).Height(1).Margin(2, 0).Background(p.Divider)
-			if toggleSwitch(c, "gp-allow-img", "允许通过此代理加载远程图片", a.settings.GlobalAllowImg, p) {
+			if toggleSwitch(c, "gp-allow-img", "允许通过此代理加载远程图片", a.settings.GlobalAllowImg, false, p) {
 				a.settings.GlobalAllowImg = !a.settings.GlobalAllowImg
 			}
 			ui.Text(c, "代理负责阻止对本机和内网的访问，请仅信任具备此能力的代理；更换代理地址后将重置此授权。").
@@ -438,170 +618,620 @@ func (a *PrototypeApp) settingsNetworkTab(c *ui.Context, p Palette) {
 	})
 }
 
-func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette) {
+// deleteIconChip 渲染设置页单行常驻的移除图标按钮，返回按钮元素用于气泡定位及点击状态。
+func deleteIconChip(c *ui.Context, key string, active, disabled bool, p Palette) (ui.Element, bool) {
+	fg := p.Danger
+	if disabled {
+		fg = p.TextSub.Alpha(0.38)
+	}
+	btn := ui.Row(c.Key(key)).
+		Width(24).Height(24).Radius(6).
+		AlignItems(ui.Center).Justify(ui.Center).
+		KeepFocus().
+		Shrink(0)
+	if !active && !disabled {
+		btn.Tooltip("移除账户")
+	}
+	if !disabled {
+		btn.Cursor(ui.CursorPointer)
+		if active || btn.Hovered() {
+			btn.Background(p.Danger.Alpha(0.11))
+		}
+	}
+	clicked := !disabled && btn.Clicked()
+	btn.Children(func() {
+		ui.Icon(c, svgTrash).FontSize(13).TextColor(fg)
+	})
+	return btn, clicked
+}
+
+// renderAccountDeletePopover 在触发移除图标旁渲染紧凑的浮层确认气泡，支持模态焦点陷阱、自动翻转、指向尖角与防穿透收起。
+func (a *PrototypeApp) renderAccountDeletePopover(c *ui.Context, p Palette, anchor ui.Element, acc *sample.Account) {
+	accID := acc.ID
+	accEmail := acc.Email
+	anchorRect := anchor.Bounds()
+	open := true
+
+	// 全屏透明遮罩拦截外部点击与滚轮，避免穿透误点底层控件；KeepFocus 配合关闭时恢复打开前焦点。
+	ui.Overlay(c, func() {
+		back := ui.Box(c.Key("del-pop-backdrop")).
+			Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			KeepFocus().
+			HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputScroll {
+					a.mu.Lock()
+					a.clearSettingsConfirmDeleteLocked()
+					a.mu.Unlock()
+					a.invalidate()
+					return true
+				}
+				return false
+			})
+		if back.Clicked() {
+			open = false
+		}
+	})
+
+	if !open {
+		a.mu.Lock()
+		if a.settings.ConfirmDeleteID == accID {
+			a.clearSettingsConfirmDeleteLocked()
+		}
+		a.mu.Unlock()
+		return
+	}
+
+	popBg := p.Content
+	popBorder := ui.RGBA(0x18, 0x20, 0x2C, 0.14)
+	popShadow := ui.RGBA(0, 0, 0, 0.14)
+	warnCol := ui.RGB(0xD9, 0x77, 0x06)
+	if p.Dark {
+		popBg = p.Surface
+		popBorder = ui.RGBA(0xFF, 0xFF, 0xFF, 0.14)
+		popShadow = ui.RGBA(0, 0, 0, 0.45)
+		warnCol = ui.RGB(0xF5, 0x9E, 0x0B)
+	}
+
+	confirmed := false
+	ui.PopoverBase(c, anchor, &open, func(panel ui.Element) {
+		panel.
+			AttachTo(anchor, ui.AnchorBottom, ui.AnchorTop).
+			AttachEdgeMargin(10).
+			Margin(8, 0, 0, 0).
+			Width(280).
+			Padding(12, 13).
+			Radius(10).
+			Background(popBg).
+			Border(1, popBorder).
+			Shadow(0, 8, 24, 0, popShadow).
+			DrawOver(func(pa *ui.Painter, r ui.Rect) {
+				at, _ := panel.AttachedAnchors()
+				isAbove := at == ui.AnchorTop || at == ui.AnchorTopLeft || at == ui.AnchorTopRight || at == ui.AnchorTopStart || at == ui.AnchorTopEnd
+				cx := r.X + r.W/2
+				if anchorRect.W > 0 {
+					cx = anchorRect.X + anchorRect.W/2
+				}
+				cx = max(r.X+16, min(cx, r.X+r.W-16))
+
+				const halfW float32 = 6
+				const tipH float32 = 6
+				var fill, stroke ui.Path
+				if isAbove {
+					fill.MoveTo(cx-halfW, r.Y+r.H-1.2).
+						LineTo(cx, r.Y+r.H+tipH).
+						LineTo(cx+halfW, r.Y+r.H-1.2).
+						Close()
+					stroke.MoveTo(cx-halfW, r.Y+r.H-0.5).
+						LineTo(cx, r.Y+r.H+tipH).
+						LineTo(cx+halfW, r.Y+r.H-0.5)
+				} else {
+					fill.MoveTo(cx-halfW, r.Y+1.2).
+						LineTo(cx, r.Y-tipH).
+						LineTo(cx+halfW, r.Y+1.2).
+						Close()
+					stroke.MoveTo(cx-halfW, r.Y+0.5).
+						LineTo(cx, r.Y-tipH).
+						LineTo(cx+halfW, r.Y+0.5)
+				}
+				pa.FillPath(&fill, popBg)
+				pa.StrokePath(&stroke, 1, popBorder)
+			})
+
+		// Modal 放在 panel 内层（无 popover 引用），使焦点陷阱与默认聚焦「取消」生效并阻断键盘穿透，
+		// 同时在气泡关闭后由 MyGo 自动恢复打开前的焦点。
+		ui.Column(c).Modal().Gap(10).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+				ui.Icon(c, svgCircleAlert).FontSize(15).TextColor(warnCol).Margin(1, 0, 0, 0).Shrink(0)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+					ui.Textf(c, "移除 %s？", accEmail).
+						FontSize(12.5).Bold().TextColor(p.Text)
+					ui.Text(c, "将清除本地缓存、登录凭据、专属代理及未同步的已读更改，不影响服务器邮件。").
+						FontSize(11.5).TextColor(p.TextMuted)
+				})
+			})
+			ui.Row(c).Gap(8).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+				if focusablePillButton(c, "del-cancel-"+accID, "取消", "secondary", true, false, p) {
+					open = false
+				}
+				if focusablePillButton(c, "del-confirm-"+accID, "确认移除", "danger-solid", false, false, p) {
+					open = false
+					confirmed = true
+				}
+			})
+		})
+	})
+
+	if confirmed {
+		a.mu.Lock()
+		if a.settings.ConfirmDeleteID == accID {
+			a.clearSettingsConfirmDeleteLocked()
+		}
+		a.mu.Unlock()
+		a.deleteAccount(accID)
+		return
+	}
+	if !open {
+		a.mu.Lock()
+		if a.settings.ConfirmDeleteID == accID {
+			a.clearSettingsConfirmDeleteLocked()
+		}
+		a.mu.Unlock()
+	}
+}
+
+func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette, scrollBounds ui.Rect) {
+	a.mu.Lock()
+	groups := make([]AccountGroup, 0, len(a.state.Groups))
+	groupIndex := make(map[string]int, len(a.state.Groups))
+	for _, g := range a.state.Groups {
+		if g == nil {
+			continue
+		}
+		groupIndex[g.ID] = len(groups)
+		groups = append(groups, *g)
+	}
+	byGroup := make([][]*sample.Account, len(groups))
+	var ungrouped []*sample.Account
+	totalAccounts := 0
+	for _, acc := range a.state.Accounts {
+		if acc == nil {
+			continue
+		}
+		totalAccounts++
+		if idx, ok := groupIndex[acc.GroupID]; ok {
+			byGroup[idx] = append(byGroup[idx], acc)
+		} else {
+			ungrouped = append(ungrouped, acc)
+		}
+	}
+	deletingByID := make(map[string]bool, len(a.deletingAccounts))
+	for id, active := range a.deletingAccounts {
+		if active {
+			deletingByID[id] = true
+		}
+	}
+	deleteErrors := make(map[string]string, len(a.settings.DeleteErrors))
+	for id, msg := range a.settings.DeleteErrors {
+		if msg != "" {
+			deleteErrors[id] = msg
+		}
+	}
+	a.mu.Unlock()
+
+	var confirmAnchor ui.Element
+	var confirmAcc *sample.Account
+
+	renderAccountCard := func(cardKey string, list []*sample.Account) {
+		ui.Column(c.Key(cardKey)).
+			Radius(10).
+			Clip().
+			Background(p.Surface).
+			Border(1, p.Divider).
+			Children(func() {
+				for idx, acc := range list {
+					accCopy := acc
+					if idx > 0 {
+						ui.Box(c).Height(1).Margin(0, 14).Background(p.Divider)
+					}
+					expanded := a.settings.ExpandedAccountID == accCopy.ID
+					renaming := expanded && a.settings.RenameAccountID == accCopy.ID
+					editingNet := expanded && a.settings.NetEditAccountID == accCopy.ID
+					editingDetail := renaming || editingNet
+					deletingThis := deletingByID[accCopy.ID]
+					confirmingThis := !deletingThis && a.settings.ConfirmDeleteID == accCopy.ID
+
+					row := ui.Row(c.Key("set-row-"+accCopy.ID)).
+						Height(43).
+						Padding(0, 14).
+						Gap(10).
+						AlignItems(ui.Center)
+					if !editingDetail {
+						row.Cursor(ui.CursorPointer)
+						if row.Hovered() {
+							row.Background(p.Hover)
+						}
+					}
+
+					var rmBtn ui.Element
+					var switchClicked, removeClicked, chevClicked, submitRename bool
+					row.Children(func() {
+						renderProviderIcon(c, accCopy.Provider, 20)
+
+						if renaming {
+							inp := ui.TextInput(c.Key("ren-"+accCopy.ID), &a.settings.RenameDraft).
+								Grow(1).MinWidth(0).FontSize(13).Placeholder("留空恢复完整邮箱地址").
+								Tooltip(accCopy.Email).
+								Disabled(deletingThis)
+							if !deletingThis {
+								inp.AutoFocus()
+								if inp.Changed() {
+									a.settings.RenameError = ""
+								}
+							}
+							submitRename = !deletingThis && inp.Submitted()
+						} else {
+							lblColor := p.Text
+							if !accCopy.Enabled || deletingThis {
+								lblColor = p.TextMuted
+							}
+							name := accCopy.Label()
+							showEmail := expanded && accCopy.Email != "" && !strings.EqualFold(name, accCopy.Email)
+							if showEmail {
+								// 名称限宽并优先分配剩余空间给邮箱地址，悬停均展示完整地址。
+								ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, name).
+										FontSize(13).
+										TextColor(lblColor).
+										SingleLine().
+										MinWidth(0).
+										MaxWidth(104).
+										Shrink(0).
+										Tooltip(accCopy.Email)
+									ui.Text(c, accCopy.Email).
+										FontSize(12).
+										TextColor(p.TextMuted).
+										SingleLine().
+										MinWidth(0).
+										Grow(1).
+										Tooltip(accCopy.Email)
+								})
+							} else {
+								ui.Text(c, name).
+									FontSize(13).
+									TextColor(lblColor).
+									SingleLine().
+									MinWidth(0).
+									Grow(1).
+									Tooltip(accCopy.Email)
+							}
+						}
+						if a.db != nil && !a.useSampleFallback {
+							rmBtn, removeClicked = deleteIconChip(c, "rm-btn-"+accCopy.ID, confirmingThis, deletingThis, p)
+							if confirmingThis {
+								confirmAnchor = rmBtn
+								confirmAcc = accCopy
+							}
+						}
+
+						statusText := accCopy.NetworkMode
+						if deletingThis {
+							statusText = "移除中..."
+						}
+						ui.Text(c, statusText).
+							FontSize(11.5).
+							TextColor(p.TextMuted).
+							Shrink(0)
+
+						swTip := "启用邮箱"
+						if accCopy.Enabled {
+							swTip = "暂停邮箱"
+						}
+						if compactSwitch(c, "set-en-"+accCopy.ID, accCopy.Enabled, deletingThis, swTip, p) && !deletingThis {
+							switchClicked = true
+						}
+
+						chevIcon := svgChevronRight
+						chevTip := "展开详情"
+						if expanded {
+							chevIcon = svgChevronDown
+							chevTip = "收起详情"
+						}
+						// 移除中若正展开未保存的改名或网络草稿，禁用收起按钮防止草稿丢失。
+						chevDisabled := deletingThis && editingDetail
+						chevBtn := ui.Row(c.Key("set-chev-" + accCopy.ID)).
+							Width(22).Height(22).Radius(6).
+							AlignItems(ui.Center).Justify(ui.Center).
+							Shrink(0)
+						if chevDisabled {
+							chevBtn.Disabled(true)
+						} else {
+							chevBtn.Cursor(ui.CursorPointer).Tooltip(chevTip)
+							if chevBtn.Hovered() {
+								chevBtn.Background(p.Hover)
+							}
+						}
+						chevClicked = !chevDisabled && chevBtn.Clicked()
+						chevBtn.Children(func() {
+							ui.Icon(c, chevIcon).FontSize(11).TextColor(p.TextSub)
+						})
+					})
+
+					rowClicked := !editingDetail && row.Clicked()
+					if switchClicked {
+						a.setAccountEnabled(accCopy.ID, !accCopy.Enabled)
+					} else if removeClicked && !deletingThis {
+						a.mu.Lock()
+						if a.settings.ConfirmDeleteID == accCopy.ID {
+							a.clearSettingsConfirmDeleteLocked()
+							confirmAcc = nil
+						} else {
+							a.settings.ConfirmDeleteID = accCopy.ID
+							a.settings.ConfirmDeleteReveal = false
+							confirmAnchor = rmBtn
+							confirmAcc = accCopy
+						}
+						a.mu.Unlock()
+					} else if chevClicked || rowClicked {
+						a.mu.Lock()
+						if expanded {
+							a.clearSettingsAccountDetailLocked()
+						} else {
+							a.clearSettingsAccountDetailLocked()
+							a.settings.ExpandedAccountID = accCopy.ID
+						}
+						a.mu.Unlock()
+					}
+
+					if expanded {
+						ui.Box(c).Height(1).Background(p.Divider)
+						ui.Column(c.Key("set-detail-"+accCopy.ID)).
+							Padding(7, 14).
+							Background(p.Content).
+							Gap(8).
+							Children(func() {
+								ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+									if toggleSwitch(c, "nt-"+accCopy.ID, "菜单栏未读提醒", accCopy.NotifyBadge, deletingThis, p) && !deletingThis {
+										a.setAccountNotify(accCopy.ID, !accCopy.NotifyBadge)
+									}
+									ui.Spacer(c)
+									if renaming {
+										cancel := pillButton(c, "ren-cancel-"+accCopy.ID, "取消", "ghost", deletingThis, p)
+										save := pillButton(c, "ren-save-"+accCopy.ID, "保存", "primary", deletingThis, p) || submitRename
+										if save && !deletingThis {
+											if err := a.renameAccount(accCopy.ID, a.settings.RenameDraft); err != nil {
+												a.mu.Lock()
+												a.settings.RenameError = "重命名失败：" + err.Error()
+												a.mu.Unlock()
+											} else {
+												a.mu.Lock()
+												a.clearSettingsRenameLocked()
+												a.mu.Unlock()
+											}
+										} else if cancel && !deletingThis {
+											a.mu.Lock()
+											a.clearSettingsRenameLocked()
+											a.mu.Unlock()
+										}
+									} else if pillButton(c, "ren-btn-"+accCopy.ID, "重命名", "secondary", editingNet || deletingThis, p) {
+										a.mu.Lock()
+										if a.settings.NetEditAccountID == "" {
+											a.settings.RenameAccountID = accCopy.ID
+											a.settings.RenameDraft = accCopy.DisplayName
+											a.settings.RenameError = ""
+										}
+										a.mu.Unlock()
+									}
+									if pillButton(c, "net-btn-"+accCopy.ID, "网络设置", "secondary", a.db == nil || a.useSampleFallback || renaming || deletingThis, p) {
+										if a.settings.NetEditAccountID == accCopy.ID {
+											a.mu.Lock()
+											a.clearSettingsNetEditLocked()
+											a.mu.Unlock()
+										} else {
+											a.openAccountNetworkEditor(accCopy.ID)
+										}
+									}
+									if accCopy.Enabled && !a.useSampleFallback && (accCopy.Provider == "gmail" || accCopy.UsesOAuth) {
+										label := "重新授权"
+										if accCopy.Provider == "gmail" {
+											label = "登录方式"
+										}
+										if pillButton(c, "reauth-"+accCopy.ID, label, "secondary", a.settings.AddSaving != nil || deletingThis, p) {
+											a.openAddAccount()
+											a.settings.ReauthID = accCopy.ID
+											a.settings.ReauthOAuth = accCopy.UsesOAuth
+											a.settings.AddGmailPassword = accCopy.Provider == "gmail" && !accCopy.UsesOAuth
+											a.settings.AddEmail = accCopy.Email
+											a.settings.AddProvider = accCopy.Provider
+											a.settings.AddStep = "credentials"
+										}
+									}
+								})
+
+								if renaming && a.settings.RenameError != "" {
+									ui.Text(c, a.settings.RenameError).FontSize(11.5).TextColor(p.Danger)
+								}
+
+								if a.settings.NetEditAccountID == accCopy.ID {
+									ui.Column(c.Key("netedit-"+accCopy.ID)).Padding(10).Radius(8).Background(p.Surface).Border(1, p.Divider).Gap(8).Children(func() {
+										ui.Text(c, "网络接入模式").FontSize(12).Bold().TextColor(p.Text)
+										if picked, ok := segmentedControl(c, "netedit-mode-"+accCopy.ID, []segOption{
+											{id: string(netx.ModeDirect), label: "直连"},
+											{id: string(netx.ModeGlobal), label: "全局代理"},
+											{id: string(netx.ModeCustom), label: "自定义代理"},
+											{id: string(netx.ModeSystem), label: "跟随系统"},
+										}, a.settings.NetEditMode, deletingThis, p); ok && !deletingThis {
+											a.settings.NetEditMode = picked
+											a.settings.NetEditError = ""
+										}
+										if a.settings.NetEditMode == string(netx.ModeCustom) {
+											ui.Column(c).Gap(6).Children(func() {
+												ui.TextInput(c.Key("ne-name-"+accCopy.ID), &a.settings.NetEditCustomName).Placeholder("代理名称（如：专属代理）").Disabled(deletingThis)
+												ui.TextInput(c.Key("ne-url-"+accCopy.ID), &a.settings.NetEditCustomURL).Placeholder("socks5://127.0.0.1:1080 或 http://127.0.0.1:7890").Disabled(deletingThis)
+												ui.Row(c).Gap(6).Children(func() {
+													ui.TextInput(c.Key("ne-user-"+accCopy.ID), &a.settings.NetEditCustomUser).Grow(1).Placeholder("用户名（可选）").Disabled(deletingThis)
+													prevPass := a.settings.NetEditCustomPass
+													ui.TextInput(c.Key("ne-pass-"+accCopy.ID), &a.settings.NetEditCustomPass).Password().Grow(1).Placeholder("密码（留空保持；改地址时自动清空）").Disabled(deletingThis)
+													if !deletingThis && a.settings.NetEditCustomPass != prevPass {
+														a.settings.NetEditCustomPassTouched = true
+													}
+												})
+												if toggleSwitch(c, "ne-img-"+accCopy.ID, "允许通过此代理加载远程图片", a.settings.NetEditAllowImg, deletingThis, p) && !deletingThis {
+													a.settings.NetEditAllowImg = !a.settings.NetEditAllowImg
+												}
+											})
+										}
+										if a.settings.NetEditError != "" {
+											ui.Text(c, a.settings.NetEditError).FontSize(11.5).TextColor(p.Danger)
+										}
+										ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+											if pillButton(c, "ne-cancel-"+accCopy.ID, "取消", "ghost", deletingThis, p) {
+												a.mu.Lock()
+												a.clearSettingsNetEditLocked()
+												a.mu.Unlock()
+											}
+											if pillButton(c, "ne-save-"+accCopy.ID, "保存网络设置", "primary", deletingThis, p) {
+												a.saveAccountNetworkEdit(accCopy.ID)
+											}
+										})
+									})
+								}
+							})
+					}
+
+					if delErrMsg := deleteErrors[accCopy.ID]; !deletingThis && delErrMsg != "" {
+						ui.Box(c).Height(1).Background(p.Divider)
+						ui.Row(c.Key("del-err-"+accCopy.ID)).
+							Padding(7, 14).
+							Gap(8).
+							Background(p.Danger.Alpha(0.07)).
+							AlignItems(ui.Center).
+							Children(func() {
+								ui.Icon(c, svgCircleAlert).FontSize(13).TextColor(p.Danger).Shrink(0)
+								ui.Text(c, delErrMsg).
+									FontSize(11.5).TextColor(p.Danger).MinWidth(0).Grow(1)
+								if a.db != nil && !a.useSampleFallback && pillButton(c, "del-retry-"+accCopy.ID, "重试", "danger", false, p) {
+									// 重试须重新打开确认气泡并默认聚焦取消；保留错误至显式提交或关闭，避免取消后无法再试。
+									a.mu.Lock()
+									a.settings.ConfirmDeleteID = accCopy.ID
+									a.settings.ConfirmDeleteReveal = true
+									a.mu.Unlock()
+									confirmAnchor = rmBtn
+									confirmAcc = accCopy
+								}
+								if pillButton(c, "del-err-close-"+accCopy.ID, "关闭", "ghost", false, p) {
+									a.mu.Lock()
+									delete(a.settings.DeleteErrors, accCopy.ID)
+									a.mu.Unlock()
+								}
+							})
+					}
+				}
+			})
+	}
+
 	ui.Column(c).Gap(12).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, "邮箱账户").FontSize(14).Bold().TextColor(p.Text).Grow(1)
-			if pillButton(c, "acc-add-btn", "＋ 添加账户", "primary", false, p) {
+			if pillButton(c, "acc-add-btn", "＋ 添加邮箱", "primary", false, p) {
 				a.openAddAccount()
 			}
 		})
 
-		if a.settings.ConfirmDeleteID != "" {
-			ui.Column(c).Padding(12).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(8).Children(func() {
-				ui.Textf(c, "确认移除账户 %s？", a.settings.ConfirmDeleteEmail).FontSize(13).Bold().TextColor(p.Danger)
-				ui.Text(c, "将清除本地缓存及该账户专属凭据，不删除服务器邮件，并保留共享全局代理。").
-					FontSize(12).TextColor(p.TextMuted)
-				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-					if pillButton(c, "del-cancel", "取消", "secondary", false, p) {
-						a.settings.ConfirmDeleteID = ""
-						a.settings.ConfirmDeleteEmail = ""
+		if len(groups) == 0 && totalAccounts == 0 {
+			if a.settings.ConfirmDeleteID != "" {
+				a.mu.Lock()
+				a.clearSettingsConfirmDeleteLocked()
+				a.mu.Unlock()
+			}
+			ui.Column(c).Padding(24).Radius(10).Background(p.Surface).Border(1, p.Divider).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, "暂无邮箱账户").FontSize(13).TextColor(p.TextMuted)
+				ui.Text(c, "点击右上角「＋ 添加邮箱」接入邮箱账户。").FontSize(11.5).TextColor(p.TextSub)
+			})
+			return
+		}
+
+		for gi, grp := range groups {
+			grpCopy := grp
+			grpAccounts := byGroup[gi]
+			ui.Column(c.Key("set-grp-sec-"+grpCopy.ID)).Gap(6).Children(func() {
+				hdr := ui.Row(c.Key("set-grp-hdr-"+grpCopy.ID)).
+					Padding(4, 6).
+					Gap(6).
+					Radius(6).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer)
+				if hdr.Hovered() {
+					hdr.Background(p.Hover)
+				}
+				if hdr.Clicked() {
+					a.toggleGroupCollapse(grpCopy.ID, store.GroupCollapseSettings)
+				}
+				hdr.Children(func() {
+					chevIcon := svgChevronDown
+					if grpCopy.SettingsCollapsed {
+						chevIcon = svgChevronRight
 					}
-					if pillButton(c, "del-confirm", "确认移除", "danger-solid", false, p) {
-						id := a.settings.ConfirmDeleteID
-						a.settings.ConfirmDeleteID = ""
-						a.settings.ConfirmDeleteEmail = ""
-						a.deleteAccount(id)
-					}
+					ui.Icon(c, chevIcon).FontSize(10.5).TextColor(p.TextSub).Shrink(0)
+					ui.Text(c, grpCopy.Name).FontSize(12.5).Bold().TextColor(p.TextMuted).SingleLine().MinWidth(0).Grow(1)
 				})
+				if !grpCopy.SettingsCollapsed && len(grpAccounts) > 0 {
+					renderAccountCard("set-grp-card-"+grpCopy.ID, grpAccounts)
+				}
 			})
 		}
 
-		a.mu.Lock()
-		accounts := append([]*sample.Account(nil), a.state.Accounts...)
-		a.mu.Unlock()
-
-		ui.Column(c).Gap(10).Children(func() {
-			for idx, acc := range accounts {
-				accCopy := acc
-				i := idx
-				ui.Column(c.Key("set-"+accCopy.ID)).Padding(13, 14).Radius(10).Background(p.Surface).Border(1, p.Divider).Gap(10).Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						renderProviderIcon(c, accCopy.Provider, 22)
-						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-							ui.Text(c, accCopy.Label()).FontSize(13).Bold().TextColor(p.Text).SingleLine().MinWidth(0)
-							if accCopy.DisplayName != "" {
-								ui.Text(c, accCopy.Email).FontSize(11).TextColor(p.TextMuted).SingleLine().MinWidth(0)
-							}
-						})
-						if pillButton(c, "net-btn-"+accCopy.ID, accCopy.NetworkMode, "secondary", a.db == nil || a.useSampleFallback, p) {
-							if a.settings.NetEditAccountID == accCopy.ID {
-								a.settings.NetEditAccountID = ""
-								a.settings.NetEditError = ""
-							} else {
-								a.openAccountNetworkEditor(accCopy.ID)
-							}
-						}
-						if iconChip(c, "ren-btn-"+accCopy.ID, svgEdit, "重命名", false, false, p) {
-							a.settings.RenameAccountID = accCopy.ID
-							a.settings.RenameDraft = accCopy.DisplayName
-						}
-						if iconChip(c, "up-btn-"+accCopy.ID, svgChevronUp, "上移", false, i == 0, p) {
-							a.reorderAccount(i, i-1)
-						}
-						if iconChip(c, "dn-btn-"+accCopy.ID, svgChevronDown, "下移", false, i == len(accounts)-1, p) {
-							a.reorderAccount(i, i+2)
-						}
-						if a.db != nil && !a.useSampleFallback && iconChip(c, "rm-btn-"+accCopy.ID, svgTrash, "移除账户", true, false, p) {
-							a.settings.ConfirmDeleteID = accCopy.ID
-							a.settings.ConfirmDeleteEmail = accCopy.Email
-						}
-					})
-
-					if a.settings.RenameAccountID == accCopy.ID {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.TextInput(c.Key("ren-"+accCopy.ID), &a.settings.RenameDraft).
-								Grow(1).Placeholder("留空恢复完整邮箱地址")
-							if pillButton(c, "ren-save-"+accCopy.ID, "保存", "primary", false, p) {
-								a.renameAccount(accCopy.ID, a.settings.RenameDraft)
-								a.settings.RenameAccountID = ""
-							}
-							if pillButton(c, "ren-cancel-"+accCopy.ID, "取消", "ghost", false, p) {
-								a.settings.RenameAccountID = ""
-							}
-						})
-					}
-
-					if a.settings.NetEditAccountID == accCopy.ID {
-						ui.Column(c.Key("netedit-"+accCopy.ID)).Padding(10).Radius(8).Background(p.Content).Border(1, p.Divider).Gap(8).Children(func() {
-							ui.Text(c, "网络接入模式").FontSize(12).Bold().TextColor(p.Text)
-							if picked, ok := segmentedControl(c, "netedit-mode-"+accCopy.ID, []segOption{
-								{id: string(netx.ModeDirect), label: "直连"},
-								{id: string(netx.ModeGlobal), label: "全局代理"},
-								{id: string(netx.ModeCustom), label: "自定义代理"},
-								{id: string(netx.ModeSystem), label: "跟随系统"},
-							}, a.settings.NetEditMode, p); ok {
-								a.settings.NetEditMode = picked
-								a.settings.NetEditError = ""
-							}
-							if a.settings.NetEditMode == string(netx.ModeCustom) {
-								ui.Column(c).Gap(6).Children(func() {
-									ui.TextInput(c.Key("ne-name-"+accCopy.ID), &a.settings.NetEditCustomName).Placeholder("代理名称（如：专属代理）")
-									ui.TextInput(c.Key("ne-url-"+accCopy.ID), &a.settings.NetEditCustomURL).Placeholder("socks5://127.0.0.1:1080 或 http://127.0.0.1:7890")
-									ui.Row(c).Gap(6).Children(func() {
-										ui.TextInput(c.Key("ne-user-"+accCopy.ID), &a.settings.NetEditCustomUser).Grow(1).Placeholder("用户名（可选）")
-										prevPass := a.settings.NetEditCustomPass
-										ui.TextInput(c.Key("ne-pass-"+accCopy.ID), &a.settings.NetEditCustomPass).Password().Grow(1).Placeholder("密码（留空保持；改地址时自动清空）")
-										if a.settings.NetEditCustomPass != prevPass {
-											a.settings.NetEditCustomPassTouched = true
-										}
-									})
-									if toggleSwitch(c, "ne-img-"+accCopy.ID, "允许通过此代理加载远程图片", a.settings.NetEditAllowImg, p) {
-										a.settings.NetEditAllowImg = !a.settings.NetEditAllowImg
-									}
-								})
-							}
-							if a.settings.NetEditError != "" {
-								ui.Text(c, a.settings.NetEditError).FontSize(11.5).TextColor(p.Danger)
-							}
-							ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-								if pillButton(c, "ne-cancel-"+accCopy.ID, "取消", "ghost", false, p) {
-									a.settings.NetEditAccountID = ""
-									a.settings.NetEditError = ""
-								}
-								if pillButton(c, "ne-save-"+accCopy.ID, "保存网络设置", "primary", false, p) {
-									a.saveAccountNetworkEdit(accCopy.ID)
-								}
-							})
-						})
-					}
-
-					ui.Box(c).Height(1).Background(p.Divider)
-					ui.Row(c).Gap(18).AlignItems(ui.Center).Children(func() {
-						if toggleSwitch(c, "en-"+accCopy.ID, "启用账户", accCopy.Enabled, p) {
-							a.setAccountEnabled(accCopy.ID, !accCopy.Enabled)
-						}
-						if toggleSwitch(c, "nt-"+accCopy.ID, "菜单栏未读提醒", accCopy.NotifyBadge, p) {
-							a.setAccountNotify(accCopy.ID, !accCopy.NotifyBadge)
-						}
-						if !accCopy.Enabled || a.useSampleFallback || (accCopy.Provider != "gmail" && !accCopy.UsesOAuth) {
-							return
-						}
-						label := "重新授权"
-						if accCopy.Provider == "gmail" {
-							label = "登录方式"
-						}
-						if pillButton(c, "reauth-"+accCopy.ID, label, "secondary", a.settings.AddSaving != nil, p) {
-							a.openAddAccount()
-							a.settings.ReauthID = accCopy.ID
-							a.settings.ReauthOAuth = accCopy.UsesOAuth
-							a.settings.AddGmailPassword = accCopy.Provider == "gmail" && !accCopy.UsesOAuth
-							a.settings.AddEmail = accCopy.Email
-							a.settings.AddProvider = accCopy.Provider
-							a.settings.AddStep = "credentials"
-						}
-					})
-				})
-			}
-		})
+		if len(ungrouped) > 0 {
+			renderAccountCard("set-ungrouped-card", ungrouped)
+		}
 	})
+
+	if a.settings.ConfirmDeleteID != "" {
+		if confirmAcc == nil {
+			a.mu.Lock()
+			a.clearSettingsConfirmDeleteLocked()
+			a.mu.Unlock()
+			return
+		}
+		anchorOutOfView := false
+		if scrollBounds.W > 0 && scrollBounds.H > 0 {
+			if ab := confirmAnchor.Bounds(); ab.W > 0 && ab.H > 0 {
+				cy := ab.Y + ab.H/2
+				cx := ab.X + ab.W/2
+				if cy < scrollBounds.Y || cy > scrollBounds.Y+scrollBounds.H ||
+					cx < scrollBounds.X || cx > scrollBounds.X+scrollBounds.W {
+					anchorOutOfView = true
+				}
+			}
+		}
+		if anchorOutOfView {
+			if a.settings.ConfirmDeleteReveal {
+				// 刚由重试打开确认气泡时，先将上方可视区外的触发图标滚入视口，避免按上一帧 Bounds 误清。
+				confirmAnchor.ScrollIntoView()
+			} else {
+				a.mu.Lock()
+				a.clearSettingsConfirmDeleteLocked()
+				a.mu.Unlock()
+				return
+			}
+		} else if a.settings.ConfirmDeleteReveal {
+			a.mu.Lock()
+			a.settings.ConfirmDeleteReveal = false
+			a.mu.Unlock()
+		}
+		a.renderAccountDeletePopover(c, p, confirmAnchor, confirmAcc)
+	}
 }
 
-func (a *PrototypeApp) renameAccount(id, name string) {
+func (a *PrototypeApp) renameAccount(id, name string) error {
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[id] {
+		a.mu.Unlock()
+		return fmt.Errorf("账户正在移除中")
+	}
+	a.mu.Unlock()
 	if a.db != nil && !a.useSampleFallback {
 		if err := a.db.RenameAccount(id, name); err != nil {
-			a.setToast("重命名账户失败：" + err.Error())
-			return
+			return err
 		}
 	}
 	a.mu.Lock()
@@ -613,11 +1243,18 @@ func (a *PrototypeApp) renameAccount(id, name string) {
 	}
 	a.mu.Unlock()
 	a.refreshTray()
-	a.installAppMenu()
+	a.scheduleAppMenuRefresh()
 	a.invalidate()
+	return nil
 }
 
 func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[id] {
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
 	if a.db != nil && !a.useSampleFallback {
 		if err := a.db.SetAccountEnabled(id, enabled); err != nil {
 			a.setToast("更新账户启用状态失败：" + err.Error())
@@ -657,6 +1294,12 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 }
 
 func (a *PrototypeApp) setAccountNotify(id string, notify bool) {
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[id] {
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
 	if a.db != nil && !a.useSampleFallback {
 		if err := a.db.SetAccountNotifyBadge(id, notify); err != nil {
 			a.setToast("更新未读提醒设置失败：" + err.Error())
@@ -701,8 +1344,25 @@ func (a *PrototypeApp) openAccountNetworkEditor(accountID string) {
 	if a.db == nil || a.useSampleFallback {
 		return
 	}
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[accountID] {
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
 	rec, err := a.db.GetAccount(accountID)
 	if err != nil || rec == nil {
+		return
+	}
+	var cp *store.ProxyRecord
+	if rec.CustomProxyID != "" {
+		if got, err := a.db.GetProxy(rec.CustomProxyID); err == nil && got != nil {
+			cp = got
+		}
+	}
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[accountID] || a.settings.RenameAccountID != "" {
+		a.mu.Unlock()
 		return
 	}
 	a.settings.NetEditAccountID = accountID
@@ -714,20 +1374,26 @@ func (a *PrototypeApp) openAccountNetworkEditor(accountID string) {
 	a.settings.NetEditCustomPassTouched = false
 	a.settings.NetEditAllowImg = false
 	a.settings.NetEditError = ""
-	if rec.CustomProxyID != "" {
-		if cp, err := a.db.GetProxy(rec.CustomProxyID); err == nil && cp != nil {
-			a.settings.NetEditCustomName = cp.Name
-			a.settings.NetEditCustomURL = cp.URL
-			a.settings.NetEditCustomUser = cp.Username
-			a.settings.NetEditAllowImg = cp.AllowRemoteImages
-		}
+	if cp != nil {
+		a.settings.NetEditCustomName = cp.Name
+		a.settings.NetEditCustomURL = cp.URL
+		a.settings.NetEditCustomUser = cp.Username
+		a.settings.NetEditAllowImg = cp.AllowRemoteImages
 	}
+	a.mu.Unlock()
 }
 
 func (a *PrototypeApp) saveAccountNetworkEdit(accountID string) {
 	if a.db == nil || a.useSampleFallback {
 		return
 	}
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[accountID] {
+		a.settings.NetEditError = "账户正在移除中，请稍候"
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
 	mode := netx.NetworkMode(a.settings.NetEditMode)
 	var customProxy *store.ProxyRecord
 	if mode == netx.ModeCustom {
@@ -789,6 +1455,12 @@ func (a *PrototypeApp) saveAccountNetworkEdit(accountID string) {
 func (a *PrototypeApp) cancelAndRestartGlobalProxyAccounts() {
 	a.mu.Lock()
 	a.cancelRemoteImageFetchLocked()
+	deleting := make(map[string]bool, len(a.deletingAccounts))
+	for id, active := range a.deletingAccounts {
+		if active {
+			deleting[id] = true
+		}
+	}
 	a.mu.Unlock()
 	if a.db == nil || a.useSampleFallback {
 		return
@@ -804,40 +1476,254 @@ func (a *PrototypeApp) cancelAndRestartGlobalProxyAccounts() {
 		if a.syncEngine != nil {
 			a.syncEngine.CancelAccount(r.ID)
 		}
-		if a.scheduler != nil && r.Enabled {
+		if a.scheduler != nil && r.Enabled && !deleting[r.ID] {
 			accID := r.ID
 			go a.scheduler.RestartAccount(accID)
 		}
 	}
 }
 
-func (a *PrototypeApp) deleteAccount(id string) {
-	a.mu.Lock()
-	a.cancelDwellLocked()
-	a.cancelAddTestLocked()
-	a.cancelRemoteImageFetchLocked()
-	a.mu.Unlock()
+func (a *PrototypeApp) waitAccountDeletes() {
+	a.accountDeleteWG.Wait()
+}
 
-	if a.syncEngine != nil && !a.useSampleFallback {
-		a.syncEngine.CancelAccount(id)
-	}
-	if a.scheduler != nil && !a.useSampleFallback {
-		a.scheduler.StopAccount(id)
-	}
-	if a.oauthMgr != nil {
-		a.oauthMgr.ClearMemoryToken(id)
-	}
-	var delErr error
-	if a.db != nil && !a.useSampleFallback {
-		delErr = a.db.DeleteAccount(id, a.secrets)
-	}
-	a.ReloadAccountsFromDB()
-	if delErr != nil {
-		a.startBackgroundScheduler()
-		a.setToast("移除账户失败：" + delErr.Error())
+// deleteAccount 异步停止目标账户同步并执行删除事务，避免阻塞主线程；
+// 移除期间统一屏蔽调度与手动联网入口；失败时解除限制并按原启用状态恢复同步、保留草稿；
+// 成功时立即在主线程锁内从内存移除该账户并维护选择、阅读视图、托盘与菜单，同时仍按原规则重载。
+func (a *PrototypeApp) deleteAccount(id string) {
+	if id == "" {
 		return
 	}
-	a.setToast("已移除账户并清理专属凭据")
+	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[id] {
+		a.mu.Unlock()
+		return
+	}
+	if a.deletingAccounts == nil {
+		a.deletingAccounts = make(map[string]bool)
+	}
+	a.deletingAccounts[id] = true
+	delete(a.deleteInterruptedBody, id)
+	if a.settings.ConfirmDeleteID == id {
+		a.clearSettingsConfirmDeleteLocked()
+	}
+	delete(a.settings.DeleteErrors, id)
+	if a.folderDropPreview != nil && a.folderDropPreview.AccountID == id {
+		a.folderDropPreview = nil
+	}
+	if a.accountDropPreview != nil && (a.accountDropPreview.SourceAccountID == id || a.accountDropPreview.AnchorAccountID == id) {
+		a.accountDropPreview = nil
+	}
+	keyPrefix := id + "\x00"
+	if strings.HasPrefix(a.olderLoadingKey, keyPrefix) {
+		// 立即释放当前账户的分页占位并递增代次，避免移除期间阻塞其他账户分页或被旧回调误清。
+		a.olderLoadingKey = ""
+		a.olderLoadingGen++
+	}
+	wasEnabled := false
+	for _, acc := range a.state.Accounts {
+		if acc != nil && acc.ID == id {
+			wasEnabled = acc.Enabled
+			break
+		}
+	}
+	if a.state.SelectedAccountID == id {
+		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
+		// 若正在下载该账户的未缓存正文，立即递增代次作废旧回调防止写入错误文本，并登记待恢复身份。
+		if cur := a.state.SelectedEmail(); cur != nil && cur.Key.AccountID == id && !cur.BodyCached && a.state.BodyLoading {
+			a.state.BodyLoading = false
+			a.state.BodyHTMLMode = false
+			a.state.BodyPlainText = ""
+			a.state.BodyLoadGen++
+			a.recordDeleteInterruptedBodyLocked(id, cur.Key, a.state.BodyLoadGen, wasEnabled)
+		}
+	}
+	useSample := a.useSampleFallback
+	db := a.db
+	secrets := a.secrets
+	syncEngine := a.syncEngine
+	scheduler := a.scheduler
+	oauthMgr := a.oauthMgr
+	a.accountDeleteWG.Add(1)
+	a.mu.Unlock()
+
+	// 手动同步和调度器共用引擎的移除标记，主线程无需等待持锁查库的调度器。
+	if syncEngine != nil && !useSample {
+		syncEngine.MarkAccountBlocked(id)
+	}
+
+	a.invalidate()
+
+	go func() {
+		defer a.accountDeleteWG.Done()
+
+		if scheduler != nil && !useSample {
+			scheduler.StopAccount(id)
+		} else if syncEngine != nil && !useSample {
+			syncEngine.CancelAccount(id)
+		}
+
+		var delErr error
+		if db != nil && !useSample {
+			delErr = db.DeleteAccount(id, secrets)
+		}
+
+		if delErr == nil && oauthMgr != nil {
+			oauthMgr.ClearMemoryToken(id)
+		}
+		if syncEngine != nil && !useSample {
+			syncEngine.UnblockAccount(id)
+		}
+
+		var reconcileErr error
+		if delErr != nil && wasEnabled && scheduler != nil && !useSample {
+			a.mu.Lock()
+			quitting := a.quitting
+			a.mu.Unlock()
+			if !quitting {
+				reconcileErr = scheduler.Reconcile()
+			}
+		}
+
+		finishOnMain := func() {
+			a.mu.Lock()
+			delete(a.deletingAccounts, id)
+			interrupted, hasInterrupted := a.deleteInterruptedBody[id]
+			delete(a.deleteInterruptedBody, id)
+			quitting := a.quitting
+			if delErr != nil {
+				errMsg := "移除账户失败：" + delErr.Error()
+				if reconcileErr != nil {
+					errMsg += "（同步恢复失败：" + reconcileErr.Error() + "）"
+				}
+				// 保留该账户未保存草稿与展开状态，并按账户隔离保存失败提示避免互相覆盖。
+				if a.settings.DeleteErrors == nil {
+					a.settings.DeleteErrors = make(map[string]string)
+				}
+				a.settings.DeleteErrors[id] = errMsg
+				// 仅当仍选中同一封因移除中断或跳过的未缓存邮件且加载代次未变时恢复加载，不误重试普通失败。
+				selected := a.state.SelectedEmail()
+				reloadBody := wasEnabled && hasInterrupted &&
+					selected != nil && selected.Key == interrupted.key &&
+					!selected.BodyCached &&
+					a.state.CanCommitBody(interrupted.gen, interrupted.key)
+				a.mu.Unlock()
+				if !quitting {
+					if reloadBody {
+						a.selectEmail(selected)
+					}
+					a.setToast(errMsg)
+				}
+				return
+			}
+			if a.settings.ConfirmDeleteID == id {
+				a.clearSettingsConfirmDeleteLocked()
+			}
+			delete(a.settings.DeleteErrors, id)
+			if a.settings.RenameAccountID == id {
+				a.clearSettingsRenameLocked()
+			}
+			if a.settings.NetEditAccountID == id {
+				a.clearSettingsNetEditLocked()
+			}
+			if a.settings.ExpandedAccountID == id {
+				a.settings.ExpandedAccountID = ""
+			}
+			if a.sidebarEdit.kind == sidebarEditRenameAccount && a.sidebarEdit.targetID == id {
+				a.sidebarEdit = sidebarEditState{}
+			}
+			if a.pendingSelectAccountID == id {
+				a.pendingSelectAccountID = ""
+			}
+			if a.folderDropPreview != nil && a.folderDropPreview.AccountID == id {
+				a.folderDropPreview = nil
+			}
+			if a.accountDropPreview != nil && (a.accountDropPreview.SourceAccountID == id || a.accountDropPreview.AnchorAccountID == id) {
+				a.accountDropPreview = nil
+			}
+			keyPrefix := id + "\x00"
+			for k := range a.state.ExpandedFolders {
+				if strings.HasPrefix(k, keyPrefix) {
+					delete(a.state.ExpandedFolders, k)
+				}
+			}
+			if strings.HasPrefix(a.olderLoadingKey, keyPrefix) {
+				a.olderLoadingKey = ""
+				a.olderLoadingGen++
+			}
+			if strings.HasPrefix(a.olderErrorKey, keyPrefix) {
+				a.olderErrorKey = ""
+				a.olderErrorMsg = ""
+			}
+			if strings.HasPrefix(a.searchCacheKey, keyPrefix) {
+				a.searchCacheKey = ""
+				a.searchCacheData = nil
+			}
+
+			// 无论分组写入是否在途或后续重载是否失败，均在主线程锁内立即从内存移除对应账户，
+			// 保持其他账户分组、顺序与草稿不变，并递增 accountGroupGen 使删前旧快照失效。
+			filtered := make([]*sample.Account, 0, len(a.state.Accounts))
+			for _, acc := range a.state.Accounts {
+				if acc != nil && acc.ID != id {
+					filtered = append(filtered, acc)
+				}
+			}
+			a.state.Accounts = filtered
+			a.accountGroupGen++
+
+			needClearReader := false
+			if a.state.SelectedAccountID == id || (a.state.SelectedAccountID != "" && a.state.CurrentAccount() == nil) {
+				if len(a.state.Accounts) > 0 {
+					a.state.SelectedAccountID = a.state.Accounts[0].ID
+					if f := a.state.Accounts[0].FirstSelectableFolder(); f != nil {
+						a.state.SelectedFolder = f.Name
+					} else {
+						a.state.SelectedFolder = "INBOX"
+					}
+				} else {
+					a.state.SelectedAccountID = ""
+					a.state.SelectedFolder = ""
+				}
+				a.state.clearSelectionAndPending()
+				a.resetListScrollLocked()
+				a.cancelDwellLocked()
+				a.cancelRemoteImageFetchLocked()
+				a.listDataGen++
+				needClearReader = true
+			}
+			dark := a.darkMode
+			a.mu.Unlock()
+
+			if quitting {
+				return
+			}
+			if needClearReader {
+				a.clearReader(dark)
+			}
+			a.refreshTray()
+			a.scheduleAppMenuRefresh()
+			a.invalidate()
+			if db != nil && !useSample {
+				a.ReloadAccountsFromDB()
+			}
+			a.setToast("已移除账户并清理专属凭据")
+		}
+
+		if a.postMainAsync(finishOnMain) {
+			return
+		}
+		// 退出态绝不与主线程互等，仅释放标记即可；无窗口（如单测）直接在当前协程收尾。
+		a.mu.Lock()
+		if a.quitting {
+			delete(a.deletingAccounts, id)
+			delete(a.deleteInterruptedBody, id)
+			a.mu.Unlock()
+			return
+		}
+		a.mu.Unlock()
+		finishOnMain()
+	}()
 }
 
 func (a *PrototypeApp) refreshCacheSummary() {
@@ -884,7 +1770,7 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 					curID = pr.id
 				}
 			}
-			if picked, ok := segmentedControl(c, "cache-limit", opts, curID, p); ok && a.db != nil {
+			if picked, ok := segmentedControl(c, "cache-limit", opts, curID, false, p); ok && a.db != nil {
 				for _, pr := range presets {
 					if pr.id == picked {
 						evicted, err := a.db.SetCacheLimitBytes(pr.bytes)

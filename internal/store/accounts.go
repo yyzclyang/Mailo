@@ -33,6 +33,7 @@ type ProxyRecord struct {
 // 账户记录不包含登录凭据。
 type AccountRecord struct {
 	ID              string
+	GroupID         string
 	Provider        string
 	UsesOAuth       bool
 	Email           string
@@ -303,8 +304,12 @@ func (d *DB) EffectivePolicy(ctx context.Context, acc AccountRecord, secrets mac
 
 // ListAccounts returns all saved accounts ordered by sort_order, created_at.
 func (d *DB) ListAccounts() ([]AccountRecord, error) {
-	rows, err := d.sql.Query(`
-		SELECT id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
+	return listAccounts(d.sql)
+}
+
+func listAccounts(q accountQuerier) ([]AccountRecord, error) {
+	rows, err := q.Query(`
+		SELECT id, COALESCE(group_id, ''), provider, uses_oauth, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
 		       created_at, updated_at
 		FROM accounts
@@ -322,7 +327,7 @@ func (d *DB) ListAccounts() ([]AccountRecord, error) {
 		var mode string
 		var created, updated int64
 		if err := rows.Scan(
-			&a.ID, &a.Provider, &a.UsesOAuth, &a.Email, &a.NormalizedEmail, &a.DisplayName,
+			&a.ID, &a.GroupID, &a.Provider, &a.UsesOAuth, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 			&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
 			&created, &updated,
 		); err != nil {
@@ -348,18 +353,23 @@ type accountReader interface {
 	QueryRow(string, ...any) *sql.Row
 }
 
+type accountQuerier interface {
+	accountReader
+	Query(string, ...any) (*sql.Rows, error)
+}
+
 func getAccount(q accountReader, accountID string) (*AccountRecord, error) {
 	var a AccountRecord
 	var enabled, notify int
 	var mode string
 	var created, updated int64
 	err := q.QueryRow(`
-		SELECT id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
+		SELECT id, COALESCE(group_id, ''), provider, uses_oauth, email, normalized_email, display_name, sort_order,
 		       enabled, notify_badge, network_mode, COALESCE(custom_proxy_id, ''),
 		       created_at, updated_at
 		FROM accounts WHERE id = ?
 	`, accountID).Scan(
-		&a.ID, &a.Provider, &a.UsesOAuth, &a.Email, &a.NormalizedEmail, &a.DisplayName,
+		&a.ID, &a.GroupID, &a.Provider, &a.UsesOAuth, &a.Email, &a.NormalizedEmail, &a.DisplayName,
 		&a.SortOrder, &enabled, &notify, &mode, &a.CustomProxyID,
 		&created, &updated,
 	)
@@ -403,6 +413,7 @@ func (d *DB) AddAccount(acc AccountRecord, secret string, secrets macos.SecretSt
 
 // 账户、登录凭据和可选的专属代理必须同时落盘。
 func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret string, proxy *netx.ProxyConfig, secrets macos.SecretStore) (AccountRecord, string, error) {
+	acc.GroupID = strings.TrimSpace(acc.GroupID)
 	acc.Provider = strings.ToLower(strings.TrimSpace(acc.Provider))
 	acc.UsesOAuth = acc.Provider == "outlook" || (acc.Provider == "gmail" && acc.UsesOAuth)
 	acc.Email = strings.TrimSpace(acc.Email)
@@ -444,24 +455,53 @@ func (d *DB) AddAccountWithProxy(ctx context.Context, acc AccountRecord, secret 
 			duplicate = id
 			return ErrDuplicateAccount
 		}
+		if acc.GroupID != "" {
+			var exists bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM account_groups WHERE id = ?)`, acc.GroupID).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return ErrGroupNotFound
+			}
+		}
+		groups, err := listAccountGroups(tx)
+		if err != nil {
+			return err
+		}
+		existingAccounts, err := listAccounts(tx)
+		if err != nil {
+			return err
+		}
 		if proxy != nil {
 			if _, err := p.apply(tx); err != nil {
 				return err
 			}
 		}
-		if err := tx.QueryRow(`SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts`).Scan(&acc.SortOrder); err != nil {
-			return err
-		}
 		acc.CreatedAt = time.Now()
 		acc.UpdatedAt = acc.CreatedAt
+		acc.SortOrder = len(existingAccounts)
 		_, err = tx.Exec(`INSERT INTO accounts (
-			id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
+			id, group_id, provider, uses_oauth, email, normalized_email, display_name, sort_order,
 			enabled, notify_badge, network_mode, custom_proxy_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
-			acc.ID, acc.Provider, acc.UsesOAuth, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
+		) VALUES (?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
+			acc.ID, acc.GroupID, acc.Provider, acc.UsesOAuth, acc.Email, acc.NormalizedEmail, acc.DisplayName, acc.SortOrder,
 			acc.Enabled, acc.NotifyBadge, string(acc.NetworkMode), acc.CustomProxyID, acc.CreatedAt.Unix(), acc.UpdatedAt.Unix())
-		if err != nil || write == nil {
+		if err != nil {
 			return err
+		}
+		// 将新账户追加到目标分组（或未分组）末尾，并顺延后续邮箱的总序号。
+		ordered := canonicalAccountOrder(groups, append(existingAccounts, acc))
+		if err := persistAccountOrderTx(tx.Tx, ordered, acc.UpdatedAt.Unix()); err != nil {
+			return err
+		}
+		for i, item := range ordered {
+			if item.ID == acc.ID {
+				acc.SortOrder = i
+				break
+			}
+		}
+		if write == nil {
+			return nil
 		}
 		return write(tx)
 	})

@@ -25,6 +25,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		a.resetAddCredentialsLocked()
 		a.settings.AddOpen = false
 		a.settings.AddStep = "email"
+		a.settings.AddGroupID = ""
 		a.settings.AddShowProviders = false
 		a.settings.AddHelpOpen = false
 		a.settings.ReauthID = ""
@@ -214,6 +215,93 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 									a.settings.AddSuccess = ""
 								}
 							})
+
+							a.mu.Lock()
+							addGroups := make([]AccountGroup, 0, len(a.state.Groups))
+							for _, g := range a.state.Groups {
+								if g != nil {
+									addGroups = append(addGroups, *g)
+								}
+							}
+							a.mu.Unlock()
+
+							if len(addGroups) > 0 {
+								ui.Column(c).Gap(5).Children(func() {
+									ui.Text(c, "所属分组").FontSize(12).Bold().TextColor(p.Text)
+									selectedLabel := "未分组"
+									if a.settings.AddGroupID != "" {
+										foundGroup := false
+										for _, g := range addGroups {
+											if g.ID == a.settings.AddGroupID {
+												selectedLabel = g.Name
+												foundGroup = true
+												break
+											}
+										}
+										if !foundGroup {
+											selectedLabel = "所选分组已删除"
+										}
+									}
+									sel := ui.SelectBase(c.Key("add-group-select"), &a.settings.AddGroupID)
+									trig := sel.Trigger.
+										Height(32).
+										Padding(0, 10).
+										Radius(8).
+										Background(p.Surface).
+										Border(1, p.CardBorder).
+										AlignItems(ui.Center).
+										Justify(ui.SpaceBetween).
+										Cursor(ui.CursorPointer)
+									if trig.Hovered() {
+										trig.Background(p.SurfaceStrong)
+									}
+									if trig.Changed() {
+										a.settings.AddError = ""
+									}
+									trig.Children(func() {
+										ui.Text(c, selectedLabel).FontSize(12.5).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
+										ui.Icon(c, svgChevronDown).FontSize(11).TextColor(p.TextMuted).Shrink(0)
+									})
+									sel.Popup(func(panel ui.Element) {
+										panel.Margin(4, 0, 0, 0).
+											Padding(4).
+											Radius(9).
+											Background(p.Content).
+											Border(1, p.CardBorder).
+											Shadow(0, 6, 20, 0, ui.RGBA(0, 0, 0, 0.18))
+										ui.Scroll(c.Key("add-group-popup-scroll")).MaxHeight(200).Children(func() {
+											ui.Column(c).Gap(1).Children(func() {
+												renderOpt := func(id, label string) {
+													item := sel.Item(id).
+														Padding(6, 10).
+														Radius(6).
+														AlignItems(ui.Center).
+														Justify(ui.SpaceBetween).
+														Cursor(ui.CursorPointer)
+													fg := p.Text
+													switch {
+													case item.Highlighted():
+														item.Background(p.Accent)
+														fg = ui.RGB(255, 255, 255)
+													case id == a.settings.AddGroupID:
+														item.Background(p.Surface)
+													}
+													item.Children(func() {
+														t := ui.Text(c, label).FontSize(12.5).TextColor(fg).SingleLine().MinWidth(0).Grow(1)
+														if id == a.settings.AddGroupID && !item.Highlighted() {
+															t.Bold()
+														}
+													})
+												}
+												for _, g := range addGroups {
+													renderOpt(g.ID, g.Name)
+												}
+												renderOpt("", "未分组")
+											})
+										})
+									})
+								})
+							}
 						}
 
 						if spec.ID == "gmail" && mail.GoogleOAuthAvailable() {
@@ -224,7 +312,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							if picked, ok := segmentedControl(c, "gmail-login", []segOption{
 								{"oauth", "使用 Google 账号登录"},
 								{"password", "应用专用密码"},
-							}, method, p); ok {
+							}, method, false, p); ok {
 								a.settings.AddGmailPassword = picked == "password"
 								a.settings.AddPassword, a.settings.AddError = "", ""
 							}
@@ -256,7 +344,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 								{string(netx.ModeGlobal), "全局代理"},
 								{string(netx.ModeCustom), "自定义代理"},
 								{string(netx.ModeSystem), "跟随系统"},
-							}, a.settings.AddMode, p); ok {
+							}, a.settings.AddMode, false, p); ok {
 								a.settings.AddMode = picked
 							}
 						})
@@ -512,6 +600,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		a.cancelAddTestLocked()
 		a.resetAddCredentialsLocked()
 		a.settings.AddStep = "email"
+		a.settings.AddGroupID = ""
 		a.settings.AddShowProviders = false
 		a.settings.AddHelpOpen = false
 		a.settings.ReauthID = ""
@@ -601,6 +690,15 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		return
 	}
 	reauth, previousOAuth := form.ReauthID, form.ReauthOAuth
+	if reauth != "" {
+		a.mu.Lock()
+		deleting := a.deletingAccounts[reauth]
+		a.mu.Unlock()
+		if deleting {
+			form.AddError = "账户正在移除中，请稍候"
+			return
+		}
+	}
 	if id, dup, err := a.db.FindDuplicateAccount(spec.ID, email); err != nil {
 		form.AddError = "检查已有账户失败：" + err.Error()
 		return
@@ -618,10 +716,14 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		return
 	}
 	mode := netx.NetworkMode(form.AddMode)
+	selectedGroupID := ""
+	if reauth == "" {
+		selectedGroupID = strings.TrimSpace(form.AddGroupID)
+	}
 	a.db.RetryCredentialUnlock()
 	name, raw := strings.TrimSpace(form.AddCustomName), strings.TrimSpace(form.AddCustomURL)
 	user, pass := strings.TrimSpace(form.AddCustomUser), form.AddCustomPass
-	rec := store.AccountRecord{Provider: spec.ID, UsesOAuth: oauth, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
+	rec := store.AccountRecord{GroupID: selectedGroupID, Provider: spec.ID, UsesOAuth: oauth, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
 	parent := context.Background()
 	if reauth != "" {
 		parent = a.accountContext(reauth)
@@ -734,6 +836,20 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 	form.AddCancel = nil
 	form.AddTesting = false
 	if saveErr != nil {
+		if errors.Is(saveErr, store.ErrGroupNotFound) {
+			form.AddGroupID = ""
+			a.ReloadAccountsFromDB()
+			a.mu.Lock()
+			remainingGroups := len(a.state.Groups)
+			a.mu.Unlock()
+			if remainingGroups > 0 {
+				form.AddError = "所选分组已被删除，请重新选择所属分组"
+			} else {
+				form.AddError = "所选分组已被删除，当前已无分组；再次确认后该邮箱将添加到「未分组」"
+			}
+			a.invalidate()
+			return
+		}
 		form.AddError = saveErr.Error()
 		if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
 			form.AddError = "该邮箱账户已存在，已定位到现有账户"
@@ -746,6 +862,7 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 	}
 	form.AddOpen = false
 	form.AddEmail, form.AddPassword = "", ""
+	form.AddGroupID = ""
 	form.AddCustomName, form.AddCustomURL, form.AddCustomUser, form.AddCustomPass = "", "", "", ""
 	form.AddGmailPassword = false
 	form.ReauthOAuth = false
@@ -761,12 +878,15 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 	} else {
 		a.mu.Lock()
 		a.useSampleFallback = false
+		a.pendingSelectAccountID = acc.ID
 		a.mu.Unlock()
 	}
 	a.ReloadAccountsFromDB()
 	if !editing {
 		a.mu.Lock()
-		a.state.SelectAccount(acc.ID)
+		if a.state.SelectAccount(acc.ID) {
+			a.pendingSelectAccountID = ""
+		}
 		a.mu.Unlock()
 	}
 	if a.scheduler != nil {

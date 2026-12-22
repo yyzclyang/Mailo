@@ -358,6 +358,10 @@ type folderOrderSaveJob struct {
 // email selection or dwell read timers, then enqueues serialized SQLite persistence.
 func (a *PrototypeApp) reorderFolder(accountID, srcName, targetName string, insertAfter bool) bool {
 	a.mu.Lock()
+	if a.quitting || a.deletingAccounts[accountID] {
+		a.mu.Unlock()
+		return false
+	}
 	parentKey, siblingOrder, moved := a.state.ReorderFolder(accountID, srcName, targetName, insertAfter)
 	if !moved {
 		a.mu.Unlock()

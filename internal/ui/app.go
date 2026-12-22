@@ -43,6 +43,37 @@ type pendingReaderAction struct {
 	dwellAccount  *store.AccountRecord
 }
 
+type sidebarEditKind int
+
+const (
+	sidebarEditNone sidebarEditKind = iota
+	sidebarEditCreateGroup
+	sidebarEditRenameGroup
+	sidebarEditRenameAccount
+)
+
+type sidebarEditState struct {
+	kind      sidebarEditKind
+	targetID  string
+	draft     string
+	origName  string
+	errMsg    string
+	needFocus bool
+}
+
+// interruptedBodyLoad 记录因移除账户被中断或跳过的未缓存正文加载，
+// 仅当移除失败且同一封邮件及同一加载代次仍处于选中状态时恢复加载。
+type interruptedBodyLoad struct {
+	key sample.MessageKey
+	gen uint64
+}
+
+// seenSaveJob 表示一条已被界面接受、待按序持久化到本地 SQLite 的已读更改。
+type seenSaveJob struct {
+	id         store.MessageIdentity
+	targetSeen bool
+}
+
 // PrototypeApp manages the Mailo native window, menu bar tray, application menu,
 // isolated WebView reader, settings, sync engine, and layout persistence.
 type PrototypeApp struct {
@@ -74,6 +105,7 @@ type PrototypeApp struct {
 
 	// Bottom infinite-scroll pagination status (keyed by accountID + "\x00" + folderName).
 	olderLoadingKey     string
+	olderLoadingGen     uint64
 	olderErrorKey       string
 	olderErrorMsg       string
 	olderWaitScrollGrow bool
@@ -94,11 +126,34 @@ type PrototypeApp struct {
 	plainScroll            ui.ScrollState
 	searchHandle           ui.Handle
 	addEmailHandle         ui.Handle
+	sidebarEditHandle      ui.Handle
+	sidebarEdit            sidebarEditState
 
-	// 侧栏文件夹拖拽状态与顺序落库代次控制（防旧快照覆盖、退出死锁与并发乱序落库）。
-	folderDragCanceled      bool
-	folderDropPreview       *FolderDropSpec
-	folderOrderGen          map[string]uint64
+	// 侧栏文件夹、邮箱与分组拖拽状态及顺序落库代次控制（防旧快照覆盖、退出死锁与并发乱序落库）。
+	folderDragCanceled          bool
+	wasDraggingGroupedAcc       bool
+	folderDropPreview           *FolderDropSpec
+	accountDropPreview          *AccountDropSpec
+	groupDropPreview            *GroupDropSpec
+	accountGroupGen             uint64
+	accountGroupInFlight        int
+	accountGroupReloadNeeded    bool
+	accountGroupReloadScheduled bool
+	accountGroupMenuDirty       bool
+	menuRefreshPending          bool
+	pendingSelectAccountID      string
+	accountGroupMu              sync.Mutex
+	accountGroupQueue           []accountGroupSaveJob
+	accountGroupSaving          bool
+	accountGroupStopped         bool
+	accountGroupIdle            chan struct{}
+	deletingAccounts            map[string]bool
+	deleteInterruptedBody       map[string]interruptedBodyLoad
+	accountDeleteWG             sync.WaitGroup
+	seenSaveQueue               []seenSaveJob
+	seenSaveRunning             bool
+	seenSaveIdle                chan struct{}
+	folderOrderGen           map[string]uint64
 	folderOrderPersistedGen map[string]uint64
 	folderOrderInFlight     map[string]int
 	folderReloadPending     map[string]bool
@@ -162,6 +217,7 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 		listWidth:               float32(prefs.ListWidth),
 		listSelected:            -1,
 		windowActive:            true,
+		deletingAccounts:        make(map[string]bool),
 		folderOrderGen:          make(map[string]uint64),
 		folderOrderPersistedGen: make(map[string]uint64),
 		folderOrderInFlight:     make(map[string]int),
@@ -175,15 +231,20 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 	if db != nil {
 		// Production mode (Milestone 5): remove sample accounts; empty DB shows clean onboarding state.
 		app.useSampleFallback = false
+		app.state.Groups = nil
 		app.state.Accounts = nil
 		app.state.SelectedAccountID = ""
 		app.state.SelectedFolder = ""
 		app.initSyncComponents()
-		if recs, err := db.ListAccounts(); err == nil && len(recs) > 0 {
-			app.ReloadAccountsFromDB()
-			for _, rec := range recs {
-				app.loadCachedAccountView(rec.ID)
-			}
+		app.ReloadAccountsFromDB()
+		app.mu.Lock()
+		accountIDs := make([]string, 0, len(app.state.Accounts))
+		for _, acc := range app.state.Accounts {
+			accountIDs = append(accountIDs, acc.ID)
+		}
+		app.mu.Unlock()
+		for _, id := range accountIDs {
+			app.loadCachedAccountView(id)
 		}
 		app.loadNetworkFormFromDB()
 	} else {
@@ -227,8 +288,13 @@ func (a *PrototypeApp) Setup() error {
 		}
 		if a.scheduler != nil {
 			a.scheduler.Stop()
+		}
+		a.waitAccountDeletes()
+		a.waitSeenSaves()
+		if a.scheduler != nil {
 			a.scheduler.FlushBeforeQuit(2 * time.Second)
 		}
+		a.waitAccountGroupSaves()
 		a.waitFolderOrderSaves()
 		a.savePrefs()
 	})
@@ -352,9 +418,23 @@ func (a *PrototypeApp) HideToMenuBar() {
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 }
 
+type appMenuAccountSnap struct {
+	ID    string
+	Label string
+}
+
 func (a *PrototypeApp) buildAppMenuItems() []*mygo.MenuItem {
 	a.mu.Lock()
-	accounts := append([]*sample.Account(nil), a.state.Accounts...)
+	accounts := make([]appMenuAccountSnap, 0, len(a.state.Accounts))
+	for _, acc := range a.state.Accounts {
+		if acc == nil {
+			continue
+		}
+		accounts = append(accounts, appMenuAccountSnap{
+			ID:    acc.ID,
+			Label: acc.Label(),
+		})
+	}
 	a.mu.Unlock()
 
 	mailSubmenu := []*mygo.MenuItem{
@@ -384,17 +464,17 @@ func (a *PrototypeApp) buildAppMenuItems() []*mygo.MenuItem {
 	if len(accounts) > 0 {
 		mailSubmenu = append(mailSubmenu, mygo.Separator())
 		for i, acc := range accounts {
-			idx := i
+			accID := acc.ID
 			accel := ""
-			if idx < 9 {
-				accel = fmt.Sprintf("CmdOrCtrl+%d", idx+1)
+			if i < 9 {
+				accel = fmt.Sprintf("CmdOrCtrl+%d", i+1)
 			}
 			mailSubmenu = append(mailSubmenu, &mygo.MenuItem{
-				Label:       fmt.Sprintf("切换到 %s", acc.Label()),
+				Label:       fmt.Sprintf("切换到 %s", acc.Label),
 				Accelerator: accel,
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					a.ShowMainWindow()
-					a.switchAccountByIndex(idx)
+					a.switchAccountByID(accID)
 				},
 			})
 		}
@@ -473,14 +553,73 @@ func (a *PrototypeApp) buildAppMenuItems() []*mygo.MenuItem {
 	}
 }
 
+// postMainAsync 通过窗口 Update 将回调异步投递到主线程；退出态或无窗口时返回 false。
+func (a *PrototypeApp) postMainAsync(fn func()) bool {
+	a.mu.Lock()
+	if a.quitting {
+		a.mu.Unlock()
+		return false
+	}
+	w := a.win
+	if w == nil {
+		w = a.settingsWin
+	}
+	a.mu.Unlock()
+	if w == nil {
+		return false
+	}
+	w.Update(func() {
+		a.mu.Lock()
+		quitting := a.quitting
+		a.mu.Unlock()
+		if quitting {
+			return
+		}
+		fn()
+	})
+	return true
+}
+
 func (a *PrototypeApp) installAppMenu() {
 	a.mu.Lock()
-	ready := a.menuInstalled
+	ready := a.menuInstalled && !a.quitting
 	a.mu.Unlock()
 	if !ready {
 		return
 	}
 	mygo.App.SetMenu(mygo.NewMenu(a.buildAppMenuItems()))
+}
+
+// scheduleAppMenuRefresh 通过主线程异步投递合并重建「邮件」应用菜单，避免后台读账户状态与退出互等。
+func (a *PrototypeApp) scheduleAppMenuRefresh() {
+	a.mu.Lock()
+	if a.quitting || !a.menuInstalled || a.menuRefreshPending {
+		a.mu.Unlock()
+		return
+	}
+	a.menuRefreshPending = true
+	a.mu.Unlock()
+
+	if a.postMainAsync(func() {
+		a.mu.Lock()
+		a.menuRefreshPending = false
+		ready := a.menuInstalled && !a.quitting
+		a.mu.Unlock()
+		if !ready {
+			return
+		}
+		a.installAppMenu()
+	}) {
+		return
+	}
+
+	a.mu.Lock()
+	a.menuRefreshPending = false
+	ready := a.menuInstalled && !a.quitting
+	a.mu.Unlock()
+	if ready {
+		a.installAppMenu()
+	}
 }
 
 func (a *PrototypeApp) setupTray() {
@@ -502,10 +641,18 @@ func (a *PrototypeApp) setupTray() {
 }
 
 type trayAccountSnap struct {
-	ID          string
-	Label       string
-	Enabled     bool
-	InboxUnread int
+	ID               string
+	GroupID          string
+	Label            string
+	Enabled          bool
+	InboxUnread      int
+	InboxUnreadKnown bool
+}
+
+type trayGroupSnap struct {
+	ID       string
+	Name     string
+	Accounts []trayAccountSnap
 }
 
 // refreshTray schedules a non-blocking menu bar update so background workers and
@@ -536,21 +683,42 @@ func (a *PrototypeApp) applyTrayRefresh() {
 		return
 	}
 	total := a.state.MenuBarUnreadTotal()
-	accSnaps := make([]trayAccountSnap, 0, len(a.state.Accounts))
+	groupIndex := make(map[string]int, len(a.state.Groups))
+	groupSnaps := make([]trayGroupSnap, 0, len(a.state.Groups))
+	for _, g := range a.state.Groups {
+		if g == nil {
+			continue
+		}
+		groupIndex[g.ID] = len(groupSnaps)
+		groupSnaps = append(groupSnaps, trayGroupSnap{
+			ID:   g.ID,
+			Name: g.Name,
+		})
+	}
+	var ungrouped []trayAccountSnap
 	for _, acc := range a.state.Accounts {
 		if acc == nil {
 			continue
 		}
 		unread := 0
+		unreadKnown := false
 		if inbox := acc.Inbox(); inbox != nil {
 			unread = inbox.UnreadCount
+			unreadKnown = inbox.UnreadKnown
 		}
-		accSnaps = append(accSnaps, trayAccountSnap{
-			ID:          acc.ID,
-			Label:       acc.Label(),
-			Enabled:     acc.Enabled,
-			InboxUnread: unread,
-		})
+		snap := trayAccountSnap{
+			ID:               acc.ID,
+			GroupID:          acc.GroupID,
+			Label:            acc.Label(),
+			Enabled:          acc.Enabled,
+			InboxUnread:      unread,
+			InboxUnreadKnown: unreadKnown,
+		}
+		if idx, ok := groupIndex[acc.GroupID]; ok {
+			groupSnaps[idx].Accounts = append(groupSnaps[idx].Accounts, snap)
+		} else {
+			ungrouped = append(ungrouped, snap)
+		}
 	}
 	a.mu.Unlock()
 
@@ -567,15 +735,14 @@ func (a *PrototypeApp) applyTrayRefresh() {
 				a.ShowMainWindow()
 			},
 		},
-		mygo.Separator(),
 	}
 
-	for _, acc := range accSnaps {
+	appendAccountItem := func(acc trayAccountSnap) {
 		accID := acc.ID
 		label := acc.Label
 		if !acc.Enabled {
 			label = fmt.Sprintf("%s（已暂停）", label)
-		} else if acc.InboxUnread > 0 {
+		} else if acc.InboxUnreadKnown && acc.InboxUnread > 0 {
 			label = fmt.Sprintf("%s  (%d)", label, acc.InboxUnread)
 		}
 		items = append(items, &mygo.MenuItem{
@@ -596,6 +763,37 @@ func (a *PrototypeApp) applyTrayRefresh() {
 				a.ShowMainWindow()
 			},
 		})
+	}
+
+	// 跳过空分组；可见分组用不可点击标题展示，组与组之间以及可见分组与未分组之间加一条分隔线。
+	visibleGroups := make([]trayGroupSnap, 0, len(groupSnaps))
+	for _, g := range groupSnaps {
+		if len(g.Accounts) > 0 {
+			visibleGroups = append(visibleGroups, g)
+		}
+	}
+	if len(visibleGroups) > 0 || len(ungrouped) > 0 {
+		items = append(items, mygo.Separator())
+		for gi, vg := range visibleGroups {
+			if gi > 0 {
+				items = append(items, mygo.Separator())
+			}
+			items = append(items, &mygo.MenuItem{
+				Label:    vg.Name,
+				Disabled: true,
+			})
+			for _, acc := range vg.Accounts {
+				appendAccountItem(acc)
+			}
+		}
+		if len(ungrouped) > 0 {
+			if len(visibleGroups) > 0 {
+				items = append(items, mygo.Separator())
+			}
+			for _, acc := range ungrouped {
+				appendAccountItem(acc)
+			}
+		}
 	}
 
 	items = append(items,
@@ -670,6 +868,22 @@ func (a *PrototypeApp) resetListScrollLocked() {
 	a.olderSettledMaxY = 0
 }
 
+func (a *PrototypeApp) switchAccountByID(accountID string) {
+	a.mu.Lock()
+	changed := a.state.SelectAccount(accountID)
+	if changed {
+		a.resetListScrollLocked()
+		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
+	}
+	dark := a.darkMode
+	a.mu.Unlock()
+	if changed {
+		a.clearReader(dark)
+		a.invalidate()
+	}
+}
+
 func (a *PrototypeApp) switchAccountByIndex(idx int) {
 	a.mu.Lock()
 	changed := a.state.SelectAccountByIndex(idx)
@@ -691,7 +905,7 @@ func (a *PrototypeApp) triggerRefreshCurrent() {
 	acc := a.state.CurrentAccount()
 	folder := a.state.CurrentFolder()
 	useSample := a.useSampleFallback
-	if acc == nil || !acc.Enabled {
+	if acc == nil || !acc.Enabled || a.deletingAccounts[acc.ID] {
 		a.mu.Unlock()
 		return
 	}
@@ -712,15 +926,21 @@ func (a *PrototypeApp) triggerRefreshCurrent() {
 
 func (a *PrototypeApp) triggerToggleRead() {
 	a.mu.Lock()
+	acc := a.state.CurrentAccount()
+	if a.quitting || acc == nil || a.deletingAccounts[acc.ID] {
+		a.mu.Unlock()
+		return
+	}
 	m := a.state.SelectedEmail()
 	changed := a.state.ToggleSelectedRead()
-	useSample := a.useSampleFallback
-	var targetSeen bool
-	var key sample.MessageKey
 	if changed && m != nil {
 		a.cancelDwellLocked()
-		targetSeen = !m.Unread
-		key = m.Key
+		a.enqueueAcceptedSeenLocked(store.MessageIdentity{
+			AccountID:   m.Key.AccountID,
+			FolderName:  m.Key.FolderName,
+			UIDValidity: m.Key.UIDValidity,
+			UID:         m.Key.UID,
+		}, !m.Unread)
 	}
 	a.mu.Unlock()
 	if !changed {
@@ -728,29 +948,20 @@ func (a *PrototypeApp) triggerToggleRead() {
 	}
 	a.refreshTray()
 	a.invalidate()
+}
 
-	if !useSample && a.syncEngine != nil && a.db != nil {
-		if recs, err := a.db.ListAccounts(); err == nil {
-			for _, rec := range recs {
-				if rec.ID == key.AccountID {
-					parent := a.accountContext(rec.ID)
-					go func(r store.AccountRecord) {
-						ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-						defer cancel()
-						if err := a.syncEngine.SetSeen(ctx, r, store.MessageIdentity{
-							AccountID:   key.AccountID,
-							FolderName:  key.FolderName,
-							UIDValidity: key.UIDValidity,
-							UID:         key.UID,
-						}, targetSeen); err != nil && ctx.Err() == nil {
-							a.setToast("已读状态将在联网后重试同步：" + err.Error())
-						}
-						a.loadCachedAccountView(r.ID)
-					}(rec)
-					break
-				}
-			}
-		}
+// recordDeleteInterruptedBodyLocked 登记因移除账户被跳过或中断的未缓存正文加载，
+// 仅在未退出且该账户处于移除中、原账户已启用时记录，供移除失败后精确恢复。
+func (a *PrototypeApp) recordDeleteInterruptedBodyLocked(accountID string, key sample.MessageKey, gen uint64, accountEnabled bool) {
+	if a.quitting || !accountEnabled || !a.deletingAccounts[accountID] {
+		return
+	}
+	if a.deleteInterruptedBody == nil {
+		a.deleteInterruptedBody = make(map[string]interruptedBodyLoad)
+	}
+	a.deleteInterruptedBody[accountID] = interruptedBodyLoad{
+		key: key,
+		gen: gen,
 	}
 }
 
@@ -807,6 +1018,8 @@ func (a *PrototypeApp) openSettings() {
 			a.settingsWin = nil
 		}
 		a.state.SettingsOpen = false
+		a.clearSettingsAccountDetailLocked()
+		a.clearSettingsDeleteErrorsLocked()
 		a.cancelAddTestLocked()
 		a.mu.Unlock()
 		a.invalidate()
@@ -835,6 +1048,8 @@ func (a *PrototypeApp) closeSettingsWindow() {
 	sw := a.settingsWin
 	a.settingsWin = nil
 	a.state.SettingsOpen = false
+	a.clearSettingsAccountDetailLocked()
+	a.clearSettingsDeleteErrorsLocked()
 	a.cancelAddTestLocked()
 	a.mu.Unlock()
 	if sw != nil {
@@ -844,6 +1059,10 @@ func (a *PrototypeApp) closeSettingsWindow() {
 }
 
 func (a *PrototypeApp) openAddAccount() {
+	a.openAddAccountWithGroup("")
+}
+
+func (a *PrototypeApp) openAddAccountWithGroup(groupID string) {
 	a.mu.Lock()
 	if a.settings.AddSaving != nil {
 		a.mu.Unlock()
@@ -852,11 +1071,14 @@ func (a *PrototypeApp) openAddAccount() {
 	sw := a.settingsWin
 	a.settingsWin = nil
 	a.state.SettingsOpen = false
+	a.clearSettingsAccountDetailLocked()
+	a.clearSettingsDeleteErrorsLocked()
 	a.cancelAddTestLocked()
 	a.settings.AddOpen = true
 	a.settings.ReauthID = ""
 	a.settings.ReauthOAuth = false
 	a.resetAddCredentialsLocked()
+	a.settings.AddGroupID = groupID
 	a.settings.AddCustomName = ""
 	a.settings.AddCustomURL = ""
 	a.settings.AddStep = "email"
@@ -943,6 +1165,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 	a.cancelRemoteImageFetchLocked()
 	gen := a.state.BeginSelectEmail(m)
 	acc := a.state.CurrentAccount()
+	deleting := acc != nil && a.deletingAccounts[acc.ID]
 	dark := a.darkMode
 	useSample := a.useSampleFallback
 	a.mu.Unlock()
@@ -954,13 +1177,17 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		return
 	}
 
-	// Paused account with uncached body -> show explicit prompt immediately.
-	if acc != nil && !acc.Enabled && !m.BodyCached {
+	// 暂停或移除期间只显示已缓存的正文，避免重新发起连接；
+	// 移除期间跳过的已启用账户未缓存正文记录身份与代次，供移除失败后精确恢复。
+	if acc != nil && (!acc.Enabled || deleting) && !m.BodyCached {
 		a.mu.Lock()
 		if a.state.CanCommitBody(gen, m.Key) {
 			a.state.BodyLoading = false
 			a.state.BodyHTMLMode = false
 			a.state.BodyPlainText = ""
+			if deleting {
+				a.recordDeleteInterruptedBodyLocked(acc.ID, m.Key, gen, acc.Enabled)
+			}
 		}
 		a.mu.Unlock()
 		a.invalidate()
@@ -987,7 +1214,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		a.state.BodyLoading = false
 		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyHTMLMode = useHTML
-		enabled := acc != nil && acc.Enabled
+		enabled := acc != nil && acc.Enabled && !a.deletingAccounts[acc.ID]
 		active := a.windowActive
 		if useHTML {
 			a.state.BodyPlainText = m.PlainText

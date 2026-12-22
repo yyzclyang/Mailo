@@ -11,9 +11,18 @@ import (
 	"mailo/internal/webview"
 )
 
+// AccountGroup 表示主窗口侧栏与设置窗口共用的本地邮箱分组。
+type AccountGroup struct {
+	ID                string
+	Name              string
+	SidebarCollapsed  bool
+	SettingsCollapsed bool
+}
+
 // State holds all application UI state for the desktop prototype, separated from
 // MyGo rendering calls so every state transition can be deterministically unit-tested.
 type State struct {
+	Groups            []*AccountGroup
 	Accounts          []*sample.Account
 	SelectedAccountID string
 	SelectedFolder    string
@@ -296,6 +305,361 @@ func (s *State) MarkReadIfEnabled(m *sample.Email) bool {
 			break
 		}
 	}
+	return true
+}
+
+// GroupByID 按分组编号查找分组，不存在时返回 nil。
+func (s *State) GroupByID(groupID string) *AccountGroup {
+	for _, g := range s.Groups {
+		if g != nil && g.ID == groupID {
+			return g
+		}
+	}
+	return nil
+}
+
+// GroupSidebarUnread 合计分组内所有已启用、有收件箱且未读数已知的邮箱收件箱未读总数。
+// 不受 NotifyBadge 影响；连接出错时沿用最近一次已知的未读数；零封返回 0。
+func (s *State) GroupSidebarUnread(groupID string) int {
+	total := 0
+	for _, a := range s.Accounts {
+		if a == nil || a.GroupID != groupID || !a.Enabled {
+			continue
+		}
+		if inbox := a.Inbox(); inbox != nil && inbox.UnreadKnown && inbox.UnreadCount > 0 {
+			total += inbox.UnreadCount
+		}
+	}
+	return total
+}
+
+// GroupHasActiveAccount 判断当前选中的邮箱是否属于指定分组。
+func (s *State) GroupHasActiveAccount(groupID string) bool {
+	if groupID == "" || s.SelectedAccountID == "" {
+		return false
+	}
+	for _, a := range s.Accounts {
+		if a != nil && a.ID == s.SelectedAccountID {
+			return a.GroupID == groupID
+		}
+	}
+	return false
+}
+
+// CanonicalizeAccounts 按分组顺序依次排入组内邮箱，再排未分组邮箱，维持唯一的邮箱总顺序。
+func (s *State) CanonicalizeAccounts() {
+	validGroups := make(map[string]bool, len(s.Groups))
+	for _, g := range s.Groups {
+		if g != nil {
+			validGroups[g.ID] = true
+		}
+	}
+	byGroup := make(map[string][]*sample.Account, len(s.Groups)+1)
+	for _, acc := range s.Accounts {
+		if acc == nil {
+			continue
+		}
+		gid := acc.GroupID
+		if gid != "" && !validGroups[gid] {
+			gid = ""
+			acc.GroupID = ""
+		}
+		byGroup[gid] = append(byGroup[gid], acc)
+	}
+	ordered := make([]*sample.Account, 0, len(s.Accounts))
+	for _, g := range s.Groups {
+		if g == nil {
+			continue
+		}
+		ordered = append(ordered, byGroup[g.ID]...)
+	}
+	ordered = append(ordered, byGroup[""]...)
+	s.Accounts = ordered
+}
+
+// CreateGroup 在内存状态中追加新分组（默认展开），并校验名称合法性与重名。
+func (s *State) CreateGroup(id, rawName string) (*AccountGroup, error) {
+	trimmed, normalized, err := store.ValidateGroupName(rawName)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range s.Groups {
+		if g != nil && store.NormalizeGroupName(g.Name) == normalized {
+			return nil, store.ErrDuplicateGroupName
+		}
+	}
+	grp := &AccountGroup{
+		ID:                id,
+		Name:              trimmed,
+		SidebarCollapsed:  false,
+		SettingsCollapsed: false,
+	}
+	s.Groups = append(s.Groups, grp)
+	return grp, nil
+}
+
+// RenameGroup 修改内存中的分组名称，不改变分组编号、排列顺序和折叠状态。
+func (s *State) RenameGroup(groupID, rawName string) (bool, error) {
+	trimmed, normalized, err := store.ValidateGroupName(rawName)
+	if err != nil {
+		return false, err
+	}
+	var target *AccountGroup
+	for _, g := range s.Groups {
+		if g == nil {
+			continue
+		}
+		if g.ID == groupID {
+			target = g
+			continue
+		}
+		if store.NormalizeGroupName(g.Name) == normalized {
+			return false, store.ErrDuplicateGroupName
+		}
+	}
+	if target == nil {
+		return false, store.ErrGroupNotFound
+	}
+	if target.Name == trimmed {
+		return false, nil
+	}
+	target.Name = trimmed
+	return true, nil
+}
+
+// SetGroupCollapsed 仅更新侧栏或设置窗口中对应分组的折叠状态。
+func (s *State) SetGroupCollapsed(groupID string, target store.GroupCollapseTarget, collapsed bool) bool {
+	g := s.GroupByID(groupID)
+	if g == nil {
+		return false
+	}
+	if target == store.GroupCollapseSettings {
+		if g.SettingsCollapsed == collapsed {
+			return false
+		}
+		g.SettingsCollapsed = collapsed
+		return true
+	}
+	if g.SidebarCollapsed == collapsed {
+		return false
+	}
+	g.SidebarCollapsed = collapsed
+	return true
+}
+
+// DeleteGroup 删除分组并保留组内邮箱，将被删分组的邮箱按原顺序追加到已有未分组邮箱之后。
+func (s *State) DeleteGroup(groupID string) bool {
+	remaining := make([]*AccountGroup, 0, len(s.Groups))
+	found := false
+	for _, g := range s.Groups {
+		if g == nil {
+			continue
+		}
+		if g.ID == groupID {
+			found = true
+			continue
+		}
+		remaining = append(remaining, g)
+	}
+	if !found {
+		return false
+	}
+	s.Groups = remaining
+
+	byGroup := make(map[string][]*sample.Account, len(remaining))
+	var existingUngrouped []*sample.Account
+	var deletedGroupAccounts []*sample.Account
+	for _, acc := range s.Accounts {
+		if acc == nil {
+			continue
+		}
+		switch acc.GroupID {
+		case groupID:
+			acc.GroupID = ""
+			deletedGroupAccounts = append(deletedGroupAccounts, acc)
+		case "":
+			existingUngrouped = append(existingUngrouped, acc)
+		default:
+			byGroup[acc.GroupID] = append(byGroup[acc.GroupID], acc)
+		}
+	}
+	ordered := make([]*sample.Account, 0, len(s.Accounts))
+	for _, g := range remaining {
+		ordered = append(ordered, byGroup[g.ID]...)
+	}
+	ordered = append(ordered, existingUngrouped...)
+	ordered = append(ordered, deletedGroupAccounts...)
+	s.Accounts = ordered
+	return true
+}
+
+// MoveAccountToGroup 将邮箱移入目标分组末尾（空字符串表示未分组）；选回原组保持原位不变。
+func (s *State) MoveAccountToGroup(accountID, targetGroupID string) bool {
+	if targetGroupID != "" && s.GroupByID(targetGroupID) == nil {
+		return false
+	}
+	var src *sample.Account
+	for _, acc := range s.Accounts {
+		if acc != nil && acc.ID == accountID {
+			src = acc
+			break
+		}
+	}
+	if src == nil || src.GroupID == targetGroupID {
+		return false
+	}
+	src.GroupID = targetGroupID
+	others := make([]*sample.Account, 0, len(s.Accounts))
+	for _, acc := range s.Accounts {
+		if acc != nil && acc.ID != accountID {
+			others = append(others, acc)
+		}
+	}
+	s.Accounts = append(others, src)
+	s.CanonicalizeAccounts()
+	return true
+}
+
+// MoveAccountRelative 将邮箱移动到同组或跨组锚点邮箱之前/之后，保持唯一总顺序。
+func (s *State) MoveAccountRelative(accountID, targetGroupID, anchorAccountID string, insertAfter bool) bool {
+	if accountID == "" || anchorAccountID == "" || accountID == anchorAccountID {
+		return false
+	}
+	if targetGroupID != "" && s.GroupByID(targetGroupID) == nil {
+		return false
+	}
+	var src, anchor *sample.Account
+	for _, acc := range s.Accounts {
+		if acc == nil {
+			continue
+		}
+		if acc.ID == accountID {
+			src = acc
+		}
+		if acc.ID == anchorAccountID {
+			anchor = acc
+		}
+	}
+	if src == nil || anchor == nil || anchor.GroupID != targetGroupID {
+		return false
+	}
+
+	prevIDs := make([]string, len(s.Accounts))
+	prevGroups := make([]string, len(s.Accounts))
+	for i, acc := range s.Accounts {
+		if acc != nil {
+			prevIDs[i] = acc.ID
+			prevGroups[i] = acc.GroupID
+		}
+	}
+
+	byGroup := make(map[string][]*sample.Account, len(s.Groups)+1)
+	for _, acc := range s.Accounts {
+		if acc == nil || acc.ID == accountID {
+			continue
+		}
+		gid := acc.GroupID
+		if gid != "" && s.GroupByID(gid) == nil {
+			gid = ""
+		}
+		byGroup[gid] = append(byGroup[gid], acc)
+	}
+	bucket := byGroup[targetGroupID]
+	rebuilt := make([]*sample.Account, 0, len(bucket)+1)
+	inserted := false
+	for _, acc := range bucket {
+		if acc.ID == anchorAccountID && !insertAfter {
+			rebuilt = append(rebuilt, src)
+			inserted = true
+		}
+		rebuilt = append(rebuilt, acc)
+		if acc.ID == anchorAccountID && insertAfter {
+			rebuilt = append(rebuilt, src)
+			inserted = true
+		}
+	}
+	if !inserted {
+		return false
+	}
+	byGroup[targetGroupID] = rebuilt
+
+	ordered := make([]*sample.Account, 0, len(s.Accounts))
+	for _, g := range s.Groups {
+		if g != nil {
+			ordered = append(ordered, byGroup[g.ID]...)
+		}
+	}
+	ordered = append(ordered, byGroup[""]...)
+
+	changed := len(ordered) != len(prevIDs)
+	if !changed {
+		for i, acc := range ordered {
+			gid := acc.GroupID
+			if acc.ID == accountID {
+				gid = targetGroupID
+			}
+			if acc.ID != prevIDs[i] || gid != prevGroups[i] {
+				changed = true
+				break
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	src.GroupID = targetGroupID
+	s.Accounts = ordered
+	return true
+}
+
+// ReorderGroup 在分组之间整组换位，并按新的分组顺序重排全部邮箱总顺序。
+func (s *State) ReorderGroup(groupID, anchorGroupID string, insertAfter bool) bool {
+	if groupID == "" || anchorGroupID == "" || groupID == anchorGroupID {
+		return false
+	}
+	var src *AccountGroup
+	foundAnchor := false
+	for _, g := range s.Groups {
+		if g == nil {
+			continue
+		}
+		if g.ID == groupID {
+			src = g
+		}
+		if g.ID == anchorGroupID {
+			foundAnchor = true
+		}
+	}
+	if src == nil || !foundAnchor {
+		return false
+	}
+	reordered := make([]*AccountGroup, 0, len(s.Groups))
+	for _, g := range s.Groups {
+		if g == nil || g.ID == groupID {
+			continue
+		}
+		if g.ID == anchorGroupID && !insertAfter {
+			reordered = append(reordered, src)
+		}
+		reordered = append(reordered, g)
+		if g.ID == anchorGroupID && insertAfter {
+			reordered = append(reordered, src)
+		}
+	}
+	same := len(reordered) == len(s.Groups)
+	if same {
+		for i := range reordered {
+			if reordered[i].ID != s.Groups[i].ID {
+				same = false
+				break
+			}
+		}
+	}
+	if same {
+		return false
+	}
+	s.Groups = reordered
+	s.CanonicalizeAccounts()
 	return true
 }
 
