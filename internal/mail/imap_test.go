@@ -246,3 +246,76 @@ func TestXOAUTH2LoginErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestIMAPIDFixConnChunkedAndEmptyList(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	wrapped := newIMAPIDFixConn(c1)
+	wrapped.rewriteID.Store(true)
+
+	go func() {
+		// 故意按极小分片发送混合大小写与空列表 * Id ()，验证行缓冲与扩展长度重写。
+		chunks := []string{"* Id ", "()\r\n", "* ID (\"name\" \"Coremail\")\r\nA001 OK ID completed\r\n"}
+		for _, ch := range chunks {
+			_, _ = c2.Write([]byte(ch))
+		}
+		_ = c2.Close()
+	}()
+
+	got, err := io.ReadAll(wrapped)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	want := "* ID NIL\r\n* ID NIL\r\nA001 OK ID completed\r\n"
+	if string(got) != want {
+		t.Fatalf("rewritten stream = %q, want %q", string(got), want)
+	}
+
+	// 验证后台 reader 先阻塞在 Read() 上、之后才置 rewriteID=true（真实 163 SendIMAPID 时序）时仍能正确重写。
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	w2 := newIMAPIDFixConn(p1)
+	readDone := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 128)
+		n, _ := w2.Read(buf)
+		readDone <- string(buf[:n])
+	}()
+	time.Sleep(10 * time.Millisecond)
+	w2.rewriteID.Store(true)
+	_, _ = p2.Write([]byte("* ID (\"name\" \"Coremail\")\r\n"))
+	if gotLine := <-readDone; gotLine != "* ID NIL\r\n" {
+		t.Fatalf("already-blocked reader got %q, want %q", gotLine, "* ID NIL\r\n")
+	}
+
+	// 验证未换行残余字节在随后收到 n==0, io.EOF 时不会丢失。
+	e1, e2 := net.Pipe()
+	defer e1.Close()
+	defer e2.Close()
+	w3 := newIMAPIDFixConn(e1)
+	w3.rewriteID.Store(true)
+	go func() {
+		_, _ = e2.Write([]byte("PARTIAL-NO-NEWLINE"))
+		time.Sleep(10 * time.Millisecond)
+		_ = e2.Close()
+	}()
+	partialGot, err := io.ReadAll(w3)
+	if err != nil || string(partialGot) != "PARTIAL-NO-NEWLINE" {
+		t.Fatalf("partial tail lost on EOF: got %q err=%v", string(partialGot), err)
+	}
+
+	// 验证 googlemail.com 别名核对与 XOAUTH2 重复 challenge 限制。
+	if !sameGoogleEmail("Alice@GoogleMail.com", "alice@gmail.com") {
+		t.Fatalf("expected googlemail.com to match gmail.com")
+	}
+	auth := &xoauth2Client{user: "u", token: "t"}
+	if _, err := auth.Next([]byte(`{"status":"401"}`)); err != nil {
+		t.Fatalf("first challenge should succeed: %v", err)
+	}
+	if _, err := auth.Next([]byte(`{"status":"401"}`)); err == nil {
+		t.Fatalf("second challenge should be rejected")
+	}
+}

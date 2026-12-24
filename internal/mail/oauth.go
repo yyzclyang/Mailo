@@ -14,8 +14,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mailo/internal/netx"
@@ -122,19 +124,49 @@ func StartPKCEAuthSession(cfg OAuthConfig, loginHint string) (*PKCEAuthSession, 
 		}
 	}
 
-	ln4, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
+	var (
+		listeners []net.Listener
+		port      int
+	)
+	needIPv6 := strings.EqualFold(baseURL.Hostname(), "localhost")
+	var lastListenErr error
+	// 浏览器解析 localhost 时常优先连接 [::1]，若同端口 IPv6 已被其他进程占用须换端口重试，避免回调劫持。
+	for range 8 {
+		ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			lastListenErr = err
+			break
+		}
+		p := ln4.Addr().(*net.TCPAddr).Port
+		if !needIPv6 {
+			listeners = []net.Listener{ln4}
+			port = p
+			lastListenErr = nil
+			break
+		}
+		ln6, err6 := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", p))
+		if err6 == nil {
+			listeners = []net.Listener{ln4, ln6}
+			port = p
+			lastListenErr = nil
+			break
+		}
+		// 仅在系统本身不支持 IPv6 时允许回退为单 IPv4 监听；端口冲突时换新端口重试。
+		if errors.Is(err6, syscall.EAFNOSUPPORT) || errors.Is(err6, syscall.EADDRNOTAVAIL) || errors.Is(err6, syscall.EPROTONOSUPPORT) {
+			listeners = []net.Listener{ln4}
+			port = p
+			lastListenErr = nil
+			break
+		}
+		_ = ln4.Close()
+		lastListenErr = err6
+	}
+	if len(listeners) == 0 {
 		return nil, &netx.StageError{
 			Stage:   netx.StageConfig,
-			Message: fmt.Sprintf("启动本地 OAuth 回调监听失败: %v", err),
-			Err:     err,
+			Message: fmt.Sprintf("启动本地 OAuth 回调监听失败: %v", lastListenErr),
+			Err:     lastListenErr,
 		}
-	}
-	port := ln4.Addr().(*net.TCPAddr).Port
-	listeners := []net.Listener{ln4}
-	// macOS 浏览器解析 localhost 时可能优先连接 IPv6 ::1，尽力同端口监听 ::1 避免回退延迟。
-	if ln6, err6 := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err6 == nil {
-		listeners = append(listeners, ln6)
 	}
 
 	callbackPath := baseURL.Path
@@ -143,7 +175,7 @@ func StartPKCEAuthSession(cfg OAuthConfig, loginHint string) (*PKCEAuthSession, 
 	}
 	redirectURL := &url.URL{
 		Scheme: "http",
-		Host:   fmt.Sprintf("%s:%d", baseURL.Hostname(), port),
+		Host:   net.JoinHostPort(baseURL.Hostname(), strconv.Itoa(port)),
 		Path:   baseURL.Path,
 	}
 	redirectURI := redirectURL.String()
@@ -641,11 +673,18 @@ func (m *OAuthTokenManager) doRefresh(ctx context.Context, accountID string, pol
 		return nil, err
 	}
 	if tok.RefreshToken != "" && tok.RefreshToken != refreshToken {
-		if err := m.secrets.UpdateExisting(ctx, key, tok.RefreshToken); err != nil {
+		// 服务端可能已作废旧 refresh_token，落盘新令牌不受调用方取消中断，但仍受 5s 超时保护。
+		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		saveErr := m.secrets.UpdateExisting(saveCtx, key, tok.RefreshToken)
+		saveCancel()
+		if saveErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "保存刷新令牌失败", Err: err}
+			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "保存刷新令牌失败", Err: saveErr}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 	return tok, nil

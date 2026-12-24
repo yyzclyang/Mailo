@@ -68,8 +68,20 @@ func (c OAuthConfig) verifyGoogleEmail(ctx context.Context, client *http.Client,
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&info); err != nil {
 		return oauthNetworkError(ctx, err)
 	}
-	if !info.Verified || email == "" || !strings.EqualFold(info.Email, email) {
+	if !info.Verified || email == "" || !sameGoogleEmail(info.Email, email) {
 		return &netx.StageError{Stage: netx.StageAuth, Message: "请使用与所填邮箱地址一致的已验证 Google 账号登录"}
 	}
 	return nil
+}
+
+// sameGoogleEmail 兼容 @googlemail.com 与 @gmail.com 等价别名。
+func sameGoogleEmail(a, b string) bool {
+	norm := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if before, ok := strings.CutSuffix(s, "@googlemail.com"); ok {
+			return before + "@gmail.com"
+		}
+		return s
+	}
+	return norm(a) == norm(b)
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -148,6 +149,14 @@ func (s *Session) BindContext(ctx context.Context) {
 	s.AddCleanup(func() { stop() })
 }
 
+// SetDeadline sets the read/write deadline on the underlying socket (e.g. before closing IDLE on half-open TCP).
+func (s *Session) SetDeadline(t time.Time) error {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	return s.conn.SetDeadline(t)
+}
+
 // Close closes the underlying IMAP client/connection and releases all registered cleanup hooks.
 func (s *Session) Close() error {
 	if s == nil {
@@ -192,6 +201,9 @@ func (s *Session) SendIMAPID() error {
 
 // 只有服务端明确拒绝认证时才报告授权问题，断线交由同步任务重试。
 func AuthenticateXOAUTH2(client *imapclient.Client, email, accessToken string) error {
+	if containsASCIIControl(email) || containsASCIIControl(accessToken) {
+		return &netx.StageError{Stage: netx.StageAuth, Message: "邮箱地址或访问令牌包含非法控制字符"}
+	}
 	auth := &xoauth2Client{user: email, token: accessToken}
 	err := client.Authenticate(auth)
 	if err == nil {
@@ -200,10 +212,20 @@ func AuthenticateXOAUTH2(client *imapclient.Client, email, accessToken string) e
 	return auth.loginError(err)
 }
 
+func containsASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 type xoauth2Client struct {
-	user   string
-	token  string
-	status int
+	user       string
+	token      string
+	status     int
+	challenges int
 }
 
 func (a *xoauth2Client) Start() (string, []byte, error) {
@@ -212,6 +234,10 @@ func (a *xoauth2Client) Start() (string, []byte, error) {
 }
 
 func (a *xoauth2Client) Next(challenge []byte) ([]byte, error) {
+	a.challenges++
+	if a.challenges > 1 {
+		return nil, errors.New("unexpected repeated XOAUTH2 challenge")
+	}
 	// 只保留错误状态，并回空行等待服务器的最终响应。
 	var detail struct {
 		Status json.Number `json:"status"`
@@ -291,46 +317,112 @@ func DialIMAP(ctx context.Context, dialer *netx.Dialer, policy netx.Policy, spec
 
 // imapIDFixConn works around a decoder bug in go-imap/v2@v2.0.0-beta.10 where
 // readID calls ExpectNIL() before ExpectList(), failing when servers reply `* ID (...)`.
-// Checking rewriteID AFTER Conn.Read returns handles the already-blocked reader goroutine.
+// 必须在底层 Conn.Read 返回之后再检查 rewriteID（以覆盖已阻塞在 Read 上的后台读协程），
+// 同时按行缓冲并缓存待返回错误，兼容 TCP/TLS 任意分包、大小写混合及 `* ID ()` 空列表。
 type imapIDFixConn struct {
 	net.Conn
-	rewriteID atomic.Bool
+	rewriteID  atomic.Bool
+	mu         sync.Mutex
+	lineBuf    []byte
+	outBuf     []byte
+	pendingErr error
 }
 
 func newIMAPIDFixConn(c net.Conn) *imapIDFixConn {
 	return &imapIDFixConn{Conn: c}
 }
 
+const maxIDRewriteLineBytes = 8192
+
 func (c *imapIDFixConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 && c.rewriteID.Load() {
-		n = rewriteUntaggedIDLine(p[:n])
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return n, err
+	c.mu.Lock()
+	// rewriteID 已切回 false 但仍有上次残留的未换行字节时，直接刷出避免阻塞在下次底层 Read。
+	if len(c.outBuf) == 0 && !c.rewriteID.Load() && len(c.lineBuf) > 0 {
+		c.outBuf = append(c.outBuf, c.lineBuf...)
+		c.lineBuf = nil
+	}
+	if len(c.outBuf) > 0 {
+		n := copy(p, c.outBuf)
+		c.outBuf = c.outBuf[n:]
+		var err error
+		if len(c.outBuf) == 0 {
+			c.outBuf = nil
+			err = c.pendingErr
+			c.pendingErr = nil
+		}
+		c.mu.Unlock()
+		return n, err
+	}
+	if c.pendingErr != nil {
+		err := c.pendingErr
+		c.pendingErr = nil
+		c.mu.Unlock()
+		return 0, err
+	}
+	c.mu.Unlock()
+
+	for {
+		n, err := c.Conn.Read(p)
+		c.mu.Lock()
+		// 仅在底层 Read 返回后才检查 rewriteID，确保此前已阻塞在 Read 上的读协程也能正确重写 `* ID (...)`。
+		if !c.rewriteID.Load() && len(c.lineBuf) == 0 {
+			c.mu.Unlock()
+			return n, err
+		}
+		if n > 0 {
+			c.lineBuf = append(c.lineBuf, p[:n]...)
+			for {
+				nl := bytes.IndexByte(c.lineBuf, '\n')
+				if nl < 0 {
+					break
+				}
+				line := c.lineBuf[:nl+1]
+				if c.rewriteID.Load() && isUntaggedIDListLine(line) {
+					c.outBuf = append(c.outBuf, "* ID NIL\r\n"...)
+				} else {
+					c.outBuf = append(c.outBuf, line...)
+				}
+				c.lineBuf = append(c.lineBuf[:0], c.lineBuf[nl+1:]...)
+			}
+		}
+		// 即使本次 n == 0 && err != nil（如 EOF/超时），也必须刷出 c.lineBuf 防止丢字节。
+		if len(c.lineBuf) > maxIDRewriteLineBytes || (!c.rewriteID.Load() && len(c.lineBuf) > 0) || (err != nil && len(c.lineBuf) > 0) {
+			c.outBuf = append(c.outBuf, c.lineBuf...)
+			c.lineBuf = nil
+		}
+		if len(c.outBuf) > 0 {
+			copied := copy(p, c.outBuf)
+			c.outBuf = c.outBuf[copied:]
+			if len(c.outBuf) == 0 {
+				c.outBuf = nil
+				c.mu.Unlock()
+				return copied, err
+			}
+			// 还有未交付数据，先缓存 err 等 outBuf 排空后再返回，防止丢弃尾部字节。
+			if err != nil {
+				c.pendingErr = err
+			}
+			c.mu.Unlock()
+			return copied, nil
+		}
+		c.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+	}
 }
 
-func rewriteUntaggedIDLine(buf []byte) int {
-	for _, prefix := range [][]byte{[]byte("* ID ("), []byte("* id (")} {
-		idx := bytes.Index(buf, prefix)
-		if idx < 0 {
-			continue
-		}
-		if idx > 0 && buf[idx-1] != '\n' {
-			continue
-		}
-		endRel := bytes.IndexByte(buf[idx:], '\n')
-		if endRel < 0 {
-			continue
-		}
-		lineEnd := idx + endRel + 1
-		repl := []byte("* ID NIL\r\n")
-		if len(repl) <= lineEnd-idx {
-			copy(buf[idx:], repl)
-			tailLen := copy(buf[idx+len(repl):], buf[lineEnd:])
-			return idx + len(repl) + tailLen
-		}
+func isUntaggedIDListLine(line []byte) bool {
+	if len(line) < 6 {
+		return false
 	}
-	return len(buf)
+	return line[0] == '*' && line[1] == ' ' &&
+		(line[2] == 'I' || line[2] == 'i') &&
+		(line[3] == 'D' || line[3] == 'd') &&
+		line[4] == ' ' && line[5] == '('
 }
 
 // TestLoginResult summarizes a successful staged IMAP connection test.
@@ -367,9 +459,6 @@ func TestPasswordLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Pol
 	}()
 	client := sess.Client
 
-	stopCancel := context.AfterFunc(ctx, func() { _ = sess.Close() })
-	defer stopCancel()
-
 	if err := client.Login(email, password).Wait(); err != nil {
 		if ctx.Err() != nil {
 			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "连接测试已取消", Err: ctx.Err()}
@@ -377,7 +466,6 @@ func TestPasswordLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Pol
 		return nil, &netx.StageError{
 			Stage:   netx.StageAuth,
 			Message: netx.ScrubSecrets(friendlyAuthError(spec, err), password, proxyPw),
-			Err:     err,
 		}
 	}
 
@@ -390,7 +478,6 @@ func TestPasswordLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Pol
 			return nil, &netx.StageError{
 				Stage:   netx.StageMailbox,
 				Message: netx.ScrubSecrets(fmt.Sprintf("163 客户端身份声明（IMAP ID）失败: %v", err), password, proxyPw),
-				Err:     err,
 			}
 		}
 	}
@@ -403,10 +490,10 @@ func TestPasswordLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Pol
 		return nil, &netx.StageError{
 			Stage:   netx.StageMailbox,
 			Message: netx.ScrubSecrets(fmt.Sprintf("无法访问收件箱（INBOX）: %v", err), password, proxyPw),
-			Err:     err,
 		}
 	}
 
+	_ = sess.conn.SetDeadline(time.Now().Add(2 * time.Second))
 	_ = client.Logout().Wait()
 	return &TestLoginResult{
 		NumMessages: mbox.NumMessages,
@@ -445,7 +532,7 @@ func TestOAuthLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Policy
 		if ctx.Err() != nil {
 			return nil, &netx.StageError{Stage: netx.StageAuth, Message: "连接测试已取消", Err: ctx.Err()}
 		}
-		return nil, err
+		return nil, scrubStageError(err, accessToken, proxyPw)
 	}
 
 	mbox, err := client.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait()
@@ -456,10 +543,10 @@ func TestOAuthLogin(ctx context.Context, dialer *netx.Dialer, policy netx.Policy
 		return nil, &netx.StageError{
 			Stage:   netx.StageMailbox,
 			Message: netx.ScrubSecrets(fmt.Sprintf("无法访问收件箱（INBOX）: %v", err), accessToken, proxyPw),
-			Err:     err,
 		}
 	}
 
+	_ = sess.conn.SetDeadline(time.Now().Add(2 * time.Second))
 	_ = client.Logout().Wait()
 	return &TestLoginResult{
 		NumMessages: mbox.NumMessages,
