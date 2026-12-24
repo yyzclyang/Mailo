@@ -297,3 +297,46 @@ func TestSchedulerWorkerExitAndConcurrentResume(t *testing.T) {
 		t.Fatal("迟到的退出操作移除了新任务")
 	}
 }
+
+func TestCtxLockRespectsCancellationAndWaitAccount(t *testing.T) {
+	eng := NewEngine(nil, nil, nil)
+
+	// 1. 锁被占用时必须响应 ctx 超时，避免 FlushBeforeQuit 卡死。
+	l := eng.accountLock("acc-1")
+	if err := l.acquire(context.Background()); err != nil {
+		t.Fatalf("first acquire failed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := l.acquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while lock held, got %v", err)
+	}
+	l.release()
+
+	// 2. MarkAccountBlocked 后新任务立即拒绝，WaitAccount 准确等待在途任务退出。
+	doneOp, err := eng.beginAccountOp("acc-2")
+	if err != nil {
+		t.Fatalf("beginAccountOp failed: %v", err)
+	}
+	eng.MarkAccountBlocked("acc-2")
+	if _, err := eng.beginAccountOp("acc-2"); !errors.Is(err, ErrAccountUnavailable) {
+		t.Fatalf("expected ErrAccountUnavailable after MarkAccountBlocked, got %v", err)
+	}
+
+	waited := make(chan struct{})
+	go func() {
+		eng.WaitAccount("acc-2")
+		close(waited)
+	}()
+	select {
+	case <-waited:
+		t.Fatalf("WaitAccount returned while op still in flight")
+	case <-time.After(30 * time.Millisecond):
+	}
+	doneOp()
+	select {
+	case <-waited:
+	case <-time.After(time.Second):
+		t.Fatalf("WaitAccount did not wake after in-flight op completed")
+	}
+}
