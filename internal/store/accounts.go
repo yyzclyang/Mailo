@@ -667,10 +667,10 @@ func (d *DB) SaveAccountOrder(orderedIDs []string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	now := time.Now().Unix()
 	for idx, id := range orderedIDs {
 		if _, err := tx.Exec(`UPDATE accounts SET sort_order = ?, updated_at = ? WHERE id = ?`, idx, now, id); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 	}

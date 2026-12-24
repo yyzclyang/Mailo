@@ -1,6 +1,8 @@
 package store
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -145,4 +147,90 @@ func TestChineseSearchLRUAndCacheCleanup(t *testing.T) {
 	if !pausedAfter.BodyCached {
 		t.Fatalf("acc2 paused cache should remain intact when clearing only acc1")
 	}
+}
+
+func TestFTSOrphanCleanupAndSpecialPathForeignKeys(t *testing.T) {
+	// 路径含 '#' 字符时 DSN 必须正确 URI 编码并保持外键开启。
+	specialDir := t.TempDir() + "/mailo#cfg?v=1"
+	db, err := OpenDB(specialDir)
+	if err != nil {
+		t.Fatalf("OpenDB with special chars failed: %v", err)
+	}
+	defer db.Close()
+
+	secrets := macos.NewMemorySecretStore()
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "orphan@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertFolders(acc.ID, []FolderRecord{{Name: "INBOX", DisplayName: "收件箱", UIDValidity: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	id := MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 10, UID: 1}
+	if err := db.UpsertMessageHeaders([]MessageRecord{{Identity: id, Subject: "测试", ReceivedAt: time.Now()}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveMessageBody(id, "这是唯一的敏感密文测试词条", "", "摘要", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RemoveMissingUIDsInRange 必须同事务清理 message_fts。
+	removed, err := db.RemoveMissingUIDsInRange(acc.ID, "INBOX", 10, 1, 10, map[uint32]bool{})
+	if err != nil || len(removed) != 1 {
+		t.Fatalf("RemoveMissingUIDsInRange got removed=%v err=%v", removed, err)
+	}
+	var ftsCount int
+	if err := db.SQL().QueryRow(`SELECT COUNT(1) FROM message_fts WHERE account_id = ?`, acc.ID).Scan(&ftsCount); err != nil {
+		t.Fatal(err)
+	}
+	if ftsCount != 0 {
+		t.Fatalf("expected 0 FTS rows after RemoveMissingUIDsInRange, got %d", ftsCount)
+	}
+
+	// 2. SaveMessageBody 写入不存在的邮件或已删除账户时，绝不能留下孤儿 FTS 行。
+	if err := db.SaveMessageBody(id, "绝不能残留的孤儿正文", "", "摘要", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SQL().QueryRow(`SELECT COUNT(1) FROM message_fts WHERE account_id = ?`, acc.ID).Scan(&ftsCount); err != nil {
+		t.Fatal(err)
+	}
+	if ftsCount != 0 {
+		t.Fatalf("expected 0 orphan FTS rows after SaveMessageBody on missing message, got %d", ftsCount)
+	}
+
+	// 3. UpsertMessageHeaders 拒绝写入与目录当前 UIDVALIDITY 不符的旧代数据。
+	staleID := MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 9, UID: 2}
+	if err := db.UpsertMessageHeaders([]MessageRecord{{Identity: staleID, Subject: "旧代邮件"}}); !errors.Is(err, ErrUIDValidityMismatch) {
+		t.Fatalf("expected ErrUIDValidityMismatch for stale generation, got %v", err)
+	}
+
+	// 4. 删除账户在含 '#' 路径下也必须级联清理 folders。
+	if err := db.DeleteAccount(acc.ID, secrets); err != nil {
+		t.Fatal(err)
+	}
+	var folderCount int
+	if err := db.SQL().QueryRow(`SELECT COUNT(1) FROM folders WHERE account_id = ?`, acc.ID).Scan(&folderCount); err != nil {
+		t.Fatal(err)
+	}
+	if folderCount != 0 {
+		t.Fatalf("expected foreign_keys cascade delete of folders, got %d", folderCount)
+	}
+
+	// 5. 相对路径传入 OpenDB 必须正常打开（不能产出非法 file://rel/path URI authority）。
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relRoot := t.TempDir()
+	if err := os.Chdir(relRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+	relDB, err := OpenDB("rel-cfg#1")
+	if err != nil {
+		t.Fatalf("OpenDB with relative path failed: %v", err)
+	}
+	_ = relDB.Close()
 }

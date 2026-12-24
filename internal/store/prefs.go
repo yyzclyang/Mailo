@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 const (
@@ -99,6 +100,7 @@ func ConfigDir() (string, error) {
 
 // PrefsStore manages LayoutPrefs stored in a JSON file.
 type PrefsStore struct {
+	mu   sync.Mutex
 	path string
 }
 
@@ -133,6 +135,8 @@ func (s *PrefsStore) Load() (LayoutPrefs, error) {
 
 // Save atomically persists LayoutPrefs with 0600 permissions.
 func (s *PrefsStore) Save(p LayoutPrefs) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	p.Normalize()
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

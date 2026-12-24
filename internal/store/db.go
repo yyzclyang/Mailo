@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -163,20 +164,51 @@ func OpenDB(dir string) (*DB, error) {
 		_ = f.Close()
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	absDBPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     absDBPath,
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)",
+	}).String()
 	raw, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	raw.SetMaxOpenConns(1)
 
+	var fkEnabled int
+	if err := raw.QueryRow(`PRAGMA foreign_keys`).Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+		_ = raw.Close()
+		return nil, fmt.Errorf("enable sqlite foreign_keys failed (enabled=%d, err=%v)", fkEnabled, err)
+	}
+
 	db := &DB{sql: raw, path: dbPath}
 	if err := db.migrate(); err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
+	if err := db.ensureAuxiliaryIndexes(); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
 	_ = os.Chmod(dbPath, 0o600)
 	return db, nil
+}
+
+// ensureAuxiliaryIndexes 补充覆盖部分索引以优化缓存统计和 LRU 淘汰，不影响 schemaVersion。
+func (d *DB) ensureAuxiliaryIndexes() error {
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_messages_lru_covering ON messages(last_accessed_at ASC, received_at ASC, body_size_bytes) WHERE body_cached = 1`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_cached_account ON messages(account_id, body_size_bytes) WHERE body_cached = 1`,
+	} {
+		if _, err := d.sql.Exec(stmt); err != nil {
+			return fmt.Errorf("create auxiliary index: %w", err)
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -224,9 +256,15 @@ func (d *DB) migrate() error {
 		fallthrough
 	case 1:
 		// 旧版 Gmail 使用应用专用密码，微软账户始终使用浏览器授权。
-		if _, err := tx.Exec(`ALTER TABLE accounts ADD COLUMN uses_oauth INTEGER NOT NULL DEFAULT 0;
-			UPDATE accounts SET uses_oauth = 1 WHERE provider = 'outlook'`); err != nil {
-			return fmt.Errorf("升级账户认证方式失败：%w", err)
+		var hasUsesOAuth bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'uses_oauth')`).Scan(&hasUsesOAuth); err != nil {
+			return fmt.Errorf("检查账户认证方式列失败：%w", err)
+		}
+		if !hasUsesOAuth {
+			if _, err := tx.Exec(`ALTER TABLE accounts ADD COLUMN uses_oauth INTEGER NOT NULL DEFAULT 0;
+				UPDATE accounts SET uses_oauth = 1 WHERE provider = 'outlook'`); err != nil {
+				return fmt.Errorf("升级账户认证方式失败：%w", err)
+			}
 		}
 		fallthrough
 	case 2:

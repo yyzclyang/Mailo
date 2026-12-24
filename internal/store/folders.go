@@ -340,9 +340,11 @@ func (d *DB) ReconcileFolders(accountID, provider string, folders []FolderRecord
 	defer func() { _ = tx.Rollback() }()
 
 	if provider == "" {
-		if p, err := queryAccountProviderTx(tx, accountID); err == nil {
-			provider = p
+		p, err := queryAccountProviderTx(tx, accountID)
+		if err != nil {
+			return err
 		}
+		provider = p
 	}
 
 	seen := make(map[string]bool, len(folders))
@@ -364,6 +366,10 @@ func (d *DB) ReconcileFolders(accountID, provider string, folders []FolderRecord
 		if f.DelimiterKnown {
 			delimVal = f.Delimiter
 		}
+		var syncedAt int64
+		if !f.SyncedAt.IsZero() {
+			syncedAt = f.SyncedAt.Unix()
+		}
 		_, err := tx.Exec(`
 			INSERT INTO folders (
 				account_id, name, display_name, special_use, no_select, delimiter, missing, needs_recheck,
@@ -383,7 +389,7 @@ func (d *DB) ReconcileFolders(accountID, provider string, folders []FolderRecord
 				has_more = CASE WHEN excluded.synced_at > 0 THEN excluded.has_more ELSE folders.has_more END,
 				synced_at = CASE WHEN excluded.synced_at > 0 THEN excluded.synced_at ELSE folders.synced_at END
 		`, accountID, f.Name, f.DisplayName, f.SpecialUse, noSel, delimVal,
-			f.UIDValidity, f.UnreadCount, unreadKnown, f.OldestLoadedUID, hasMore, f.SyncedAt.Unix())
+			f.UIDValidity, f.UnreadCount, unreadKnown, f.OldestLoadedUID, hasMore, syncedAt)
 		if err != nil {
 			return err
 		}

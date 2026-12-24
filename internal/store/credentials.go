@@ -115,26 +115,58 @@ func (s *encryptedSecretStore) unlock() (cipher.AEAD, error) {
 			return nil, errors.New("主密钥已丢失，无法解密本地凭据")
 		}
 		key := make([]byte, 32)
-		rand.Read(key)
+		_, _ = rand.Read(key)
 		encoded = base64.StdEncoding.EncodeToString(key)
-		if err := s.keychain.Add(masterKeyAccount, encoded); err != nil {
-			return nil, err
+		clear(key)
+		if addErr := s.keychain.Add(masterKeyAccount, encoded); addErr != nil {
+			// 多配置目录并发首次初始化时，若另一实例已创建主密钥则回退读取继续解锁。
+			if errors.Is(addErr, macos.ErrDuplicateSecret) {
+				encoded, err = s.keychain.Get(masterKeyAccount)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				return nil, addErr
+			}
 		}
 	} else if err != nil {
 		return nil, err
 	}
 	key, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || len(key) != 32 {
+		clear(key)
 		return nil, errors.New("钥匙串中的主密钥格式无效")
 	}
+	defer clear(key)
 	sum := sha256.Sum256(key)
 	if !bytes.Equal(digest, sum[:]) {
 		if hasData {
 			return nil, errors.New("主密钥与本地数据库不匹配")
 		}
-		if _, err := s.db.sql.Exec(`INSERT INTO credential_key(id, digest) VALUES (1, ?)
-			ON CONFLICT(id) DO UPDATE SET digest = excluded.digest`, sum[:]); err != nil {
-			return nil, err
+		// 钥匙串授权可能耗时较长，写入 digest 前在事务内再次确认凭据表仍为空。
+		tx, txErr := s.db.sql.Begin()
+		if txErr != nil {
+			return nil, txErr
+		}
+		var stillHasData bool
+		var curDigest []byte
+		if qErr := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM credentials), (SELECT digest FROM credential_key WHERE id = 1)`).Scan(&stillHasData, &curDigest); qErr != nil {
+			_ = tx.Rollback()
+			return nil, qErr
+		}
+		if stillHasData && !bytes.Equal(curDigest, sum[:]) {
+			_ = tx.Rollback()
+			return nil, errors.New("主密钥与本地数据库不匹配")
+		}
+		if !bytes.Equal(curDigest, sum[:]) {
+			if _, eErr := tx.Exec(`INSERT INTO credential_key(id, digest) VALUES (1, ?)
+				ON CONFLICT(id) DO UPDATE SET digest = excluded.digest`, sum[:]); eErr != nil {
+				_ = tx.Rollback()
+				return nil, eErr
+			}
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return nil, cErr
 		}
 	}
 	block, err := aes.NewCipher(key)
@@ -209,7 +241,7 @@ func (d *DB) accountTransactionContext(ctx context.Context, secrets macos.Secret
 		return tx.Commit()
 	}
 
-	// 提交成功才丢弃会话，下一笔写入需要重新核对钥匙串。
+	// 保持锁覆盖空表删凭据提交，确保并发 prepareCredential 绝不会把已作废会话的密文写入空库。
 	t.vault.mu.Lock()
 	defer t.vault.mu.Unlock()
 	if err := tx.Commit(); err != nil {

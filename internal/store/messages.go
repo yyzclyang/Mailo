@@ -218,7 +218,16 @@ func (d *DB) UpdateFolderSyncState(accountID, folderName string, uidValidity uin
 	return nil
 }
 
-// HandleUIDValidityChange checks whether folder's UIDVALIDITY changed inside a single transaction.
+// UpdateFolderUnreadCount 仅更新目录未读计数，不修改分页游标或 needs_recheck 状态。
+func (d *DB) UpdateFolderUnreadCount(accountID, folderName string, uidValidity uint32, unreadCount int) error {
+	_, err := d.sql.Exec(`
+		UPDATE folders
+		SET unread_count = ?, unread_known = 1
+		WHERE account_id = ? AND name = ? AND needs_recheck = 0 AND (uid_validity = 0 OR uid_validity = ?)
+	`, unreadCount, accountID, folderName, uidValidity)
+	return err
+}
+
 // If previously 0, it initializes uid_validity to newUIDValidity without rebuilding.
 // If it changed from a non-zero value, it atomically drops stale messages/inline resources/pending_ops/FTS
 // for that folder, resets the pagination cursor, and returns the dropped pending ops so the caller can notify the user.
@@ -284,7 +293,7 @@ func (d *DB) HandleUIDValidityChange(accountID, folderName string, newUIDValidit
 	}
 	if _, err := tx.Exec(`
 		UPDATE folders
-		SET uid_validity = ?, oldest_loaded_uid = 0, has_more = 0, highest_modseq = 0, last_uid_next = 0, synced_at = ?
+		SET uid_validity = ?, unread_count = 0, unread_known = 0, oldest_loaded_uid = 0, has_more = 0, highest_modseq = 0, last_uid_next = 0, synced_at = ?
 		WHERE account_id = ? AND name = ?
 	`, newUIDValidity, time.Now().Unix(), accountID, folderName); err != nil {
 		return nil, false, err
@@ -306,7 +315,27 @@ func (d *DB) UpsertMessageHeaders(msgs []MessageRecord) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	checkedFolder := make(map[string]uint32)
 	for _, m := range msgs {
+		// 同一目录在写前核对 folders.uid_validity，防止并发重建后旧代数据回插污染。
+		fkey := m.Identity.AccountID + "\x00" + m.Identity.FolderName
+		curUV, ok := checkedFolder[fkey]
+		if !ok {
+			var uv uint32
+			qErr := tx.QueryRow(`SELECT uid_validity FROM folders WHERE account_id = ? AND name = ?`,
+				m.Identity.AccountID, m.Identity.FolderName).Scan(&uv)
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return qErr
+			}
+			curUV = uv
+			checkedFolder[fkey] = curUV
+		}
+		if curUV != 0 && m.Identity.UIDValidity != 0 && curUV != m.Identity.UIDValidity {
+			return ErrUIDValidityMismatch
+		}
+
 		unreadInt := 0
 		if m.Unread {
 			unreadInt = 1
@@ -322,13 +351,6 @@ func (d *DB) UpsertMessageHeaders(msgs []MessageRecord) error {
 			}
 		}
 
-		// Preserve local unread state if an unsynced pending_op exists for this exact identity.
-		var hasPending int
-		_ = tx.QueryRow(`
-			SELECT COUNT(1) FROM pending_ops
-			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
-		`, m.Identity.AccountID, m.Identity.FolderName, m.Identity.UIDValidity, m.Identity.UID).Scan(&hasPending)
-
 		_, err := tx.Exec(`
 			INSERT INTO messages (
 				account_id, folder_name, uid_validity, uid,
@@ -342,21 +364,23 @@ func (d *DB) UpsertMessageHeaders(msgs []MessageRecord) error {
 				subject = excluded.subject,
 				snippet = CASE WHEN messages.snippet != '' THEN messages.snippet ELSE excluded.snippet END,
 				received_at = excluded.received_at,
-				unread = CASE WHEN ? > 0 THEN messages.unread ELSE excluded.unread END,
+				unread = CASE WHEN EXISTS(
+					SELECT 1 FROM pending_ops p
+					WHERE p.account_id = excluded.account_id
+					  AND p.folder_name = excluded.folder_name
+					  AND p.uid_validity = excluded.uid_validity
+					  AND p.uid = excluded.uid
+				) THEN messages.unread ELSE excluded.unread END,
 				has_attachments = excluded.has_attachments,
 				attachments_json = CASE WHEN messages.body_cached = 1 THEN messages.attachments_json ELSE excluded.attachments_json END
 		`, m.Identity.AccountID, m.Identity.FolderName, m.Identity.UIDValidity, m.Identity.UID,
 			m.FromName, m.FromAddr, m.ToAddr, m.Subject, m.Snippet,
-			m.ReceivedAt.Unix(), unreadInt, hasAttInt, attJSON, hasPending)
+			m.ReceivedAt.Unix(), unreadInt, hasAttInt, attJSON)
 		if err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return nil
+	return tx.Commit()
 }
 
 // SaveMessageBody caches parsed body text, HTML, snippet, attachments metadata, and cid: resources.
@@ -383,7 +407,9 @@ func (d *DB) SaveMessageBody(id MessageIdentity, plain, html, snippet string, at
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`
 		UPDATE messages
 		SET body_cached = 1,
 		    body_plain = ?,
@@ -397,15 +423,19 @@ func (d *DB) SaveMessageBody(id MessageIdentity, plain, html, snippet string, at
 	`, plain, html, snippet, snippet, hasAtt, attJSON, now, totalSize,
 		id.AccountID, id.FolderName, id.UIDValidity, id.UID)
 	if err != nil {
-		_ = tx.Rollback()
 		return err
+	}
+	// 若邮件已被移除或所属账户已被删除，绝不继续写入 inline_resources 或 message_fts 孤儿数据。
+	if affected, err := res.RowsAffected(); err != nil {
+		return err
+	} else if affected == 0 {
+		return nil
 	}
 
 	if _, err := tx.Exec(`
 		DELETE FROM inline_resources
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 
@@ -414,29 +444,36 @@ func (d *DB) SaveMessageBody(id MessageIdentity, plain, html, snippet string, at
 			continue
 		}
 		_, err := tx.Exec(`
-			INSERT INTO inline_resources (account_id, folder_name, uid_validity, uid, cid, content_type, data, size_bytes)
+			INSERT OR REPLACE INTO inline_resources (account_id, folder_name, uid_validity, uid, cid, content_type, data, size_bytes)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		`, id.AccountID, id.FolderName, id.UIDValidity, id.UID, res.CID, res.ContentType, res.Data, len(res.Data))
 		if err != nil {
-			_ = tx.Rollback()
 			return err
 		}
+	}
+	if err := upsertMessageFTSTx(tx, id, plain); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	_ = d.UpsertMessageFTS(id, plain)
 	_, _ = d.EnforceCacheLimit(d.GetCacheLimitBytes())
 	return nil
 }
 
 // LoadMessageBody returns the cached message (including body and inline cid: resources) and touches last_accessed_at.
 func (d *DB) LoadMessageBody(id MessageIdentity) (*MessageRecord, []InlineResourceRecord, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var m MessageRecord
 	var recv, accessed int64
 	var unread, hasAtt, cached int
 	var attJSON string
-	err := d.sql.QueryRow(`
+	err = tx.QueryRow(`
 		SELECT account_id, folder_name, uid_validity, uid,
 		       from_name, from_addr, to_addr, subject, snippet,
 		       received_at, unread, has_attachments, body_cached,
@@ -468,30 +505,41 @@ func (d *DB) LoadMessageBody(id MessageIdentity) (*MessageRecord, []InlineResour
 		return &m, nil, nil
 	}
 
-	_, _ = d.sql.Exec(`
+	if _, err := tx.Exec(`
 		UPDATE messages SET last_accessed_at = ?
-		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
-	`, time.Now().Unix(), id.AccountID, id.FolderName, id.UIDValidity, id.UID)
+		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ? AND body_cached = 1
+	`, time.Now().Unix(), id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
+		return nil, nil, err
+	}
 
-	rows, err := d.sql.Query(`
+	rows, err := tx.Query(`
 		SELECT cid, content_type, data
 		FROM inline_resources
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID)
 	if err != nil {
-		return &m, nil, err
+		return nil, nil, err
 	}
-	defer rows.Close()
 
 	var inlines []InlineResourceRecord
 	for rows.Next() {
 		var r InlineResourceRecord
 		if err := rows.Scan(&r.CID, &r.ContentType, &r.Data); err != nil {
-			return &m, nil, err
+			_ = rows.Close()
+			return nil, nil, err
 		}
 		inlines = append(inlines, r)
 	}
-	return &m, inlines, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	_ = rows.Close()
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &m, inlines, nil
 }
 
 // ListMessages returns cached message headers in folder ordered newest-first.
@@ -549,7 +597,13 @@ func (d *DB) ListMessages(accountID, folderName string, limit int) ([]MessageRec
 
 // RemoveMissingUIDsInRange removes cached messages in [minUID, maxUID] that are no longer present in presentUIDs.
 func (d *DB) RemoveMissingUIDsInRange(accountID, folderName string, uidValidity, minUID, maxUID uint32, presentUIDs map[uint32]bool) ([]uint32, error) {
-	rows, err := d.sql.Query(`
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(`
 		SELECT uid FROM messages
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid >= ? AND uid <= ?
 	`, accountID, folderName, uidValidity, minUID, maxUID)
@@ -560,35 +614,40 @@ func (d *DB) RemoveMissingUIDsInRange(accountID, folderName string, uidValidity,
 	for rows.Next() {
 		var uid uint32
 		if err := rows.Scan(&uid); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		if !presentUIDs[uid] {
 			toDelete = append(toDelete, uid)
 		}
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
 	if len(toDelete) == 0 {
 		return nil, nil
 	}
 
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return nil, err
-	}
 	for _, uid := range toDelete {
 		if _, err := tx.Exec(`
 			DELETE FROM messages
 			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 		`, accountID, folderName, uidValidity, uid); err != nil {
-			_ = tx.Rollback()
 			return nil, err
 		}
 		if _, err := tx.Exec(`
 			DELETE FROM pending_ops
 			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 		`, accountID, folderName, uidValidity, uid); err != nil {
-			_ = tx.Rollback()
+			return nil, err
+		}
+		// FTS5 虚拟表无外键级联，必须同事务清理已删邮件的明文索引。
+		if _, err := tx.Exec(`
+			DELETE FROM message_fts
+			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
+		`, accountID, folderName, uidValidity, uid); err != nil {
 			return nil, err
 		}
 	}
@@ -605,6 +664,7 @@ func (d *DB) QueuePendingFlagOp(id MessageIdentity, targetSeen bool) (bool, erro
 	if err != nil {
 		return false, err
 	}
+	defer func() { _ = tx.Rollback() }()
 
 	var curUnread int
 	err = tx.QueryRow(`
@@ -751,21 +811,19 @@ func (d *DB) ConfirmPendingFlagOp(id MessageIdentity, opVersion int64, targetSee
 	if err != nil {
 		return false, err
 	}
+	defer func() { _ = tx.Rollback() }()
 	res, err := tx.Exec(`
 		DELETE FROM pending_ops
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ? AND op_version = ?
 	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID, opVersion)
 	if err != nil {
-		_ = tx.Rollback()
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		_ = tx.Rollback()
 		return false, err
 	}
 	if n == 0 {
-		_ = tx.Rollback()
 		return false, nil
 	}
 	unreadInt := 1
@@ -776,13 +834,43 @@ func (d *DB) ConfirmPendingFlagOp(id MessageIdentity, opVersion int64, targetSee
 		UPDATE messages SET unread = ?
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 	`, unreadInt, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-		_ = tx.Rollback()
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// UpdateMessagesUnreadFromServer 事务批量应用服务端已读状态，跳过仍存在本地 pending_ops 的邮件。
+func (d *DB) UpdateMessagesUnreadFromServer(updates map[MessageIdentity]bool) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for id, unread := range updates {
+		u := 0
+		if unread {
+			u = 1
+		}
+		if _, err := tx.Exec(`
+			UPDATE messages SET unread = ?
+			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
+			  AND NOT EXISTS (
+				SELECT 1 FROM pending_ops
+				WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
+			  )
+		`, u,
+			id.AccountID, id.FolderName, id.UIDValidity, id.UID,
+			id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // UpdateMessageUnreadFromServer applies server's authoritative unread state only when no pending op exists.

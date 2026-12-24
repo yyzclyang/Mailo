@@ -65,11 +65,18 @@ func (d *DB) UpsertMessageFTS(id MessageIdentity, bodyPlain string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+	if err := upsertMessageFTSTx(tx, id, bodyPlain); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertMessageFTSTx(tx *sql.Tx, id MessageIdentity, bodyPlain string) error {
 	if _, err := tx.Exec(`
 		DELETE FROM message_fts
 		WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 	`, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if strings.TrimSpace(bodyPlain) != "" {
@@ -77,11 +84,10 @@ func (d *DB) UpsertMessageFTS(id MessageIdentity, bodyPlain string) error {
 			INSERT INTO message_fts (account_id, folder_name, uid_validity, uid, body_plain)
 			VALUES (?, ?, ?, ?, ?)
 		`, id.AccountID, id.FolderName, id.UIDValidity, id.UID, bodyPlain); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func deleteAccountFTS(tx *sql.Tx, accountID string) error {
@@ -106,7 +112,7 @@ func (d *DB) SearchFolderMessages(accountID, folderName, query string, limit int
 		return nil, nil
 	}
 
-	q := strings.TrimSpace(query)
+	q := strings.TrimSpace(strings.ReplaceAll(query, "\x00", ""))
 	if q == "" {
 		return d.ListMessages(accountID, folderName, limit)
 	}
@@ -121,7 +127,14 @@ func (d *DB) SearchFolderMessages(accountID, folderName, query string, limit int
 	var err error
 	if runeCount >= 3 {
 		ftsQuery := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		// 通过 MATERIALIZED CTE 仅执行一次 FTS5 MATCH，避免 OR EXISTS 关联子查询对每行邮件重复扫描。
 		rows, err = d.sql.Query(`
+			WITH fts_hits AS MATERIALIZED (
+				SELECT uid_validity, uid FROM message_fts
+				WHERE body_plain MATCH ?
+				  AND account_id = ?
+				  AND folder_name = ?
+			)
 			SELECT m.account_id, m.folder_name, m.uid_validity, m.uid,
 			       m.from_name, m.from_addr, m.to_addr, m.subject, m.snippet,
 			       m.received_at, m.unread, m.has_attachments, m.body_cached, m.attachments_json
@@ -132,17 +145,14 @@ func (d *DB) SearchFolderMessages(accountID, folderName, query string, limit int
 				OR LOWER(m.from_name) LIKE ? ESCAPE '\'
 				OR LOWER(m.from_addr) LIKE ? ESCAPE '\'
 				OR EXISTS (
-					SELECT 1 FROM message_fts f
-					WHERE f.account_id = m.account_id
-					  AND f.folder_name = m.folder_name
-					  AND f.uid_validity = m.uid_validity
-					  AND f.uid = m.uid
-					  AND f.body_plain MATCH ?
+					SELECT 1 FROM fts_hits h
+					WHERE h.uid_validity = m.uid_validity
+					  AND h.uid = m.uid
 				)
 			  )
 			ORDER BY m.received_at DESC, m.uid DESC
 			LIMIT ?
-		`, accountID, folderName, likePattern, likePattern, likePattern, ftsQuery, limit)
+		`, ftsQuery, accountID, folderName, accountID, folderName, likePattern, likePattern, likePattern, limit)
 	} else {
 		// 1-2 rune Chinese/ASCII query: trigram FTS5 cannot index <3 chars, so scan cached body_plain directly.
 		rows, err = d.sql.Query(`
@@ -196,10 +206,10 @@ func (d *DB) GetCacheSummary() (CacheSummary, error) {
 	}
 	rows, err := d.sql.Query(`
 		SELECT a.id, a.email, a.enabled,
-		       COALESCE(SUM(CASE WHEN m.body_cached = 1 THEN m.body_size_bytes ELSE 0 END), 0),
-		       COALESCE(SUM(CASE WHEN m.body_cached = 1 THEN 1 ELSE 0 END), 0)
+		       COALESCE(SUM(m.body_size_bytes), 0),
+		       COUNT(m.account_id)
 		FROM accounts a
-		LEFT JOIN messages m ON m.account_id = a.id
+		LEFT JOIN messages m ON m.account_id = a.id AND m.body_cached = 1
 		GROUP BY a.id, a.email, a.enabled
 		ORDER BY a.sort_order ASC, a.created_at ASC
 	`)
@@ -245,15 +255,21 @@ func (d *DB) EnforceCacheLimit(limitBytes int64) (int, error) {
 		limitBytes = d.GetCacheLimitBytes()
 	}
 
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var total int64
-	if err := d.sql.QueryRow(`SELECT COALESCE(SUM(body_size_bytes), 0) FROM messages WHERE body_cached = 1`).Scan(&total); err != nil {
+	if err := tx.QueryRow(`SELECT COALESCE(SUM(body_size_bytes), 0) FROM messages WHERE body_cached = 1`).Scan(&total); err != nil {
 		return 0, err
 	}
 	if total <= limitBytes {
 		return 0, nil
 	}
 
-	rows, err := d.sql.Query(`
+	rows, err := tx.Query(`
 		SELECT account_id, folder_name, uid_validity, uid, body_size_bytes
 		FROM messages
 		WHERE body_cached = 1
@@ -267,18 +283,28 @@ func (d *DB) EnforceCacheLimit(limitBytes int64) (int, error) {
 		var id MessageIdentity
 		var sz int64
 		if err := rows.Scan(&id.AccountID, &id.FolderName, &id.UIDValidity, &id.UID, &sz); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return 0, err
 		}
 		victims = append(victims, id)
 		total -= sz
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
 
 	if len(victims) == 0 {
 		return 0, nil
 	}
-	return len(victims), d.clearBodiesByIDs(victims)
+	if err := clearBodiesByIDsTx(tx, victims); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(victims), nil
 }
 
 // ClearAccountBodyCache removes cached bodies, inline resources, and body search index
@@ -288,12 +314,11 @@ func (d *DB) ClearAccountBodyCache(accountID string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM inline_resources WHERE account_id = ?`, accountID); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if err := deleteAccountFTS(tx, accountID); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if _, err := tx.Exec(`
@@ -301,7 +326,6 @@ func (d *DB) ClearAccountBodyCache(accountID string) error {
 		SET body_cached = 0, body_plain = '', body_html = '', body_size_bytes = 0, last_accessed_at = 0
 		WHERE account_id = ?
 	`, accountID); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
@@ -313,42 +337,34 @@ func (d *DB) ClearAllBodyCaches() error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM inline_resources`); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM message_fts`); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if _, err := tx.Exec(`
 		UPDATE messages
 		SET body_cached = 0, body_plain = '', body_html = '', body_size_bytes = 0, last_accessed_at = 0
 	`); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
 }
 
-func (d *DB) clearBodiesByIDs(ids []MessageIdentity) error {
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
+func clearBodiesByIDsTx(tx *sql.Tx, ids []MessageIdentity) error {
 	for _, id := range ids {
 		if _, err := tx.Exec(`
 			DELETE FROM inline_resources
 			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 		`, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		if _, err := tx.Exec(`
 			DELETE FROM message_fts
 			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 		`, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		if _, err := tx.Exec(`
@@ -356,11 +372,10 @@ func (d *DB) clearBodiesByIDs(ids []MessageIdentity) error {
 			SET body_cached = 0, body_plain = '', body_html = '', body_size_bytes = 0, last_accessed_at = 0
 			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 		`, id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func escapeLike(s string) string {
