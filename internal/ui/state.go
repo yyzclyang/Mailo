@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"mailo/internal/sample"
@@ -22,13 +21,14 @@ type AccountGroup struct {
 // State holds all application UI state for the desktop prototype, separated from
 // MyGo rendering calls so every state transition can be deterministically unit-tested.
 type State struct {
-	Groups            []*AccountGroup
-	Accounts          []*sample.Account
-	SelectedAccountID string
-	SelectedFolder    string
-	SelectedEmailKey  string
-	SearchQuery       string
-	UnreadOnly        bool // Per-folder "全部 / 未读" segmented filter pill
+	Groups              []*AccountGroup
+	Accounts            []*sample.Account
+	SelectedAccountID   string
+	SelectedFolder      string
+	SelectedEmailKey    string
+	SelectedSearchEmail *sample.Email // 搜索命中尚未加载到内存分页窗口的邮件时作为兜底对象
+	SearchQuery         string
+	UnreadOnly          bool // Per-folder "全部 / 未读" segmented filter pill
 
 	// Layout preferences (persisted in prefs.json).
 	Prefs store.LayoutPrefs
@@ -43,6 +43,7 @@ type State struct {
 	BodyLoading         bool
 	BodyLoadGen         uint64
 	BodyShownGen        uint64
+	BodyReadyGen        uint64 // 仅在正文真正成功加载展示时置为对应 gen，用于 OnFocus 重启自动已读
 	BodyHTMLMode        bool
 	BodyPlainText       string
 	BodyHTML            string
@@ -57,8 +58,6 @@ type State struct {
 	// Settings modal & prototype simulation counters.
 	SettingsOpen bool
 	simSeq       uint32
-
-	mu sync.Mutex
 }
 
 // NewPrototypeState initializes the Milestone 1 prototype state with sample accounts
@@ -111,7 +110,7 @@ func (s *State) VisibleEmails() []*sample.Email {
 	}
 	q := strings.TrimSpace(strings.ToLower(s.SearchQuery))
 	if q == "" && !s.UnreadOnly {
-		return f.Emails
+		return append([]*sample.Email(nil), f.Emails...)
 	}
 	out := make([]*sample.Email, 0, len(f.Emails))
 	for _, m := range f.Emails {
@@ -138,7 +137,7 @@ func matchEmail(m *sample.Email, q string) bool {
 	return false
 }
 
-// SelectedEmail returns the currently selected email in the active folder, or nil.
+// SelectedEmail returns the currently selected email in the active folder (or PendingNew / search fallback), or nil.
 func (s *State) SelectedEmail() *sample.Email {
 	if s.SelectedEmailKey == "" {
 		return nil
@@ -151,6 +150,17 @@ func (s *State) SelectedEmail() *sample.Email {
 		if m.Key.String() == s.SelectedEmailKey {
 			return m
 		}
+	}
+	for _, m := range s.PendingNew {
+		if m.Key.String() == s.SelectedEmailKey {
+			return m
+		}
+	}
+	if m := s.SelectedSearchEmail; m != nil &&
+		m.Key.AccountID == s.SelectedAccountID &&
+		m.Key.FolderName == f.Name &&
+		m.Key.String() == s.SelectedEmailKey {
+		return m
 	}
 	return nil
 }
@@ -229,8 +239,11 @@ func (s *State) clearSelectionAndPending() {
 // altering SelectedFolder, search/filter state, or PendingNew.
 func (s *State) clearSelectedEmailOnly() {
 	s.SelectedEmailKey = ""
+	s.SelectedSearchEmail = nil
 	s.BodyLoading = false
 	s.BodyLoadGen++
+	s.BodyShownGen = 0
+	s.BodyReadyGen = 0
 	s.BodyHTMLMode = false
 	s.BodyPlainText = ""
 	s.BodyHTML = ""
@@ -245,6 +258,8 @@ func (s *State) clearSelectedEmailOnly() {
 // delayed async responses can be verified before rendering.
 func (s *State) BeginSelectEmail(m *sample.Email) uint64 {
 	s.BodyLoadGen++
+	s.BodyShownGen = 0
+	s.BodyReadyGen = 0
 	s.BodyBlockedRemote = 0
 	s.BodyRemoteURLs = nil
 	s.BodyRemoteNotice = ""
@@ -255,10 +270,12 @@ func (s *State) BeginSelectEmail(m *sample.Email) uint64 {
 	s.BodyRemoteResources = nil
 	if m == nil {
 		s.SelectedEmailKey = ""
+		s.SelectedSearchEmail = nil
 		s.BodyLoading = false
 		return s.BodyLoadGen
 	}
 	s.SelectedEmailKey = m.Key.String()
+	s.SelectedSearchEmail = m
 	s.BodyLoading = true
 	return s.BodyLoadGen
 }
@@ -719,13 +736,36 @@ func (s *State) ReceiveNewEmails(accountID, folderName string, incoming []*sampl
 	}
 
 	isCurrent := s.SelectedAccountID == accountID && s.SelectedFolder == folderName
+	// 按 MessageKey 去重，避免历史浏览态下重叠同步事件重复推入 PendingNew 或重复叠加未读数。
+	existingKeys := make(map[string]bool, len(target.Emails)+len(s.PendingNew))
+	for _, m := range target.Emails {
+		existingKeys[m.Key.String()] = true
+	}
+	if isCurrent {
+		for _, m := range s.PendingNew {
+			existingKeys[m.Key.String()] = true
+		}
+	}
+	deduped := make([]*sample.Email, 0, len(incoming))
+	for _, m := range incoming {
+		k := m.Key.String()
+		if existingKeys[k] {
+			continue
+		}
+		existingKeys[k] = true
+		deduped = append(deduped, m)
+	}
+	if len(deduped) == 0 {
+		return
+	}
+
 	if isCurrent && !atTop {
-		s.PendingNew = append(incoming, s.PendingNew...)
+		s.PendingNew = append(deduped, s.PendingNew...)
 	} else {
-		target.Emails = append(incoming, target.Emails...)
+		target.Emails = append(deduped, target.Emails...)
 	}
 	addedUnread := 0
-	for _, m := range incoming {
+	for _, m := range deduped {
 		if m.Unread {
 			addedUnread++
 		}
@@ -759,12 +799,15 @@ func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.Me
 
 	removedUnread := 0
 	if s.SelectedAccountID == accountID && s.SelectedFolder == folderName && len(s.PendingNew) > 0 {
-		keptPending := s.PendingNew[:0]
+		keptPending := make([]*sample.Email, 0, len(s.PendingNew))
 		for _, m := range s.PendingNew {
 			if removeSet[m.Key.String()] {
 				removed++
 				if m.Unread {
 					removedUnread++
+				}
+				if s.SelectedEmailKey == m.Key.String() {
+					s.clearSelectedEmailOnly()
 				}
 				continue
 			}
@@ -773,7 +816,8 @@ func (s *State) RemoveEmailsByKey(accountID, folderName string, keys []sample.Me
 		s.PendingNew = keptPending
 	}
 
-	kept := target.Emails[:0]
+	// 分配新切片避免原地 [:0] 覆写正在被 UI 线程读取的底层数组。
+	kept := make([]*sample.Email, 0, len(target.Emails))
 	for _, m := range target.Emails {
 		if removeSet[m.Key.String()] {
 			removed++

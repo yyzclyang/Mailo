@@ -403,6 +403,15 @@ func (a *PrototypeApp) reorderFolder(accountID, srcName, targetName string, inse
 
 func (a *PrototypeApp) enqueueFolderOrderSave(job folderOrderSaveJob) {
 	a.folderOrderMu.Lock()
+	if a.folderOrderStopped {
+		a.folderOrderMu.Unlock()
+		a.mu.Lock()
+		if a.folderOrderInFlight[job.accountID] > 0 {
+			a.folderOrderInFlight[job.accountID]--
+		}
+		a.mu.Unlock()
+		return
+	}
 	a.folderOrderQueue = append(a.folderOrderQueue, job)
 	if !a.folderOrderSaving {
 		a.folderOrderSaving = true
@@ -488,6 +497,17 @@ func (a *PrototypeApp) scheduleAccountReloadAsync(accountID string) {
 
 func (a *PrototypeApp) waitFolderOrderSaves() {
 	a.folderOrderMu.Lock()
+	ch := a.folderOrderIdle
+	a.folderOrderMu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+// stopFolderOrderSaves 仅在应用退出阶段调用，停止接收新的目录排序写入并等待队列清空。
+func (a *PrototypeApp) stopFolderOrderSaves() {
+	a.folderOrderMu.Lock()
+	a.folderOrderStopped = true
 	ch := a.folderOrderIdle
 	a.folderOrderMu.Unlock()
 	if ch != nil {

@@ -863,36 +863,39 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		return
 	}
 	a.mu.Unlock()
-	recs, err := a.db.ListAccounts()
-	if err != nil {
-		return
-	}
-	var accRec *store.AccountRecord
-	for i := range recs {
-		if recs[i].ID == m.Key.AccountID {
-			accRec = &recs[i]
-			break
-		}
-	}
-	if accRec == nil {
-		return
-	}
 
+	key := m.Key
 	id := store.MessageIdentity{
-		AccountID:   m.Key.AccountID,
-		FolderName:  m.Key.FolderName,
-		UIDValidity: m.Key.UIDValidity,
-		UID:         m.Key.UID,
+		AccountID:   key.AccountID,
+		FolderName:  key.FolderName,
+		UIDValidity: key.UIDValidity,
+		UID:         key.UID,
 	}
 
-	parent := a.accountContext(accRec.ID)
-	go func(rec store.AccountRecord) {
+	parent := a.accountContext(key.AccountID)
+	go func() {
+		// 将 SQLite 查询移至后台，失败或账户不存在时按代次复位 BodyLoading 避免永远卡在加载态。
+		accRec, err := a.db.GetAccount(key.AccountID)
+		if err != nil || accRec == nil {
+			a.mu.Lock()
+			if a.state.CanCommitBody(gen, key) {
+				a.state.BodyLoading = false
+				a.state.BodyHTMLMode = false
+				if err != nil && !a.deletingAccounts[key.AccountID] {
+					a.state.BodyPlainText = "读取账户信息失败：" + err.Error()
+				}
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		rec := *accRec
 		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 
 		bodyRec, inlines, err := a.syncEngine.FetchBody(ctx, rec, id)
 		a.mu.Lock()
-		if !a.state.CanCommitBody(gen, m.Key) {
+		if !a.state.CanCommitBody(gen, key) {
 			a.mu.Unlock()
 			return
 		}
@@ -904,7 +907,7 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 				(parent.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, msync.ErrAccountUnavailable))
 			if canceledByDelete {
 				a.state.BodyPlainText = ""
-				a.recordDeleteInterruptedBodyLocked(rec.ID, m.Key, gen, rec.Enabled)
+				a.recordDeleteInterruptedBodyLocked(rec.ID, key, gen, rec.Enabled)
 			} else {
 				a.state.BodyPlainText = err.Error()
 			}
@@ -913,59 +916,74 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 			return
 		}
 
-		m.BodyCached = true
-		m.PlainText = bodyRec.BodyPlain
-		m.HTML = bodyRec.BodyHTML
-		if bodyRec.Snippet != "" {
-			m.Snippet = bodyRec.Snippet
+		// 重新定位当前权威邮件对象（避免搜索结果或后台重载后将附件/正文写回游离对象导致附件栏丢失）。
+		target := a.state.SelectedEmail()
+		if target == nil || target.Key != key {
+			target = m
 		}
-		m.InlineResources = make(map[string]webview.Resource, len(inlines))
-		for _, r := range inlines {
-			m.InlineResources[r.CID] = webview.Resource{ContentType: r.ContentType, Data: r.Data}
+		applyBodyToEmail := func(em *sample.Email) {
+			if em == nil {
+				return
+			}
+			em.BodyCached = true
+			em.PlainText = bodyRec.BodyPlain
+			em.HTML = bodyRec.BodyHTML
+			if bodyRec.Snippet != "" {
+				em.Snippet = bodyRec.Snippet
+			}
+			em.InlineResources = make(map[string]webview.Resource, len(inlines))
+			for _, r := range inlines {
+				em.InlineResources[r.CID] = webview.Resource{ContentType: r.ContentType, Data: r.Data}
+			}
+			em.Attachments = make([]sample.Attachment, 0, len(bodyRec.Attachments))
+			for _, att := range bodyRec.Attachments {
+				em.Attachments = append(em.Attachments, sample.Attachment{
+					ID:          att.ID,
+					Filename:    att.Filename,
+					ContentType: att.ContentType,
+					Size:        att.Size,
+				})
+			}
+			em.HasAttachments = len(em.Attachments) > 0
 		}
-		m.Attachments = make([]sample.Attachment, 0, len(bodyRec.Attachments))
-		for _, att := range bodyRec.Attachments {
-			m.Attachments = append(m.Attachments, sample.Attachment{
-				ID:          att.ID,
-				Filename:    att.Filename,
-				ContentType: att.ContentType,
-				Size:        att.Size,
-			})
+		applyBodyToEmail(target)
+		if target != m {
+			applyBodyToEmail(m)
 		}
-		m.HasAttachments = len(m.Attachments) > 0
 
-		useHTML := strings.TrimSpace(m.HTML) != ""
+		useHTML := strings.TrimSpace(target.HTML) != ""
 		a.state.BodyLoading = false
 		a.state.BodyHTMLMode = useHTML
-		active := a.windowActive
+		active := a.windowActive && !a.settings.AddOpen
 		enabled := rec.Enabled && !a.deletingAccounts[rec.ID]
-		isUnread := m.Unread
+		isUnread := target.Unread
 		if useHTML {
-			a.state.BodyPlainText = m.PlainText
-			a.state.BodyHTML = m.HTML
-			a.state.BodyInlines = m.InlineResources
+			a.state.BodyPlainText = target.PlainText
+			a.state.BodyHTML = target.HTML
+			a.state.BodyInlines = target.InlineResources
 			recCopy := rec
 			a.queueReaderShowLocked(pendingReaderAction{
 				kind:         readerActionShow,
 				gen:          gen,
-				key:          m.Key,
-				rawHTML:      m.HTML,
-				inlines:      m.InlineResources,
+				key:          key,
+				rawHTML:      target.HTML,
+				inlines:      target.InlineResources,
 				updateRemote: true,
 				startDwell:   enabled && isUnread,
 				dwellAccount: &recCopy,
 			})
 		} else {
-			a.state.BodyPlainText = m.PlainText
+			a.state.BodyPlainText = target.PlainText
+			a.state.BodyReadyGen = gen
 			if enabled && active && isUnread {
 				recCopy := rec
-				a.startDwellMarkReadLocked(&recCopy, m, gen)
+				a.startDwellMarkReadLocked(&recCopy, target, gen)
 			}
 		}
 		a.mu.Unlock()
 
 		a.invalidate()
-	}(*accRec)
+	}()
 }
 
 func (a *PrototypeApp) dwellDelay() time.Duration {
@@ -1082,20 +1100,23 @@ func (a *PrototypeApp) startDwellMarkReadLocked(rec *store.AccountRecord, m *sam
 	hasRealAcc := rec != nil
 	a.dwellTimer = time.AfterFunc(a.dwellDelay(), func() {
 		a.mu.Lock()
-		ok := !a.quitting && !a.deletingAccounts[m.Key.AccountID] && a.dwellGen == dwellGen && a.windowActive && a.state.CanCommitBody(gen, m.Key)
+		ok := !a.quitting && !a.settings.AddOpen && !a.deletingAccounts[m.Key.AccountID] && a.dwellGen == dwellGen && a.windowActive && a.state.CanCommitBody(gen, m.Key)
 		if !ok {
 			a.mu.Unlock()
 			return
 		}
 		current := a.state.SelectedEmail()
 		marked := current != nil && a.state.MarkReadIfEnabled(current)
-		if marked && hasRealAcc {
-			a.enqueueAcceptedSeenLocked(store.MessageIdentity{
-				AccountID:   m.Key.AccountID,
-				FolderName:  m.Key.FolderName,
-				UIDValidity: m.Key.UIDValidity,
-				UID:         m.Key.UID,
-			}, true)
+		if marked {
+			a.listDataGen++
+			if hasRealAcc {
+				a.enqueueAcceptedSeenLocked(store.MessageIdentity{
+					AccountID:   m.Key.AccountID,
+					FolderName:  m.Key.FolderName,
+					UIDValidity: m.Key.UIDValidity,
+					UID:         m.Key.UID,
+				}, true)
+			}
 		}
 		a.mu.Unlock()
 		if !marked {
@@ -1132,7 +1153,9 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 	if len(inlines) == 0 && m != nil {
 		inlines = m.InlineResources
 	}
-	ctx, cancel := context.WithTimeout(a.accountContext(acc.ID), 25*time.Second)
+	accID := acc.ID
+	targetKey := m.Key
+	ctx, cancel := context.WithTimeout(a.accountContext(accID), render.DefaultRemoteImagesBatchTimeout)
 	a.remoteImgCancel = cancel
 	a.remoteImgLoading = true
 	imgGen := a.remoteImgGen
@@ -1148,28 +1171,14 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 		a.invalidate()
 	}
 
-	recs, err := a.db.ListAccounts()
-	if err != nil {
-		cancel()
-		resetLoading()
-		return
-	}
-	var accRec *store.AccountRecord
-	for i := range recs {
-		if recs[i].ID == acc.ID {
-			accRec = &recs[i]
-			break
-		}
-	}
-	if accRec == nil || !accRec.Enabled {
-		cancel()
-		resetLoading()
-		return
-	}
-	go func(pol store.AccountRecord, targetKey sample.MessageKey) {
+	go func() {
 		defer cancel()
 		defer resetLoading()
-		policy, err := a.db.EffectivePolicy(ctx, pol, a.secrets)
+		accRec, err := a.db.GetAccount(accID)
+		if err != nil || accRec == nil || !accRec.Enabled {
+			return
+		}
+		policy, err := a.db.EffectivePolicy(ctx, *accRec, a.secrets)
 		if err != nil {
 			if ctx.Err() == nil {
 				a.setToast("读取网络策略失败：" + err.Error())
@@ -1177,7 +1186,13 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 			return
 		}
 
+		// 强制限制单封邮件远程图片批量拉取的数量与累计内存上限，避免恶意超多大图耗尽内存。
+		maxCount := render.DefaultMaxRemoteImagesPerEmail
+		if len(urls) > maxCount {
+			urls = urls[:maxCount]
+		}
 		fetched := make(map[string]webview.Resource, len(urls))
+		var totalBytes int64
 		var firstErr error
 		for _, u := range urls {
 			if ctx.Err() != nil {
@@ -1190,6 +1205,13 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 				}
 				continue
 			}
+			if totalBytes+int64(len(img.Data)) > render.DefaultMaxRemoteImagesTotalSize {
+				if firstErr == nil {
+					firstErr = errors.New("远程图片总大小超过单封邮件安全上限，已停止继续加载")
+				}
+				break
+			}
+			totalBytes += int64(len(img.Data))
 			fetched[u] = webview.Resource{
 				ContentType: img.ContentType,
 				Data:        img.Data,
@@ -1221,7 +1243,7 @@ func (a *PrototypeApp) loadRemoteImagesForCurrent() {
 		if firstErr != nil {
 			a.setToast("部分或全部远程图片未加载：" + firstErr.Error())
 		}
-	}(*accRec, m.Key)
+	}()
 }
 
 func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment) {

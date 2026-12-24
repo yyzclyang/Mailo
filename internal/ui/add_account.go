@@ -25,19 +25,33 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		a.resetAddCredentialsLocked()
 		a.settings.AddOpen = false
 		a.settings.AddStep = "email"
+		a.settings.AddEmail = ""
+		a.settings.AddCustomName = ""
+		a.settings.AddCustomURL = ""
 		a.settings.AddGroupID = ""
 		a.settings.AddShowProviders = false
 		a.settings.AddHelpOpen = false
 		a.settings.ReauthID = ""
 		a.settings.ReauthOAuth = false
+		// 关闭遮罩弹窗后，如当前前台已有未读正文则恢复 500ms 自动已读计时。
+		a.maybeRestartDwellOnFocusLocked()
 		a.mu.Unlock()
 	}
 
+	// 持锁拍摄所有与后台测试/保存协程共享的表单状态快照，消除主线程与后台协程之间的 Data Race。
+	a.mu.Lock()
 	if a.settings.AddStep == "" {
 		a.settings.AddStep = "email"
 	}
+	addOpenBuf := a.settings.AddOpen
+	addTesting := a.settings.AddTesting
+	addSaving := a.settings.AddSaving != nil
+	addOAuthURL := a.settings.AddOAuthURL
+	addError := a.settings.AddError
+	addSuccess := a.settings.AddSuccess
+	a.mu.Unlock()
 
-	dlg := ui.DialogBase(c, &a.settings.AddOpen, func(back, panel ui.Element) {
+	dlg := ui.DialogBase(c, &addOpenBuf, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.34))
 		panel.Width(444).MinHeight(388).Radius(16).Clip().
 			Background(p.Content).
@@ -157,13 +171,13 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 					})
 
 					ui.Column(c).Gap(12).Children(func() {
-						if a.settings.AddTesting {
+						if addTesting {
 							ui.Text(c, emailTrim).FontSize(13).TextColor(p.Text)
-							if a.settings.AddSaving != nil {
+							if addSaving {
 								ui.Text(c, "正在保存账户…").FontSize(13).TextColor(p.TextMuted)
 								return
 							}
-							if authURL := a.settings.AddOAuthURL; authURL != "" {
+							if authURL := addOAuthURL; authURL != "" {
 								ui.Column(c).Padding(10).Radius(10).Background(p.BannerBg).Border(1, p.SelectedBorder).Gap(6).Children(func() {
 									ui.Text(c, "正在等待浏览器完成授权…").FontSize(13).Bold().TextColor(p.Accent)
 									ui.Text(c, "请在打开的系统浏览器中登录并同意 IMAP 权限，完成后将自动返回 Mailo 并校验收件箱。").FontSize(11.5).TextColor(p.Text)
@@ -331,8 +345,8 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 						}
 
 						if editing {
-							if a.settings.AddError != "" {
-								ui.Text(c, a.settings.AddError).FontSize(12).TextColor(p.Danger)
+							if addError != "" {
+								ui.Text(c, addError).FontSize(12).TextColor(p.Danger)
 							}
 							return
 						}
@@ -353,9 +367,11 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							ui.Column(c).Gap(8).Children(func() {
 								if ui.TextInput(c.Key("add-curl"), &a.settings.AddCustomURL).Placeholder("代理链接，例如 socks5://127.0.0.1:1080").Changed() {
 									// 代理地址变化后清空旧代理凭据，避免发送到新的代理服务器。
+									a.mu.Lock()
 									a.settings.AddCustomUser = ""
 									a.settings.AddCustomPass = ""
 									a.settings.AddError = ""
+									a.mu.Unlock()
 								}
 								ui.Row(c).Gap(8).Children(func() {
 									ui.TextInput(c.Key("add-cuser"), &a.settings.AddCustomUser).Grow(1).Placeholder("代理账户（可选）")
@@ -364,11 +380,11 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							})
 						}
 
-						if a.settings.AddError != "" {
-							ui.Text(c, a.settings.AddError).FontSize(12).TextColor(p.Danger)
+						if addError != "" {
+							ui.Text(c, addError).FontSize(12).TextColor(p.Danger)
 						}
-						if a.settings.AddSuccess != "" {
-							ui.Text(c, a.settings.AddSuccess).FontSize(12).TextColor(p.Accent)
+						if addSuccess != "" {
+							ui.Text(c, addSuccess).FontSize(12).TextColor(p.Accent)
 						}
 					})
 
@@ -438,8 +454,8 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 							}
 						})
 
-						if a.settings.AddError != "" {
-							ui.Text(c, a.settings.AddError).FontSize(12).TextColor(p.Danger).Padding(2, 4, 0, 4)
+						if addError != "" {
+							ui.Text(c, addError).FontSize(12).TextColor(p.Danger).Padding(2, 4, 0, 4)
 						}
 
 						// In-place "──── 或 ──── / 选择提供商" grouped brand list.
@@ -543,7 +559,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 						ui.Text(c, "?").FontSize(13.5).Bold().TextColor(helpFg)
 					})
 				} else {
-					if a.settings.ReauthID == "" && sheetBtn("add-back", "返回", false, a.settings.AddTesting) {
+					if a.settings.ReauthID == "" && sheetBtn("add-back", "返回", false, addTesting) {
 						a.mu.Lock()
 						a.cancelAddTestLocked()
 						a.resetAddCredentialsLocked()
@@ -554,7 +570,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 
 				ui.Spacer(c)
 
-				if a.settings.AddSaving != nil {
+				if addSaving {
 					return
 				}
 				if sheetBtn("add-cancel", "取消", false, false) {
@@ -562,7 +578,7 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 				}
 
 				if step == "credentials" {
-					if a.settings.AddTesting {
+					if addTesting {
 						cancelLbl := "取消测试"
 						if a.settings.useBrowserLogin() {
 							cancelLbl = "取消授权"
@@ -592,20 +608,13 @@ func (a *PrototypeApp) addAccountModalView(c *ui.Context, p Palette) {
 		})
 	})
 	if dlg.Dismissed() {
-		if a.settings.AddSaving != nil {
-			a.settings.AddOpen = true
+		a.mu.Lock()
+		savingNow := a.settings.AddSaving != nil
+		a.mu.Unlock()
+		if savingNow {
 			return
 		}
-		a.mu.Lock()
-		a.cancelAddTestLocked()
-		a.resetAddCredentialsLocked()
-		a.settings.AddStep = "email"
-		a.settings.AddGroupID = ""
-		a.settings.AddShowProviders = false
-		a.settings.AddHelpOpen = false
-		a.settings.ReauthID = ""
-		a.settings.ReauthOAuth = false
-		a.mu.Unlock()
+		closeAdd()
 	}
 }
 
@@ -671,68 +680,82 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		return
 	}
 	form := &a.settings
+	a.mu.Lock()
 	if form.AddTesting || a.quitting {
+		a.mu.Unlock()
 		return
 	}
 	form.AddError, form.AddSuccess = "", ""
 	email := strings.TrimSpace(form.AddEmail)
-	spec, err := mail.ProviderByID(form.AddProvider)
-	if err != nil || email == "" {
-		form.AddError = "请填写邮箱地址并选择服务商"
-		return
-	}
+	provider := form.AddProvider
 	password := form.AddPassword
 	oauth := form.useBrowserLogin()
-	if oauth {
-		password = ""
-	} else if password == "" {
-		form.AddError = "请填写" + spec.AuthLabel
-		return
-	}
 	reauth, previousOAuth := form.ReauthID, form.ReauthOAuth
-	if reauth != "" {
-		a.mu.Lock()
-		deleting := a.deletingAccounts[reauth]
-		a.mu.Unlock()
-		if deleting {
-			form.AddError = "账户正在移除中，请稍候"
-			return
-		}
-	}
-	if id, dup, err := a.db.FindDuplicateAccount(spec.ID, email); err != nil {
-		form.AddError = "检查已有账户失败：" + err.Error()
-		return
-	} else if reauth != "" {
-		if id != reauth || (spec.ID != "gmail" && spec.ID != "outlook") {
-			form.AddError = "账户信息已变更，请重新打开设置"
-			return
-		}
-	} else if dup {
-		form.AddError = "该邮箱账户已添加，已定位到现有账户"
-		a.mu.Lock()
-		a.state.SelectAccount(id)
-		a.mu.Unlock()
-		a.invalidate()
-		return
-	}
 	mode := netx.NetworkMode(form.AddMode)
 	selectedGroupID := ""
 	if reauth == "" {
 		selectedGroupID = strings.TrimSpace(form.AddGroupID)
 	}
-	a.db.RetryCredentialUnlock()
 	name, raw := strings.TrimSpace(form.AddCustomName), strings.TrimSpace(form.AddCustomURL)
 	user, pass := strings.TrimSpace(form.AddCustomUser), form.AddCustomPass
+	deletingReauth := reauth != "" && a.deletingAccounts[reauth]
+	a.mu.Unlock()
+
+	setFormErr := func(msg string) {
+		a.mu.Lock()
+		form.AddError = msg
+		a.mu.Unlock()
+	}
+
+	spec, err := mail.ProviderByID(provider)
+	if err != nil || email == "" {
+		setFormErr("请填写邮箱地址并选择服务商")
+		return
+	}
+	if oauth {
+		password = ""
+	} else if password == "" {
+		setFormErr("请填写" + spec.AuthLabel)
+		return
+	}
+	if deletingReauth {
+		setFormErr("账户正在移除中，请稍候")
+		return
+	}
+	if id, dup, err := a.db.FindDuplicateAccount(spec.ID, email); err != nil {
+		setFormErr("检查已有账户失败：" + err.Error())
+		return
+	} else if reauth != "" {
+		if id != reauth || (spec.ID != "gmail" && spec.ID != "outlook") {
+			setFormErr("账户信息已变更，请重新打开设置")
+			return
+		}
+	} else if dup {
+		a.mu.Lock()
+		form.AddError = "该邮箱账户已添加，已定位到现有账户"
+		a.state.SelectAccount(id)
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+	a.db.RetryCredentialUnlock()
 	rec := store.AccountRecord{GroupID: selectedGroupID, Provider: spec.ID, UsesOAuth: oauth, Email: email, Enabled: true, NotifyBadge: true, NetworkMode: mode}
 	parent := context.Background()
 	if reauth != "" {
 		parent = a.accountContext(reauth)
 	}
 	task, cancel := context.WithCancel(parent)
+	a.mu.Lock()
+	if a.quitting || form.AddTesting {
+		a.mu.Unlock()
+		cancel()
+		return
+	}
 	form.AddTestGen++
 	gen := form.AddTestGen
 	form.AddCancel = cancel
 	form.AddTesting = true
+	a.mu.Unlock()
 	a.invalidate()
 
 	go func() {
@@ -768,11 +791,14 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		ctx, stop := context.WithTimeout(task, timeout)
 		defer stop()
 		if sess != nil && loginErr == nil {
-			mygo.RunOnMain(func() {
+			a.postMainAsync(func() {
+				a.mu.Lock()
 				if a.quitting || form.AddTestGen != gen || ctx.Err() != nil {
+					a.mu.Unlock()
 					return
 				}
 				form.AddOAuthURL = sess.AuthURL
+				a.mu.Unlock()
 				if err := mygo.Shell.OpenExternal(sess.AuthURL); err != nil {
 					a.setToast("自动打开浏览器失败，请点击「复制授权链接」手动打开")
 				}
@@ -780,14 +806,19 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 			})
 			tok, loginErr = sess.WaitAndExchange(ctx, a.dialer, policy)
 			if loginErr == nil {
-				mygo.RunOnMain(func() {
+				a.postMainAsync(func() {
+					a.mu.Lock()
 					if form.AddTestGen == gen {
 						form.AddOAuthURL = ""
-						a.invalidate()
 					}
+					a.mu.Unlock()
+					a.invalidate()
 				})
 				if loginErr = ctx.Err(); loginErr == nil {
-					_, loginErr = mail.TestOAuthLogin(ctx, a.dialer, policy, rec.Provider, email, tok.AccessToken, nil)
+					// 浏览器授权完成后用独立 30s 超时校验 IMAP，避免复用 10 分钟浏览器超时。
+					imapCtx, imapStop := context.WithTimeout(task, 30*time.Second)
+					_, loginErr = mail.TestOAuthLogin(imapCtx, a.dialer, policy, rec.Provider, email, tok.AccessToken, nil)
+					imapStop()
 				}
 			}
 		} else if loginErr == nil && ctx.Err() == nil && !oauth {
@@ -795,68 +826,75 @@ func (a *PrototypeApp) startAddAccountTestAndSave() {
 		}
 
 		var done chan struct{}
-		// 表单只在主线程更新，取消和进入保存阶段在同一线程上互斥。
-		mygo.RunOnMain(func() {
-			if a.quitting || form.AddTestGen != gen {
-				return
-			}
-			form.AddOAuthURL = ""
-			if loginErr == nil {
-				loginErr = ctx.Err()
-			}
-			if loginErr != nil {
-				form.AddCancel = nil
-				form.AddTesting = false
-				form.AddError = loginErr.Error()
-				a.invalidate()
-				return
-			}
-			done = make(chan struct{})
-			form.AddSaving = done
-			a.invalidate()
-		})
-		if done == nil {
+		// 通过 a.mu 串行化状态切换与退出检查，绝不在退出时阻塞等待主线程回调。
+		a.mu.Lock()
+		if a.quitting || form.AddTestGen != gen {
+			a.mu.Unlock()
 			return
 		}
+		form.AddOAuthURL = ""
+		if loginErr == nil {
+			loginErr = ctx.Err()
+		}
+		if loginErr != nil {
+			form.AddCancel = nil
+			form.AddTesting = false
+			form.AddError = loginErr.Error()
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		done = make(chan struct{})
+		form.AddSaving = done
+		a.mu.Unlock()
+		a.invalidate()
+
 		acc, dupID, saveErr := a.saveVerifiedAccount(task, rec, policy, password, tok)
-		// 退出只等待落盘，主线程回调不得参与等待。
+		// 退出只等待落盘，主线程回调不得参与等待；无窗口环境下兜底直接收尾不丢失状态复位。
 		close(done)
-		mygo.RunOnMain(func() {
-			if a.quitting || form.AddTestGen != gen || form.AddSaving != done {
+		finish := func() {
+			a.mu.Lock()
+			ok := !a.quitting && form.AddTestGen == gen && form.AddSaving == done
+			a.mu.Unlock()
+			if !ok {
 				return
 			}
 			a.finishAddAccount(acc, dupID, saveErr)
-		})
+		}
+		if !a.postMainAsync(finish) {
+			finish()
+		}
 	}()
 }
 
 func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, saveErr error) {
 	form := &a.settings
+	a.mu.Lock()
 	form.AddSaving = nil
 	form.AddCancel = nil
 	form.AddTesting = false
 	if saveErr != nil {
 		if errors.Is(saveErr, store.ErrGroupNotFound) {
 			form.AddGroupID = ""
+			a.mu.Unlock()
 			a.ReloadAccountsFromDB()
 			a.mu.Lock()
 			remainingGroups := len(a.state.Groups)
-			a.mu.Unlock()
 			if remainingGroups > 0 {
 				form.AddError = "所选分组已被删除，请重新选择所属分组"
 			} else {
 				form.AddError = "所选分组已被删除，当前已无分组；再次确认后该邮箱将添加到「未分组」"
 			}
+			a.mu.Unlock()
 			a.invalidate()
 			return
 		}
 		form.AddError = saveErr.Error()
 		if errors.Is(saveErr, store.ErrDuplicateAccount) && dupID != "" {
 			form.AddError = "该邮箱账户已存在，已定位到现有账户"
-			a.mu.Lock()
 			a.state.SelectAccount(dupID)
-			a.mu.Unlock()
 		}
+		a.mu.Unlock()
 		a.invalidate()
 		return
 	}
@@ -869,17 +907,20 @@ func (a *PrototypeApp) finishAddAccount(acc store.AccountRecord, dupID string, s
 	editing := form.ReauthID != ""
 	if editing {
 		form.ReauthID = ""
+	} else {
+		a.useSampleFallback = false
+		a.pendingSelectAccountID = acc.ID
+	}
+	a.maybeRestartDwellOnFocusLocked()
+	a.mu.Unlock()
+
+	if editing {
 		if a.scheduler != nil {
 			a.scheduler.CancelAccount(acc.ID)
 		} else if a.syncEngine != nil {
 			a.syncEngine.CancelAccount(acc.ID)
 		}
 		a.setAccountConnError(acc.ID, "")
-	} else {
-		a.mu.Lock()
-		a.useSampleFallback = false
-		a.pendingSelectAccountID = acc.ID
-		a.mu.Unlock()
 	}
 	a.ReloadAccountsFromDB()
 	if !editing {

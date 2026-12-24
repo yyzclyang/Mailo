@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,22 +154,23 @@ type PrototypeApp struct {
 	seenSaveQueue               []seenSaveJob
 	seenSaveRunning             bool
 	seenSaveIdle                chan struct{}
-	folderOrderGen           map[string]uint64
-	folderOrderPersistedGen map[string]uint64
-	folderOrderInFlight     map[string]int
-	folderReloadPending     map[string]bool
-	manualFolderSyncing     map[string]bool
-	pendingListScrollReset  bool
-	folderOrderMu           sync.Mutex
-	folderOrderQueue        []folderOrderSaveJob
-	folderOrderSaving       bool
-	folderOrderIdle         chan struct{}
-	folderReloadWG          sync.WaitGroup
-	saveFolderOrderFn       func(accountID, parentKey string, orderedNames []string) error
-	onAfterLoadFoldersDB    func(accountID string)
-	onAfterHistoryDB        func(accountID string)
-	onAccountReloadStart    func(accountID string)
-	trayRefreshCh           chan struct{}
+	folderOrderGen              map[string]uint64
+	folderOrderPersistedGen     map[string]uint64
+	folderOrderInFlight         map[string]int
+	folderReloadPending         map[string]bool
+	manualFolderSyncing         map[string]bool
+	pendingListScrollReset      bool
+	folderOrderMu               sync.Mutex
+	folderOrderQueue            []folderOrderSaveJob
+	folderOrderSaving           bool
+	folderOrderStopped          bool
+	folderOrderIdle             chan struct{}
+	folderReloadWG              sync.WaitGroup
+	saveFolderOrderFn           func(accountID, parentKey string, orderedNames []string) error
+	onAfterLoadFoldersDB        func(accountID string)
+	onAfterHistoryDB            func(accountID string)
+	onAccountReloadStart        func(accountID string)
+	trayRefreshPending          bool
 
 	// 同账户缓存回读与历史增量刷新共享的串行/代次控制（防并发双读、历史旧快照覆盖新树及丢补刷）。
 	accountLoadActive map[string]bool
@@ -180,10 +182,16 @@ type PrototypeApp struct {
 	pendingReaderAction *pendingReaderAction
 	onFlushReaderAction func(pendingReaderAction)
 
-	// Cached SQLite FTS search results (queried outside a.mu so UI frames never block on disk I/O).
-	listDataGen     uint64
-	searchCacheKey  string
-	searchCacheData []*sample.Email
+	// Cached SQLite FTS search results (queried asynchronously with debounce outside a.mu so UI frames never block on disk I/O).
+	listDataGen         uint64
+	searchInputBuf      string
+	searchCacheKey      string
+	searchCacheData     []*sample.Email
+	searchInFlightKey   string
+	searchFailedKey     string
+	searchGen           uint64
+	searchDebounceTimer *time.Timer
+	searchWG            sync.WaitGroup
 
 	// 500ms dwell timer for marking read (dwellDuration 可在测试中覆写以加速验证).
 	dwellTimer    *time.Timer
@@ -277,6 +285,7 @@ func (a *PrototypeApp) Setup() error {
 		}
 		a.cancelDwellLocked()
 		a.cancelRemoteImageFetchLocked()
+		a.cancelSearchLocked()
 		sw := a.settingsWin
 		a.settingsWin = nil
 		a.mu.Unlock()
@@ -295,7 +304,9 @@ func (a *PrototypeApp) Setup() error {
 			a.scheduler.FlushBeforeQuit(2 * time.Second)
 		}
 		a.waitAccountGroupSaves()
-		a.waitFolderOrderSaves()
+		a.stopFolderOrderSaves()
+		a.waitFolderOrderReloads()
+		a.searchWG.Wait()
 		a.savePrefs()
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -343,10 +354,13 @@ func (a *PrototypeApp) onReady() {
 		winOpts.Position = &mygo.Point{X: *prefs.WindowX, Y: *prefs.WindowY}
 	}
 
-	a.win = mygo.NewWindow(winOpts)
+	win := mygo.NewWindow(winOpts)
+	a.mu.Lock()
+	a.win = win
+	a.mu.Unlock()
 
 	reader, err := webview.NewReader(
-		a.win,
+		win,
 		func(opened string) {
 			a.setToast("已在系统浏览器打开链接")
 		},
@@ -355,7 +369,12 @@ func (a *PrototypeApp) onReady() {
 		},
 	)
 	if err == nil {
+		a.mu.Lock()
 		a.reader = reader
+		a.mu.Unlock()
+	} else {
+		log.Printf("mailo/ui: initialize isolated webview reader failed: %v", err)
+		a.setToast("邮件渲染视图初始化失败，将降级为纯文本展示")
 	}
 
 	a.win.OnClose(func(e *mygo.CloseEvent) {
@@ -376,6 +395,7 @@ func (a *PrototypeApp) onReady() {
 	a.win.OnFocus(func() {
 		a.mu.Lock()
 		a.windowActive = true
+		a.maybeRestartDwellOnFocusLocked()
 		a.mu.Unlock()
 	})
 	a.win.OnMove(func() { a.savePrefs() })
@@ -395,14 +415,28 @@ func (a *PrototypeApp) onReady() {
 // ShowMainWindow restores the Dock icon and brings the main window to the foreground.
 // Safe to call from any goroutine (including the single-instance activation socket).
 func (a *PrototypeApp) ShowMainWindow() {
-	if a.win == nil {
+	a.mu.Lock()
+	win := a.win
+	quitting := a.quitting
+	a.mu.Unlock()
+	if win == nil || quitting {
 		return
 	}
-	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
-	a.win.Show()
-	a.win.Focus()
-	mygo.App.Focus()
-	a.win.Invalidate()
+	show := func() {
+		a.mu.Lock()
+		w := a.win
+		q := a.quitting
+		a.mu.Unlock()
+		if w == nil || q {
+			return
+		}
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
+		w.Show()
+		w.Focus()
+		mygo.App.Focus()
+		w.Invalidate()
+	}
+	a.postMainAsync(show)
 }
 
 // HideToMenuBar hides the main window and Dock icon while keeping the menu bar tray active.
@@ -613,13 +647,10 @@ func (a *PrototypeApp) scheduleAppMenuRefresh() {
 		return
 	}
 
+	// postMainAsync 失败（无窗口/退出中）时绝不在后台协程直接调用 SetMenu，避免与主线程退出互等死锁。
 	a.mu.Lock()
 	a.menuRefreshPending = false
-	ready := a.menuInstalled && !a.quitting
 	a.mu.Unlock()
-	if ready {
-		a.installAppMenu()
-	}
 }
 
 func (a *PrototypeApp) setupTray() {
@@ -631,12 +662,9 @@ func (a *PrototypeApp) setupTray() {
 	if err != nil {
 		return
 	}
+	a.mu.Lock()
 	a.tray = tray
-	if a.trayRefreshCh == nil {
-		ch := make(chan struct{}, 1)
-		a.trayRefreshCh = ch
-		go a.runTrayRefreshLoop(ch)
-	}
+	a.mu.Unlock()
 	a.refreshTray()
 }
 
@@ -655,21 +683,39 @@ type trayGroupSnap struct {
 	Accounts []trayAccountSnap
 }
 
-// refreshTray schedules a non-blocking menu bar update so background workers and
-// folder-order persistence never block on MyGo's synchronous main-thread dispatch (preventing quit deadlocks).
+// refreshTray 通过主线程异步投递合并刷新菜单栏，避免后台协程调用 Tray.SetTitle/SetMenu
+// 触发 onMain 同步等待主线程并在 OnBeforeQuit 时形成 AB-BA 死锁。
 func (a *PrototypeApp) refreshTray() {
-	if a.tray == nil || a.trayRefreshCh == nil {
+	a.mu.Lock()
+	if a.quitting || a.tray == nil || a.trayRefreshPending {
+		a.mu.Unlock()
 		return
 	}
-	select {
-	case a.trayRefreshCh <- struct{}{}:
-	default:
+	a.trayRefreshPending = true
+	a.mu.Unlock()
+
+	if !a.postMainAsync(func() {
+		a.mu.Lock()
+		a.trayRefreshPending = false
+		ready := !a.quitting && a.tray != nil
+		a.mu.Unlock()
+		if !ready {
+			return
+		}
+		a.applyTrayRefresh()
+	}) {
+		a.mu.Lock()
+		a.trayRefreshPending = false
+		a.mu.Unlock()
 	}
 }
 
-func (a *PrototypeApp) runTrayRefreshLoop(ch <-chan struct{}) {
-	for range ch {
-		a.applyTrayRefresh()
+func (a *PrototypeApp) cancelSearchLocked() {
+	a.searchGen++
+	a.searchInFlightKey = ""
+	if a.searchDebounceTimer != nil {
+		a.searchDebounceTimer.Stop()
+		a.searchDebounceTimer = nil
 	}
 }
 
@@ -834,24 +880,36 @@ func (a *PrototypeApp) savePrefs() {
 		return
 	}
 	a.mu.Lock()
-	p := a.state.Prefs
-	p.SidebarWidth = int(a.sidebarWidth)
-	p.ListWidth = int(a.listWidth)
+	win := a.win
+	sw := int(a.sidebarWidth)
+	lw := int(a.listWidth)
 	a.mu.Unlock()
 
-	if a.win != nil {
-		b := a.win.Bounds()
+	var (
+		hasBounds bool
+		bx, by    int
+		bw, bh    int
+	)
+	if win != nil {
+		b := win.Bounds()
 		if b.Width >= store.MinWindowWidth && b.Height >= store.MinWindowHeight {
-			x, y := b.X, b.Y
-			p.WindowX = &x
-			p.WindowY = &y
-			p.WindowWidth = b.Width
-			p.WindowHeight = b.Height
+			hasBounds = true
+			bx, by, bw, bh = b.X, b.Y, b.Width, b.Height
 		}
 	}
 
+	// 仅回写窗口几何与栏宽，避免覆盖期间并发修改的 ThemeMode / SidebarCollapsed 等偏好字段。
 	a.mu.Lock()
-	a.state.Prefs = p
+	a.state.Prefs.SidebarWidth = sw
+	a.state.Prefs.ListWidth = lw
+	if hasBounds {
+		x, y := bx, by
+		a.state.Prefs.WindowX = &x
+		a.state.Prefs.WindowY = &y
+		a.state.Prefs.WindowWidth = bw
+		a.state.Prefs.WindowHeight = bh
+	}
+	p := a.state.Prefs
 	a.mu.Unlock()
 	_ = a.prefsStore.Save(p)
 }
@@ -934,7 +992,12 @@ func (a *PrototypeApp) triggerToggleRead() {
 	m := a.state.SelectedEmail()
 	changed := a.state.ToggleSelectedRead()
 	if changed && m != nil {
+		a.listDataGen++
 		a.cancelDwellLocked()
+		// 手动切回未读后取消本代阅读的自动标已读资格，防止之后切窗聚焦或开关弹窗违背意愿自动标回已读。
+		if m.Unread {
+			a.state.BodyReadyGen = 0
+		}
 		a.enqueueAcceptedSeenLocked(store.MessageIdentity{
 			AccountID:   m.Key.AccountID,
 			FolderName:  m.Key.FolderName,
@@ -1020,6 +1083,8 @@ func (a *PrototypeApp) openSettings() {
 		a.state.SettingsOpen = false
 		a.clearSettingsAccountDetailLocked()
 		a.clearSettingsDeleteErrorsLocked()
+		a.settings.GlobalPass = ""
+		a.settings.GlobalPassTouched = false
 		a.cancelAddTestLocked()
 		a.mu.Unlock()
 		a.invalidate()
@@ -1050,6 +1115,8 @@ func (a *PrototypeApp) closeSettingsWindow() {
 	a.state.SettingsOpen = false
 	a.clearSettingsAccountDetailLocked()
 	a.clearSettingsDeleteErrorsLocked()
+	a.settings.GlobalPass = ""
+	a.settings.GlobalPassTouched = false
 	a.cancelAddTestLocked()
 	a.mu.Unlock()
 	if sw != nil {
@@ -1068,11 +1135,15 @@ func (a *PrototypeApp) openAddAccountWithGroup(groupID string) {
 		a.mu.Unlock()
 		return
 	}
+	// 打开「添加账户」弹窗会遮挡正文，立即取消自动已读计时以遵守“前台连续显示半秒”约束。
+	a.cancelDwellLocked()
 	sw := a.settingsWin
 	a.settingsWin = nil
 	a.state.SettingsOpen = false
 	a.clearSettingsAccountDetailLocked()
 	a.clearSettingsDeleteErrorsLocked()
+	a.settings.GlobalPass = ""
+	a.settings.GlobalPassTouched = false
 	a.cancelAddTestLocked()
 	a.settings.AddOpen = true
 	a.settings.ReauthID = ""
@@ -1138,12 +1209,13 @@ func nextThemeMode(cur string) string {
 }
 
 func (a *PrototypeApp) invalidate() {
-	if a.win != nil {
-		a.win.Invalidate()
-	}
 	a.mu.Lock()
+	win := a.win
 	sw := a.settingsWin
 	a.mu.Unlock()
+	if win != nil {
+		win.Invalidate()
+	}
 	if sw != nil {
 		sw.Invalidate()
 	}
@@ -1215,7 +1287,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyHTMLMode = useHTML
 		enabled := acc != nil && acc.Enabled && !a.deletingAccounts[acc.ID]
-		active := a.windowActive
+		active := a.windowActive && !a.settings.AddOpen
 		if useHTML {
 			a.state.BodyPlainText = m.PlainText
 			a.state.BodyHTML = m.HTML
@@ -1232,6 +1304,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 			})
 		} else {
 			a.state.BodyPlainText = m.PlainText
+			a.state.BodyReadyGen = gen
 			if enabled && active && m.Unread {
 				a.startDwellMarkReadLocked(nil, m, gen)
 			}
@@ -1396,26 +1469,61 @@ func (a *PrototypeApp) finishHTMLLoad(gen uint64, key sample.MessageKey, ok bool
 		a.state.BodyHTMLMode = false
 		a.state.BodyRemoteURLs = nil
 		a.state.BodyBlockedRemote = 0
-		if strings.TrimSpace(a.state.BodyPlainText) == "" {
-			a.state.BodyPlainText = render.SanitizeHTML(a.state.BodyHTML, render.SanitizeOptions{}).PlainText
-			if strings.TrimSpace(a.state.BodyPlainText) == "" {
-				a.state.BodyPlainText = "正文加载失败，请重新打开邮件"
-			}
-		}
+		needFallbackPlain := strings.TrimSpace(a.state.BodyPlainText) == ""
+		rawHTML := a.state.BodyHTML
 		a.queueReaderClearLocked(gen)
 		a.mu.Unlock()
+
+		// 避免持有全局 a.mu 期间对大 HTML 执行同步净化。
+		if needFallbackPlain {
+			fallback := strings.TrimSpace(render.SanitizeHTML(rawHTML, render.SanitizeOptions{}).PlainText)
+			if fallback == "" {
+				fallback = "正文加载失败，请重新打开邮件"
+			}
+			a.mu.Lock()
+			if !a.quitting && a.state.CanCommitBody(gen, key) && !a.state.BodyHTMLMode && strings.TrimSpace(a.state.BodyPlainText) == "" {
+				a.state.BodyPlainText = fallback
+			}
+			a.mu.Unlock()
+		}
 		a.invalidate()
 		return
 	}
 	if a.state.BodyShownGen != gen {
 		a.state.BodyShownGen = gen
-		if m := a.state.SelectedEmail(); m != nil && m.Unread && a.windowActive && a.htmlDwellGen == gen {
+		a.state.BodyReadyGen = gen
+		if m := a.state.SelectedEmail(); m != nil && m.Unread && a.windowActive && !a.settings.AddOpen && a.htmlDwellGen == gen {
 			a.startDwellMarkReadLocked(a.htmlDwellAcc, m, gen)
 		}
 		a.htmlDwellGen = 0
 		a.htmlDwellAcc = nil
 	}
 	a.mu.Unlock()
+}
+
+// maybeRestartDwellOnFocusLocked 窗口重新获得焦点且未被弹窗遮挡时，仅在当前正文已成功展示的前提下重启半秒已读计时。
+func (a *PrototypeApp) maybeRestartDwellOnFocusLocked() {
+	if a.quitting || !a.windowActive || a.settings.AddOpen || a.dwellTimer != nil {
+		return
+	}
+	acc := a.state.CurrentAccount()
+	m := a.state.SelectedEmail()
+	if acc == nil || !acc.Enabled || a.deletingAccounts[acc.ID] || m == nil || !m.Unread {
+		return
+	}
+	gen := a.state.BodyLoadGen
+	if gen == 0 || a.state.BodyLoading || a.state.BodyReadyGen != gen || !a.state.CanCommitBody(gen, m.Key) {
+		return
+	}
+	if a.state.BodyHTMLMode && a.state.BodyShownGen != gen {
+		return
+	}
+	if a.useSampleFallback {
+		a.startDwellMarkReadLocked(nil, m, gen)
+		return
+	}
+	rec := store.AccountRecord{ID: acc.ID, Enabled: acc.Enabled}
+	a.startDwellMarkReadLocked(&rec, m, gen)
 }
 
 // clearReader clears the WebView immediately; MUST only be called from the UI/main thread.

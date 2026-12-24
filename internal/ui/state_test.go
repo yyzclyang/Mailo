@@ -402,3 +402,111 @@ func TestServerUnreadTotalPreservedAcrossLocalReadAndRefresh(t *testing.T) {
 		t.Fatalf("expected unread 123 preserved after FlushPendingNew, got %d", inbox.UnreadCount)
 	}
 }
+
+func TestAddAccountModalCancelsDwellAndClearMemoryCache(t *testing.T) {
+	prefs := store.NewPrefsStore(t.TempDir())
+	app := NewPrototypeApp(prefs)
+	app.dwellDuration = 20 * time.Millisecond
+
+	app.mu.Lock()
+	inbox := app.state.CurrentFolder()
+	var unread *sample.Email
+	for _, m := range inbox.Emails {
+		if m.Unread {
+			unread = m
+			break
+		}
+	}
+	if unread == nil {
+		app.mu.Unlock()
+		t.Fatalf("expected unread sample email")
+	}
+	gen := app.state.BeginSelectEmail(unread)
+	app.startDwellMarkReadLocked(nil, unread, gen)
+	app.mu.Unlock()
+
+	// 打开添加账户弹窗遮挡正文后，必须立即取消自动标已读计时。
+	app.openAddAccount()
+	time.Sleep(50 * time.Millisecond)
+
+	app.mu.Lock()
+	stillUnread := unread.Unread
+	app.mu.Unlock()
+	if !stillUnread {
+		t.Fatalf("expected email to remain unread while add-account modal covers the reader")
+	}
+
+	// 验证清理缓存后，已暂停账户内存中残留的 BodyCached/HTML/PlainText 被清零。
+	app.mu.Lock()
+	acc := app.state.CurrentAccount()
+	acc.Enabled = false
+	unread.BodyCached = true
+	unread.PlainText = "cached offline body"
+	unread.HTML = "<p>cached</p>"
+	app.mu.Unlock()
+
+	app.clearCachedBodiesInMemory(acc.ID)
+
+	app.mu.Lock()
+	if unread.BodyCached || unread.PlainText != "" || unread.HTML != "" {
+		app.mu.Unlock()
+		t.Fatalf("expected in-memory body cache cleared for paused account")
+	}
+	app.mu.Unlock()
+}
+
+func TestReceiveNewEmailsDeduplicatesPendingNewAndSelectedEmailFallback(t *testing.T) {
+	st := NewPrototypeState(store.DefaultLayoutPrefs())
+	acc := st.CurrentAccount()
+	inbox := st.CurrentFolder()
+	inbox.UnreadKnown = true
+	inbox.UnreadCount = 10
+
+	msg := &sample.Email{
+		Key:     sample.MessageKey{AccountID: acc.ID, FolderName: inbox.Name, UIDValidity: 1, UID: 9999},
+		Subject: "去重测试",
+		Unread:  true,
+	}
+	st.ReceiveNewEmails(acc.ID, inbox.Name, []*sample.Email{msg}, false)
+	st.ReceiveNewEmails(acc.ID, inbox.Name, []*sample.Email{msg}, false)
+
+	if len(st.PendingNew) != 1 || inbox.UnreadCount != 11 {
+		t.Fatalf("expected deduplicated PendingNew=1 and UnreadCount=11, got pending=%d unread=%d", len(st.PendingNew), inbox.UnreadCount)
+	}
+	st.SelectedEmailKey = msg.Key.String()
+	if got := st.SelectedEmail(); got == nil || got.Key != msg.Key {
+		t.Fatalf("expected SelectedEmail to resolve buffered PendingNew email, got %+v", got)
+	}
+}
+
+func TestManualMarkUnreadDoesNotAutoMarkReadOnRefocus(t *testing.T) {
+	prefs := store.NewPrefsStore(t.TempDir())
+	app := NewPrototypeApp(prefs)
+	app.dwellDuration = 20 * time.Millisecond
+
+	app.mu.Lock()
+	inbox := app.state.CurrentFolder()
+	msg := inbox.Emails[0]
+	msg.Unread = false
+	gen := app.state.BeginSelectEmail(msg)
+	app.state.BodyLoading = false
+	app.state.BodyReadyGen = gen
+	app.mu.Unlock()
+
+	// 用户手动标为未读后，即使窗口失焦再聚焦，也不得自动标回已读。
+	app.triggerToggleRead()
+	app.mu.Lock()
+	app.windowActive = false
+	app.cancelDwellLocked()
+	app.windowActive = true
+	app.maybeRestartDwellOnFocusLocked()
+	app.mu.Unlock()
+
+	time.Sleep(50 * time.Millisecond)
+	app.mu.Lock()
+	stillUnread := msg.Unread
+	app.mu.Unlock()
+	if !stillUnread {
+		t.Fatalf("manually marked unread email must not be auto-marked read on window refocus")
+	}
+}

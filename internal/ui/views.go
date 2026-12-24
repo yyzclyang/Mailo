@@ -126,19 +126,31 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 				AlignItems(ui.Center).
 				Children(func() {
 					ui.Icon(c, svgSearch).FontSize(13).TextColor(p.TextSub).Shrink(0)
-					ui.TextInputBase(c.Key("search"), &a.state.SearchQuery).
+					// 主线程绑定本地缓冲并以 CAS 写回 a.state.SearchQuery，消除竞态且不覆盖后台切账户清空。
+					a.mu.Lock()
+					prevQuery := a.state.SearchQuery
+					a.searchInputBuf = prevQuery
+					a.mu.Unlock()
+					ui.TextInputBase(c.Key("search"), &a.searchInputBuf).
 						Bind(&a.searchHandle).
 						Grow(1).
 						FontSize(12.5).
 						TextColor(p.Text).
 						Placeholder(searchPlaceholder).
 						Label("搜索邮件")
-					if a.state.SearchQuery != "" {
+					if a.searchInputBuf != "" {
 						if iconAction(c, "tb-clear-search", svgClose, "清除搜索", false, p) {
-							a.state.SearchQuery = ""
+							a.searchInputBuf = ""
 						}
 					} else {
 						ui.Text(c, "⌘F").FontSize(11).TextColor(p.TextSub).Shrink(0)
+					}
+					if a.searchInputBuf != prevQuery {
+						a.mu.Lock()
+						if a.state.SearchQuery == prevQuery {
+							a.state.SearchQuery = a.searchInputBuf
+						}
+						a.mu.Unlock()
 					}
 				})
 
@@ -856,7 +868,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 							if fSnap.Collapsed {
 								chevIcon = svgChevronRight
 							}
-							chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
+							chev := ui.Row(c.Key("f-exp-"+accSnap.ID+"-"+fSnap.Name)).
 								Width(arrowWidth).Height(18).Radius(5).
 								Margin(0, -arrowShift, 0, arrowShift).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
@@ -918,7 +930,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 								chevIcon = svgChevronRight
 							}
 							// 箭头热区独立于文件夹图标。
-							chev := ui.Row(c.Key("f-exp-" + accSnap.ID + "-" + fSnap.Name)).
+							chev := ui.Row(c.Key("f-exp-"+accSnap.ID+"-"+fSnap.Name)).
 								Width(arrowWidth).Height(20).Radius(5).
 								Margin(0, -arrowShift, 0, arrowShift).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
@@ -1459,44 +1471,104 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 	dataGen := a.listDataGen
 	needDBSearch := !useSample && a.db != nil && acc != nil && folder != nil && !folder.NeedsRecheck && query != ""
 	var searchKey string
+	var searchLoading bool
 	var emails []*sample.Email
 	if needDBSearch {
 		searchKey = fmt.Sprintf("%s\x00%s\x00%s\x00%v\x00%d", acc.ID, folder.Name, query, unreadOnly, dataGen)
 		if a.searchCacheKey == searchKey {
-			emails = a.searchCacheData
-			needDBSearch = false
+			emails = append([]*sample.Email(nil), a.searchCacheData...)
+		} else if a.searchFailedKey == searchKey {
+			// 本代查询已失败，降级使用内存过滤，避免每帧重绘触发无限重试风暴。
+			emails = a.state.VisibleEmails()
+		} else {
+			// 先展示内存过滤结果，同时用 120ms 防抖在后台执行 SQLite FTS 查询，避免连续击键占满单连接。
+			emails = a.state.VisibleEmails()
+			searchLoading = true
+			if a.searchInFlightKey != searchKey {
+				a.searchGen++
+				sGen := a.searchGen
+				a.searchInFlightKey = searchKey
+				accID := acc.ID
+				fName := folder.Name
+				qCopy := query
+				uCopy := unreadOnly
+				kCopy := searchKey
+				dGen := dataGen
+				if a.searchDebounceTimer != nil {
+					a.searchDebounceTimer.Stop()
+				}
+				a.searchDebounceTimer = time.AfterFunc(120*time.Millisecond, func() {
+					a.mu.Lock()
+					if a.quitting || a.searchGen != sGen {
+						a.mu.Unlock()
+						return
+					}
+					a.searchWG.Add(1)
+					a.mu.Unlock()
+					defer a.searchWG.Done()
+
+					found, err := a.db.SearchFolderMessages(accID, fName, qCopy, 200)
+					a.mu.Lock()
+					if a.quitting || a.searchGen != sGen {
+						a.mu.Unlock()
+						return
+					}
+					a.searchInFlightKey = ""
+					if err != nil {
+						a.searchFailedKey = kCopy
+						a.mu.Unlock()
+						a.invalidate()
+						return
+					}
+					curF := a.state.CurrentFolder()
+					if a.listDataGen == dGen && curF != nil && !curF.NeedsRecheck && a.state.SelectedAccountID == accID && curF.Name == fName {
+						// 优先复用当前内存权威对象（已同步最新本地已读/未读状态），避免与异步写库竞态产生闪回。
+						memByKey := make(map[string]*sample.Email, len(curF.Emails)+len(a.state.PendingNew))
+						for _, em := range curF.Emails {
+							if em != nil {
+								memByKey[em.Key.String()] = em
+							}
+						}
+						for _, em := range a.state.PendingNew {
+							if em != nil {
+								memByKey[em.Key.String()] = em
+							}
+						}
+						res := make([]*sample.Email, 0, len(found))
+						for _, m := range found {
+							uiMsg := storeMessageToUI(m)
+							if existing, ok := memByKey[uiMsg.Key.String()]; ok {
+								uiMsg = existing
+							}
+							if uCopy && !uiMsg.Unread {
+								continue
+							}
+							res = append(res, uiMsg)
+						}
+						a.searchCacheKey = kCopy
+						a.searchCacheData = res
+						a.searchFailedKey = ""
+					}
+					a.mu.Unlock()
+					a.invalidate()
+				})
+			}
 		}
 	} else {
+		if a.searchInFlightKey != "" || a.searchDebounceTimer != nil {
+			a.cancelSearchLocked()
+		}
+		a.searchFailedKey = ""
 		emails = a.state.VisibleEmails()
 	}
 	pendingCount := len(a.state.PendingNew)
-	if !needDBSearch {
-		a.listSelected = a.state.SelectedIndex(emails)
+	a.listSelected = a.state.SelectedIndex(emails)
+	// 搜索中或列表为空时及时清零滚动位置快照，避免过期的 listScrollSnapshotY 误导后台同步新邮件判定。
+	if query != "" || len(emails) == 0 {
+		a.listScrollSnapshotY = 0
+		a.listScrollSnapshotMaxY = 0
 	}
 	a.mu.Unlock()
-
-	// Execute SQLite FTS search OUTSIDE a.mu so background goroutines and UI state never contend on disk I/O.
-	if needDBSearch {
-		if found, err := a.db.SearchFolderMessages(acc.ID, folder.Name, query, 200); err == nil {
-			emails = make([]*sample.Email, 0, len(found))
-			for _, m := range found {
-				if unreadOnly && !m.Unread {
-					continue
-				}
-				emails = append(emails, storeMessageToUI(m))
-			}
-		}
-		a.mu.Lock()
-		curF := a.state.CurrentFolder()
-		if a.listDataGen == dataGen && curF != nil && !curF.NeedsRecheck && a.state.SelectedAccountID == acc.ID && curF.Name == folder.Name {
-			a.searchCacheKey = searchKey
-			a.searchCacheData = emails
-		} else {
-			emails = a.state.VisibleEmails()
-		}
-		a.listSelected = a.state.SelectedIndex(emails)
-		a.mu.Unlock()
-	}
 
 	ui.Column(c).Fill().Background(p.Content).Children(func() {
 		// List header: bold folder title on left + "全部 / 未读" segmented pill on right.
@@ -1587,7 +1659,9 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 
 		if len(emails) == 0 {
 			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Padding(24).Gap(6).Children(func() {
-				if query != "" {
+				if searchLoading {
+					ui.Text(c, "正在搜索已缓存邮件…").FontSize(13).TextColor(p.TextMuted)
+				} else if query != "" {
 					ui.Text(c, "未在已缓存邮件中找到匹配结果").FontSize(13).TextColor(p.Text)
 					ui.Text(c, "更早的历史邮件可能尚未加载").FontSize(12).TextColor(p.TextMuted)
 				} else if unreadOnly {
@@ -1630,10 +1704,17 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 				Grow(1).
 				Rows(func(r ui.ListRow) {
 					m := emails[r.Index]
+					// 在单次锁内拷贝全部可变邮件展示字段，避免与后台正文加载产生 Data Race。
 					a.mu.Lock()
 					isUnread := m.Unread
+					fromName := m.FromName
+					fromAddr := m.FromAddr
+					subject := m.Subject
+					snippet := m.Snippet
+					hasAtt := m.HasAttachments
+					receivedAt := m.ReceivedAt
 					a.mu.Unlock()
-					initial, avColor := SenderAvatar(m.FromName, m.FromAddr)
+					initial, avColor := SenderAvatar(fromName, fromAddr)
 
 					ui.Row(r.Context).WidthPercent(100).Padding(2, 8).Children(func() {
 						card := ui.Row(r.Context).
@@ -1668,25 +1749,25 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 							// 3-line text stack: Sender + Time / Subject + Paperclip / Snippet
 							ui.Column(r.Context).Grow(1).MinWidth(0).Gap(2).Children(func() {
 								ui.Row(r.Context).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-									sender := ui.Text(r.Context, m.FromName).FontSize(13).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
+									sender := ui.Text(r.Context, fromName).FontSize(13).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
 									if isUnread {
 										sender.Bold()
 									}
-									ui.Text(r.Context, formatShortTime(m.ReceivedAt)).FontSize(11).TextColor(p.TextSub).Shrink(0)
+									ui.Text(r.Context, formatShortTime(receivedAt)).FontSize(11).TextColor(p.TextSub).Shrink(0)
 								})
 
 								ui.Row(r.Context).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
-									subj := ui.Text(r.Context, m.Subject).FontSize(12.5).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
+									subj := ui.Text(r.Context, subject).FontSize(12.5).TextColor(p.Text).SingleLine().MinWidth(0).Grow(1)
 									if isUnread {
 										subj.Bold()
 									}
-									if m.HasAttachments {
+									if hasAtt {
 										ui.Icon(r.Context, svgPaperclip).FontSize(12).TextColor(p.TextSub).Shrink(0)
 									}
 								})
 
-								if m.Snippet != "" {
-									ui.Text(r.Context, m.Snippet).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0)
+								if snippet != "" {
+									ui.Text(r.Context, snippet).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0)
 								}
 							})
 						})
@@ -1806,6 +1887,27 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 	lightPaper := a.state.LightPaperBg
 	paused := acc != nil && !acc.Enabled
 	deleting := acc != nil && a.deletingAccounts[acc.ID]
+	remoteImgLoading := a.remoteImgLoading
+	var (
+		mSubject     string
+		mFromName    string
+		mFromAddr    string
+		mTo          string
+		mReceivedAt  = time.Time{}
+		mBodyCached  bool
+		mAttachments []sample.Attachment
+	)
+	if m != nil {
+		mSubject = m.Subject
+		mFromName = m.FromName
+		mFromAddr = m.FromAddr
+		mTo = m.To
+		mReceivedAt = m.ReceivedAt
+		mBodyCached = m.BodyCached
+		if len(m.Attachments) > 0 {
+			mAttachments = append([]sample.Attachment(nil), m.Attachments...)
+		}
+	}
 	a.mu.Unlock()
 
 	ui.Column(c).Fill().Background(p.Content).Children(func() {
@@ -1855,9 +1957,9 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 		ui.Box(c).Height(1).Background(p.Divider)
 
 		// Spacious reading header: full-width subject + sender avatar row.
-		initial, avColor := SenderAvatar(m.FromName, m.FromAddr)
+		initial, avColor := SenderAvatar(mFromName, mFromAddr)
 		ui.Column(c).Padding(20, 26, 14, 26).Gap(14).Background(p.Content).Children(func() {
-			ui.Text(c, m.Subject).FontSize(19).Bold().TextColor(p.Text)
+			ui.Text(c, mSubject).FontSize(19).Bold().TextColor(p.Text)
 
 			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).
@@ -1870,13 +1972,13 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 
 				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 					ui.Row(c).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, m.FromName).FontSize(13).Bold().TextColor(p.Text).Shrink(0)
-						ui.Textf(c, "<%s>", m.FromAddr).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0).Grow(1)
+						ui.Text(c, mFromName).FontSize(13).Bold().TextColor(p.Text).Shrink(0)
+						ui.Textf(c, "<%s>", mFromAddr).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0).Grow(1)
 					})
-					ui.Textf(c, "收件人：%s", m.To).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0)
+					ui.Textf(c, "收件人：%s", mTo).FontSize(12).TextColor(p.TextMuted).SingleLine().MinWidth(0)
 				})
 
-				ui.Text(c, formatFullChineseTime(m.ReceivedAt)).FontSize(12).TextColor(p.TextSub).Shrink(0)
+				ui.Text(c, formatFullChineseTime(mReceivedAt)).FontSize(12).TextColor(p.TextSub).Shrink(0)
 			})
 
 			// Remote image blocked pill banner
@@ -1885,16 +1987,16 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 					ui.Icon(c, svgImageOff).FontSize(14).TextColor(p.Accent).Shrink(0)
 					ui.Textf(c, "已阻止 %d 处远程图片，保护隐私与网络边界", blockedRemote).
 						FontSize(12).TextColor(p.Text).Grow(1)
-					if ui.Button(c, "加载图片").Disabled(paused || deleting || a.remoteImgLoading).Clicked() {
+					if ui.Button(c, "加载图片").Disabled(paused || deleting || remoteImgLoading).Clicked() {
 						a.loadRemoteImagesForCurrent()
 					}
 				})
 			}
 
 			// Sleek attachment pill chips
-			if len(m.Attachments) > 0 {
+			if len(mAttachments) > 0 {
 				ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-					for _, att := range m.Attachments {
+					for _, att := range mAttachments {
 						attCopy := att
 						safeName := render.SanitizeFilename(attCopy.Filename)
 						chip := ui.Row(c.Key("att-"+attCopy.ID)).
@@ -1931,14 +2033,14 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 			return
 		}
 
-		if deleting && !m.BodyCached {
+		if deleting && !mBodyCached {
 			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
 				ui.Text(c, "账户正在移除中，已停止联网加载正文").FontSize(14).TextColor(p.TextMuted)
 			})
 			return
 		}
 
-		if paused && !m.BodyCached {
+		if paused && !mBodyCached {
 			ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
 				ui.Text(c, "账户已暂停，启用后可加载正文").FontSize(14).TextColor(p.Text)
 				if ui.PrimaryButton(c, "前往设置启用账户").Clicked() {

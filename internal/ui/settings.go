@@ -281,13 +281,17 @@ func (a *PrototypeApp) ReloadAccountsFromDB() {
 			}
 			accounts = append(accounts, acc)
 		}
+		prevSelectedAccountID := a.state.SelectedAccountID
 		a.state.Groups = groups
 		a.state.Accounts = accounts
 
+		accountSwitched := false
 		if a.pendingSelectAccountID != "" {
 			targetID := a.pendingSelectAccountID
 			a.pendingSelectAccountID = ""
-			a.state.SelectAccount(targetID)
+			if a.state.SelectAccount(targetID) {
+				accountSwitched = true
+			}
 		}
 
 		// 清理已不存在或落入已收起分组的账户在设置页残留的展开、编辑与确认状态。
@@ -307,7 +311,13 @@ func (a *PrototypeApp) ReloadAccountsFromDB() {
 				a.state.SelectedFolder = ""
 			}
 			a.state.clearSelectionAndPending()
-			a.listSelected = -1
+			accountSwitched = true
+		}
+		if accountSwitched || a.state.SelectedAccountID != prevSelectedAccountID {
+			a.resetListScrollLocked()
+			a.cancelDwellLocked()
+			a.cancelRemoteImageFetchLocked()
+			a.queueReaderClearLocked(a.state.BodyLoadGen)
 		}
 		a.mu.Unlock()
 
@@ -1035,14 +1045,19 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette, scrollBound
 										if accCopy.Provider == "gmail" {
 											label = "登录方式"
 										}
-										if pillButton(c, "reauth-"+accCopy.ID, label, "secondary", a.settings.AddSaving != nil || deletingThis, p) {
+										a.mu.Lock()
+										addSaving := a.settings.AddSaving != nil
+										a.mu.Unlock()
+										if pillButton(c, "reauth-"+accCopy.ID, label, "secondary", addSaving || deletingThis, p) {
 											a.openAddAccount()
+											a.mu.Lock()
 											a.settings.ReauthID = accCopy.ID
 											a.settings.ReauthOAuth = accCopy.UsesOAuth
 											a.settings.AddGmailPassword = accCopy.Provider == "gmail" && !accCopy.UsesOAuth
 											a.settings.AddEmail = accCopy.Email
 											a.settings.AddProvider = accCopy.Provider
 											a.settings.AddStep = "credentials"
+											a.mu.Unlock()
 										}
 									}
 								})
@@ -1153,7 +1168,7 @@ func (a *PrototypeApp) settingsAccountsTab(c *ui.Context, p Palette, scrollBound
 		for gi, grp := range groups {
 			grpCopy := grp
 			grpAccounts := byGroup[gi]
-			ui.Column(c.Key("set-grp-sec-"+grpCopy.ID)).Gap(6).Children(func() {
+			ui.Column(c.Key("set-grp-sec-" + grpCopy.ID)).Gap(6).Children(func() {
 				hdr := ui.Row(c.Key("set-grp-hdr-"+grpCopy.ID)).
 					Padding(4, 6).
 					Gap(6).
@@ -1265,7 +1280,8 @@ func (a *PrototypeApp) setAccountEnabled(id string, enabled bool) {
 	for _, acc := range a.state.Accounts {
 		if acc.ID == id {
 			acc.Enabled = enabled
-			if !enabled {
+			// 仅在暂停当前正在阅读的账户时取消自动已读与远图下载，避免误打断其他账户的阅读。
+			if !enabled && a.state.SelectedAccountID == id {
 				a.cancelDwellLocked()
 				a.cancelRemoteImageFetchLocked()
 			}
@@ -1315,28 +1331,6 @@ func (a *PrototypeApp) setAccountNotify(id string, notify bool) {
 	}
 	a.mu.Unlock()
 	a.refreshTray()
-	a.invalidate()
-}
-
-func (a *PrototypeApp) reorderAccount(fromIdx, toIdx int) {
-	a.mu.Lock()
-	moved := a.state.ReorderAccount(fromIdx, toIdx)
-	var ids []string
-	if moved {
-		for _, acc := range a.state.Accounts {
-			ids = append(ids, acc.ID)
-		}
-	}
-	a.mu.Unlock()
-	if moved && a.db != nil && !a.useSampleFallback {
-		if err := a.db.SaveAccountOrder(ids); err != nil {
-			a.setToast("保存账户排序失败：" + err.Error())
-			a.ReloadAccountsFromDB()
-			return
-		}
-	}
-	a.refreshTray()
-	a.installAppMenu()
 	a.invalidate()
 }
 
@@ -1454,7 +1448,10 @@ func (a *PrototypeApp) saveAccountNetworkEdit(accountID string) {
 
 func (a *PrototypeApp) cancelAndRestartGlobalProxyAccounts() {
 	a.mu.Lock()
-	a.cancelRemoteImageFetchLocked()
+	// sample.Account.NetworkMode 存中文展示标签，使用 networkModeLabel 匹配全局代理账户。
+	if cur := a.state.CurrentAccount(); cur != nil && cur.NetworkMode == networkModeLabel(netx.ModeGlobal) {
+		a.cancelRemoteImageFetchLocked()
+	}
 	deleting := make(map[string]bool, len(a.deletingAccounts))
 	for id, active := range a.deletingAccounts {
 		if active {
@@ -1563,27 +1560,26 @@ func (a *PrototypeApp) deleteAccount(id string) {
 		} else if syncEngine != nil && !useSample {
 			syncEngine.CancelAccount(id)
 		}
+		// 删库前必须等待该账户所有在途手动任务（FetchBody/SyncFolder/LoadOlderPage）退出，防止落库孤儿 FTS 明文。
+		if syncEngine != nil && !useSample {
+			syncEngine.WaitAccount(id)
+		}
 
 		var delErr error
 		if db != nil && !useSample {
 			delErr = db.DeleteAccount(id, secrets)
 		}
 
-		if delErr == nil && oauthMgr != nil {
-			oauthMgr.ClearMemoryToken(id)
+		if delErr == nil {
+			if oauthMgr != nil {
+				oauthMgr.ClearMemoryToken(id)
+			}
+			if syncEngine != nil && !useSample {
+				syncEngine.CleanupAccount(id)
+			}
 		}
 		if syncEngine != nil && !useSample {
 			syncEngine.UnblockAccount(id)
-		}
-
-		var reconcileErr error
-		if delErr != nil && wasEnabled && scheduler != nil && !useSample {
-			a.mu.Lock()
-			quitting := a.quitting
-			a.mu.Unlock()
-			if !quitting {
-				reconcileErr = scheduler.Reconcile()
-			}
 		}
 
 		finishOnMain := func() {
@@ -1594,22 +1590,40 @@ func (a *PrototypeApp) deleteAccount(id string) {
 			quitting := a.quitting
 			if delErr != nil {
 				errMsg := "移除账户失败：" + delErr.Error()
-				if reconcileErr != nil {
-					errMsg += "（同步恢复失败：" + reconcileErr.Error() + "）"
-				}
 				// 保留该账户未保存草稿与展开状态，并按账户隔离保存失败提示避免互相覆盖。
 				if a.settings.DeleteErrors == nil {
 					a.settings.DeleteErrors = make(map[string]string)
 				}
 				a.settings.DeleteErrors[id] = errMsg
-				// 仅当仍选中同一封因移除中断或跳过的未缓存邮件且加载代次未变时恢复加载，不误重试普通失败。
+				// 核对账户当前启用状态（避免移除失败瞬间被暂停后误恢复），且仅恢复因移除中断的未缓存正文。
+				curEnabled := wasEnabled
+				for _, item := range a.state.Accounts {
+					if item != nil && item.ID == id {
+						curEnabled = item.Enabled
+						break
+					}
+				}
 				selected := a.state.SelectedEmail()
-				reloadBody := wasEnabled && hasInterrupted &&
+				reloadBody := curEnabled && hasInterrupted &&
 					selected != nil && selected.Key == interrupted.key &&
 					!selected.BodyCached &&
 					a.state.CanCommitBody(interrupted.gen, interrupted.key)
 				a.mu.Unlock()
 				if !quitting {
+					// 在清除 deletingAccounts 之后才异步恢复同步，既杜绝二次移除重入窗口又不丢失首批事件。
+					if curEnabled && scheduler != nil && !useSample {
+						go func() {
+							if rErr := scheduler.Reconcile(); rErr != nil {
+								msg := errMsg + "（同步恢复失败：" + rErr.Error() + "）"
+								a.mu.Lock()
+								if a.settings.DeleteErrors != nil && a.settings.DeleteErrors[id] == errMsg {
+									a.settings.DeleteErrors[id] = msg
+								}
+								a.mu.Unlock()
+								a.setToast(msg)
+							}
+						}()
+					}
 					if reloadBody {
 						a.selectEmail(selected)
 					}
@@ -1777,6 +1791,22 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 						if err != nil {
 							a.settings.CacheStatus = "设置上限失败：" + err.Error()
 						} else {
+							if evicted > 0 {
+								a.clearCachedBodiesInMemory("")
+								// 部分 LRU 淘汰后从 SQLite 回读各账户真实的 BodyCached 标志，确保已暂停账户未被淘汰的正文仍可离线阅读。
+								a.mu.Lock()
+								accIDs := make([]string, 0, len(a.state.Accounts))
+								for _, item := range a.state.Accounts {
+									if item != nil {
+										accIDs = append(accIDs, item.ID)
+									}
+								}
+								a.mu.Unlock()
+								for _, accID := range accIDs {
+									id := accID
+									go a.loadCachedAccountView(id)
+								}
+							}
 							a.refreshCacheSummary()
 							a.settings.CacheStatus = fmt.Sprintf("上限已更新为 %s（已自动淘汰 %d 封最久未访问正文）", pr.label, evicted)
 						}
@@ -1805,6 +1835,7 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 							if err := a.db.ClearAllBodyCaches(); err != nil {
 								a.settings.CacheStatus = "清理全部正文缓存失败：" + err.Error()
 							} else {
+								a.clearCachedBodiesInMemory("")
 								a.refreshCacheSummary()
 								a.settings.CacheStatus = "已清理全部账户的正文缓存"
 							}
@@ -1842,6 +1873,7 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 						if err := a.db.ClearAccountBodyCache(stCopy.AccountID); err != nil {
 							a.settings.CacheStatus = "清理失败：" + err.Error()
 						} else {
+							a.clearCachedBodiesInMemory(stCopy.AccountID)
 							a.refreshCacheSummary()
 							a.settings.CacheStatus = "已清理 " + stCopy.Email + " 的正文缓存"
 						}
@@ -1863,6 +1895,7 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 					if err := a.db.ClearAllBodyCaches(); err != nil {
 						a.settings.CacheStatus = "清理全部正文缓存失败：" + err.Error()
 					} else {
+						a.clearCachedBodiesInMemory("")
 						a.refreshCacheSummary()
 						a.settings.CacheStatus = "已清理全部账户的正文缓存"
 					}
@@ -1870,6 +1903,54 @@ func (a *PrototypeApp) settingsCacheTab(c *ui.Context, p Palette) {
 			}
 		})
 	})
+}
+
+// clearCachedBodiesInMemory 在清理或淘汰本地正文缓存后，同步清理内存中残留的正文与阅读区状态。
+func (a *PrototypeApp) clearCachedBodiesInMemory(accountID string) {
+	a.mu.Lock()
+	for _, acc := range a.state.Accounts {
+		if acc == nil || (accountID != "" && acc.ID != accountID) {
+			continue
+		}
+		for _, f := range acc.Folders {
+			if f == nil {
+				continue
+			}
+			for _, m := range f.Emails {
+				if m == nil {
+					continue
+				}
+				m.BodyCached = false
+				m.PlainText = ""
+				m.HTML = ""
+				m.InlineResources = nil
+			}
+		}
+	}
+	for _, m := range a.state.PendingNew {
+		if m != nil && (accountID == "" || m.Key.AccountID == accountID) {
+			m.BodyCached = false
+			m.PlainText = ""
+			m.HTML = ""
+			m.InlineResources = nil
+		}
+	}
+	a.searchCacheKey = ""
+	a.searchCacheData = nil
+	a.searchFailedKey = ""
+	a.cancelSearchLocked()
+	a.listDataGen++
+
+	if cur := a.state.CurrentAccount(); cur != nil && (accountID == "" || cur.ID == accountID) && a.state.SelectedEmailKey != "" {
+		a.cancelDwellLocked()
+		a.cancelRemoteImageFetchLocked()
+		// 清空当前选中态回到引导页，避免残留空白阅读区且在列表重点击同一封邮件无法触发重载。
+		a.state.clearSelectedEmailOnly()
+		a.listSelected = -1
+		a.queueReaderClearLocked(a.state.BodyLoadGen)
+	}
+	a.mu.Unlock()
+	a.invalidate()
 }
 
 func networkModeLabel(m netx.NetworkMode) string {
