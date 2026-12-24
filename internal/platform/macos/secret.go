@@ -12,6 +12,9 @@ import (
 // ErrSecretNotFound is returned when no secret exists for the requested key.
 var ErrSecretNotFound = errors.New("未找到凭据")
 
+// ErrDuplicateSecret is returned when adding a keychain item that already exists.
+var ErrDuplicateSecret = errors.New("钥匙串条目已存在")
+
 func CredentialErrorMessage(err error) string {
 	if errors.Is(err, ErrSecretNotFound) {
 		return "未找到账户凭据，请重新添加账户"

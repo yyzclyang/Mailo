@@ -25,14 +25,48 @@ static void copyCFString(CFStringRef ref, char *dst, size_t cap) {
 	}
 }
 
+static int cfDictBoolEnabled(CFDictionaryRef dict, CFStringRef key) {
+	if (dict == NULL || key == NULL) return 0;
+	CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(dict, key);
+	if (num == NULL || CFGetTypeID(num) != CFNumberGetTypeID()) return 0;
+	int val = 0;
+	if (!CFNumberGetValue(num, kCFNumberIntType, &val)) return 0;
+	return val != 0;
+}
+
 static int mailoResolveSystemProxy(const char *urlStr, MailoProxyResult *out) {
 	memset(out, 0, sizeof(*out));
 	out->kind = 5; // unknown by default
 
 	CFDictionaryRef settings = CFNetworkCopySystemProxySettings();
 	if (settings == NULL) {
-		out->kind = 0;
+		// 无法读取系统代理配置时绝不静默回退直连，返回不可确定由上层阻断。
+		out->kind = 5;
 		return 0;
+	}
+	// 启用 PAC 时直接核查 PAC URL 或 JavaScript 是否有效：
+	// 若配置残缺（两者皆空/无效）则标记 pacMisconfigured，无论默认 ExceptionsList 为何均禁止静默直连；
+	// 若配置有效，则未命中排除列表的公网目标会被 CFNetworkCopyProxiesForURL 直接返回 PAC 类型拦截，仅命中 ExceptionsList 才直连。
+	int pacMisconfigured = 0;
+	if (cfDictBoolEnabled(settings, kCFNetworkProxiesProxyAutoConfigEnable)) {
+		int hasValidPAC = 0;
+		CFTypeRef pacURLVal = CFDictionaryGetValue(settings, kCFNetworkProxiesProxyAutoConfigURLString);
+		if (pacURLVal != NULL && CFGetTypeID(pacURLVal) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)pacURLVal) > 0) {
+			CFURLRef parsed = CFURLCreateWithString(kCFAllocatorDefault, (CFStringRef)pacURLVal, NULL);
+			if (parsed != NULL) {
+				hasValidPAC = 1;
+				CFRelease(parsed);
+			}
+		}
+		if (!hasValidPAC) {
+			CFTypeRef pacJSVal = CFDictionaryGetValue(settings, kCFNetworkProxiesProxyAutoConfigJavaScript);
+			if (pacJSVal != NULL && CFGetTypeID(pacJSVal) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)pacJSVal) > 0) {
+				hasValidPAC = 1;
+			}
+		}
+		if (!hasValidPAC) {
+			pacMisconfigured = 1;
+		}
 	}
 
 	CFStringRef cfURLStr = CFStringCreateWithCString(kCFAllocatorDefault, urlStr, kCFStringEncodingUTF8);
@@ -57,7 +91,7 @@ static int mailoResolveSystemProxy(const char *urlStr, MailoProxyResult *out) {
 
 	CFIndex count = CFArrayGetCount(proxies);
 	if (count == 0) {
-		out->kind = 0;
+		out->kind = pacMisconfigured ? 4 : 0;
 		CFRelease(proxies);
 		return 0;
 	}
@@ -76,7 +110,7 @@ static int mailoResolveSystemProxy(const char *urlStr, MailoProxyResult *out) {
 			return 0;
 		}
 		if (CFEqual(ptype, kCFProxyTypeNone)) {
-			out->kind = 0;
+			out->kind = pacMisconfigured ? 4 : 0;
 			CFRelease(proxies);
 			return 0;
 		}

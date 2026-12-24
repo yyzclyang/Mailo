@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,9 +14,15 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-const activateCmd = "ACTIVATE\n"
+const (
+	activateCmd        = "ACTIVATE\n"
+	maxSocketLineBytes = 64
+	maxUnixSunPath     = 96 // 保守低于 macOS sun_path 104 字节上限
+)
 
 // ErrAlreadyRunning is returned when another live Mailo instance already owns the lock
 // and has been signaled to activate its window.
@@ -63,6 +70,11 @@ func AcquireSingleInstance(dir string, onActivate func()) (*SingleInstance, erro
 	}
 
 	// We hold the exclusive lock. Any leftover socket is from a previous abnormal exit.
+	if err := ensureSocketParentDir(sockPath); err != nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		return nil, fmt.Errorf("prepare activation socket dir: %w", err)
+	}
 	_ = os.Remove(sockPath)
 
 	ln, err := net.Listen("unix", sockPath)
@@ -71,7 +83,13 @@ func AcquireSingleInstance(dir string, onActivate func()) (*SingleInstance, erro
 		_ = f.Close()
 		return nil, fmt.Errorf("listen activation socket: %w", err)
 	}
-	_ = os.Chmod(sockPath, 0o600)
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		return nil, fmt.Errorf("chmod activation socket: %w", err)
+	}
 
 	si := &SingleInstance{
 		lockFile:   f,
@@ -91,25 +109,38 @@ func (s *SingleInstance) SetOnActivate(fn func()) {
 }
 
 func (s *SingleInstance) serve() {
+	sem := make(chan struct{}, 4)
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
 			s.mu.Lock()
 			closed := s.closed
 			s.mu.Unlock()
-			if closed {
+			if closed || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		go s.handleConn(conn)
+		select {
+		case sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-sem }()
+				s.handleConn(c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
 func (s *SingleInstance) handleConn(conn net.Conn) {
 	defer conn.Close()
+	if !verifyPeerUID(conn) {
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	line, err := bufio.NewReader(conn).ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(conn, maxSocketLineBytes)).ReadString('\n')
 	if err != nil {
 		return
 	}
@@ -122,6 +153,25 @@ func (s *SingleInstance) handleConn(conn net.Conn) {
 		}
 		_, _ = conn.Write([]byte("OK\n"))
 	}
+}
+
+func verifyPeerUID(conn net.Conn) bool {
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		return false
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var allowed bool
+	_ = raw.Control(func(fd uintptr) {
+		cred, err := unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+		if err == nil && cred != nil && cred.Uid == uint32(os.Getuid()) {
+			allowed = true
+		}
+	})
+	return allowed
 }
 
 // Close releases the socket and exclusive lock cleanly.
@@ -162,8 +212,44 @@ func socketPathForDir(dir string) string {
 	if err != nil {
 		abs = filepath.Clean(dir)
 	}
+	// 解析 macOS 符号链接（如 /var -> /private/var），确保软链与真实路径算出的 socket 路径一致。
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	// 1. 优先放在已为 0700 权限的配置目录内，避免共享目录预占 DoS。
+	direct := filepath.Join(abs, "mailo.sock")
+	if len(direct) <= maxUnixSunPath {
+		return direct
+	}
 	sum := sha256.Sum256([]byte(abs))
-	return filepath.Join(os.TempDir(), "mailo-"+hex.EncodeToString(sum[:8])+".sock")
+	sockName := "s-" + hex.EncodeToString(sum[:8]) + ".sock"
+	uidFolder := fmt.Sprintf("mailo-%d", os.Getuid())
+	// 2. 次选当前用户的 os.TempDir() 下属主专属子目录，前提是总长度不超过 macOS sun_path 上限。
+	tmpCandidate := filepath.Join(os.TempDir(), uidFolder, sockName)
+	if len(tmpCandidate) <= maxUnixSunPath {
+		return tmpCandidate
+	}
+	// 3. 兜底 /tmp 下属主专属子目录（长度恒约 39 字节，避免长 $TMPDIR 触发 bind: invalid argument）。
+	return filepath.Join("/tmp", uidFolder, sockName)
+}
+
+func ensureSocketParentDir(sockPath string) error {
+	parent := filepath.Dir(sockPath)
+	// 先创建再无条件 Lstat 校验非软链与属主，消除 ENOENT 到 MkdirAll 之间的创建期 TOCTOU。
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(parent)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("unsafe socket parent dir %q", parent)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("socket parent dir %q owned by uid %d", parent, st.Uid)
+	}
+	return os.Chmod(parent, 0o700)
 }
 
 func signalExistingInstance(sockPath string) error {
@@ -182,7 +268,7 @@ func signalExistingInstance(sockPath string) error {
 			lastErr = err
 			continue
 		}
-		resp, err := bufio.NewReader(conn).ReadString('\n')
+		resp, err := bufio.NewReader(io.LimitReader(conn, maxSocketLineBytes)).ReadString('\n')
 		_ = conn.Close()
 		if err == nil && strings.TrimSpace(resp) == "OK" {
 			return nil

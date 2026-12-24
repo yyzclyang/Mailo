@@ -313,3 +313,39 @@ func startTestSOCKS5Proxy(t *testing.T, wantUser, wantPass, forwardTo string) (s
 	}()
 	return ln.Addr().String(), &lastHost
 }
+
+func TestIsExplicitNonPublicHostAndHTTPConnectHeaderInjection(t *testing.T) {
+	for _, blocked := range []string{
+		"127.1",
+		"0x7f000001",
+		"2130706433",
+		"0177.0.0.1",
+		"fe80::1%en0",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"255.255.255.255",
+		"2001:db8::1",
+		"::ffff:127.0.0.1",
+	} {
+		if !IsExplicitNonPublicHost(blocked) {
+			t.Errorf("expected non-public/ambiguous host %q to be blocked", blocked)
+		}
+	}
+	for _, allowed := range []string{"8.8.8.8", "example.com", "2606:4700:4700::1111"} {
+		if IsExplicitNonPublicHost(allowed) {
+			t.Errorf("expected public host %q to be allowed", allowed)
+		}
+	}
+
+	// HTTP CONNECT 拒绝含 CRLF 的目标地址，避免请求头注入。
+	_, err := dialHTTPConnect(context.Background(), &net.Dialer{}, &ProxyConfig{
+		Scheme: ProxySchemeHTTP, Host: "127.0.0.1", Port: 8080,
+	}, "evil.com\r\nX-Injected: 1:443")
+	if err == nil {
+		t.Fatalf("expected CRLF targetAddr to be rejected")
+	}
+}

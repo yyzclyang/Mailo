@@ -50,6 +50,12 @@ type RouteDecision struct {
 
 // ResolveRoute determines how addr (host:port) will be reached under policy without dialing.
 func (d *Dialer) ResolveRoute(policy Policy, addr string) (RouteDecision, error) {
+	return d.ResolveRouteWithScheme(policy, "https", addr)
+}
+
+// ResolveRouteWithScheme determines how addr (host:port) will be reached under policy
+// while preserving the caller's URL scheme (http/https) for macOS system proxy lookup.
+func (d *Dialer) ResolveRouteWithScheme(policy Policy, scheme, addr string) (RouteDecision, error) {
 	switch policy.Mode {
 	case ModeDirect:
 		return RouteDecision{ViaProxy: false}, nil
@@ -80,7 +86,11 @@ func (d *Dialer) ResolveRoute(policy Policy, addr string) (RouteDecision, error)
 		if err != nil {
 			return RouteDecision{}, &StageError{Stage: StageProxy, Message: "目标地址格式无效", Err: err}
 		}
-		targetURL := "https://" + net.JoinHostPort(host, port)
+		urlScheme := strings.ToLower(strings.TrimSpace(scheme))
+		if urlScheme != "http" && urlScheme != "https" {
+			urlScheme = "https"
+		}
+		targetURL := urlScheme + "://" + net.JoinHostPort(host, port)
 		route, err := resolver(targetURL)
 		if err != nil {
 			return RouteDecision{}, &StageError{Stage: StageProxy, Message: err.Error(), Err: err}
@@ -217,6 +227,25 @@ func (d *Dialer) baseDialer() *net.Dialer {
 
 // dialHTTPConnect establishes an HTTP CONNECT tunnel through proxy p to targetAddr.
 func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAddr string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil || host == "" {
+		return nil, &StageError{Stage: StageProxy, Message: "目标地址格式无效", Err: err}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, &StageError{Stage: StageProxy, Message: "目标端口无效"}
+	}
+	// 严禁目标主机包含空白或控制字符，防止 HTTP CONNECT 请求头注入。
+	for i := 0; i < len(host); i++ {
+		if host[i] <= 0x20 || host[i] == 0x7f {
+			return nil, &StageError{Stage: StageProxy, Message: "目标主机名包含非法字符"}
+		}
+	}
+	if strings.ContainsRune(p.Username, ':') {
+		return nil, &StageError{Stage: StageConfig, Message: "代理用户名不能包含冒号"}
+	}
+	canonicalTarget := net.JoinHostPort(host, strconv.Itoa(port))
+
 	conn, err := base.DialContext(ctx, "tcp", p.Address())
 	if err != nil {
 		return nil, &StageError{
@@ -227,7 +256,6 @@ func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targ
 	}
 
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stopCancel()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -237,9 +265,9 @@ func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targ
 
 	var req strings.Builder
 	req.WriteString("CONNECT ")
-	req.WriteString(targetAddr)
+	req.WriteString(canonicalTarget)
 	req.WriteString(" HTTP/1.1\r\nHost: ")
-	req.WriteString(targetAddr)
+	req.WriteString(canonicalTarget)
 	req.WriteString("\r\n")
 	if p.Username != "" || p.Password != "" {
 		cred := base64.StdEncoding.EncodeToString([]byte(p.Username + ":" + p.Password))
@@ -250,27 +278,45 @@ func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targ
 	req.WriteString("\r\n")
 
 	if _, err := io.WriteString(conn, req.String()); err != nil {
+		stopCancel()
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, &StageError{Stage: StageProxy, Message: "代理握手发送失败", Err: err}
 	}
 
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
+		stopCancel()
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, &StageError{Stage: StageProxy, Message: "代理握手响应无效", Err: err}
 	}
 	_ = resp.Body.Close()
 
 	if resp.StatusCode == http.StatusProxyAuthRequired {
+		stopCancel()
 		_ = conn.Close()
 		return nil, &StageError{Stage: StageProxy, Message: "代理认证失败（407），请检查代理账户和密码"}
 	}
 	if resp.StatusCode != http.StatusOK {
+		stopCancel()
 		_ = conn.Close()
 		return nil, &StageError{Stage: StageProxy, Message: fmt.Sprintf("代理拒绝建立连接（HTTP %d）", resp.StatusCode)}
 	}
 
+	// 若取消回调已在返回瞬间触发，则立即关闭并返回上下文错误，避免调用方拿到将被异步关闭的连接。
+	if !stopCancel() {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, &StageError{Stage: StageProxy, Message: "代理连接已取消"}
+	}
 	_ = conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {
 		return &bufferedConn{Conn: conn, r: br}, nil
@@ -282,7 +328,7 @@ func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targ
 // DNS resolution happens on the proxy side (design 0003).
 func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAddr string) (net.Conn, error) {
 	host, portStr, err := net.SplitHostPort(targetAddr)
-	if err != nil {
+	if err != nil || host == "" {
 		return nil, &StageError{Stage: StageProxy, Message: "目标地址格式无效", Err: err}
 	}
 	port, err := strconv.Atoi(portStr)
@@ -300,7 +346,14 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 	}
 
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stopCancel()
+	fail := func(msg string, cause error) (net.Conn, error) {
+		stopCancel()
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, &StageError{Stage: StageProxy, Message: msg, Err: cause}
+	}
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -317,17 +370,14 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 		greet = []byte{0x05, 0x01, 0x00}
 	}
 	if _, err := conn.Write(greet); err != nil {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 握手失败", Err: err}
+		return fail("SOCKS5 握手失败", err)
 	}
 	var methodResp [2]byte
 	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 代理无响应", Err: err}
+		return fail("SOCKS5 代理无响应", err)
 	}
 	if methodResp[0] != 0x05 {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 代理协议版本不匹配"}
+		return fail("SOCKS5 代理协议版本不匹配", nil)
 	}
 
 	// 2. Optional RFC 1929 username/password auth.
@@ -336,12 +386,10 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 		// No authentication required.
 	case 0x02:
 		if !hasAuth {
-			_ = conn.Close()
-			return nil, &StageError{Stage: StageProxy, Message: "代理要求认证，请填写代理账户和密码"}
+			return fail("代理要求认证，请填写代理账户和密码", nil)
 		}
 		if len(p.Username) > 255 || len(p.Password) > 255 {
-			_ = conn.Close()
-			return nil, &StageError{Stage: StageProxy, Message: "代理用户名或密码过长"}
+			return fail("代理用户名或密码过长", nil)
 		}
 		authReq := make([]byte, 0, 3+len(p.Username)+len(p.Password))
 		authReq = append(authReq, 0x01, byte(len(p.Username)))
@@ -349,17 +397,14 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 		authReq = append(authReq, byte(len(p.Password)))
 		authReq = append(authReq, p.Password...)
 		if _, err := conn.Write(authReq); err != nil {
-			_ = conn.Close()
-			return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 认证发送失败", Err: err}
+			return fail("SOCKS5 认证发送失败", err)
 		}
 		var authResp [2]byte
-		if _, err := io.ReadFull(conn, authResp[:]); err != nil || authResp[1] != 0x00 {
-			_ = conn.Close()
-			return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 代理认证失败，请检查代理账户和密码"}
+		if _, err := io.ReadFull(conn, authResp[:]); err != nil || authResp[0] != 0x01 || authResp[1] != 0x00 {
+			return fail("SOCKS5 代理认证失败，请检查代理账户和密码", err)
 		}
 	default:
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 代理不支持当前认证方式"}
+		return fail("SOCKS5 代理不支持当前认证方式", nil)
 	}
 
 	// 3. CONNECT request: use IP literal if given, else ATYP=0x03 domain name (remote DNS).
@@ -375,8 +420,7 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 		}
 	} else {
 		if len(host) > 255 {
-			_ = conn.Close()
-			return nil, &StageError{Stage: StageProxy, Message: "目标域名过长"}
+			return fail("目标域名过长", nil)
 		}
 		req = append(req, 0x03, byte(len(host)))
 		req = append(req, host...)
@@ -386,22 +430,18 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 	req = append(req, portBuf[:]...)
 
 	if _, err := conn.Write(req); err != nil {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 连接请求发送失败", Err: err}
+		return fail("SOCKS5 连接请求发送失败", err)
 	}
 
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 连接响应失败", Err: err}
+		return fail("SOCKS5 连接响应失败", err)
 	}
 	if hdr[0] != 0x05 {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 响应格式无效"}
+		return fail("SOCKS5 响应格式无效", nil)
 	}
 	if hdr[1] != 0x00 {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: fmt.Sprintf("SOCKS5 代理连接目标失败（code=%d）", hdr[1])}
+		return fail(fmt.Sprintf("SOCKS5 代理连接目标失败（code=%d）", hdr[1]), nil)
 	}
 
 	// Drain BND.ADDR + BND.PORT.
@@ -414,19 +454,23 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 	case 0x03:
 		var l [1]byte
 		if _, err := io.ReadFull(conn, l[:]); err != nil {
-			_ = conn.Close()
-			return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 响应读取失败", Err: err}
+			return fail("SOCKS5 响应读取失败", err)
 		}
 		discardLen = int(l[0]) + 2
 	default:
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 响应地址类型无效"}
+		return fail("SOCKS5 响应地址类型无效", nil)
 	}
 	if _, err := io.CopyN(io.Discard, conn, int64(discardLen)); err != nil {
-		_ = conn.Close()
-		return nil, &StageError{Stage: StageProxy, Message: "SOCKS5 响应读取失败", Err: err}
+		return fail("SOCKS5 响应读取失败", err)
 	}
 
+	if !stopCancel() {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, &StageError{Stage: StageProxy, Message: "代理连接已取消"}
+	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }

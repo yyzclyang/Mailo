@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -137,35 +138,95 @@ func ScrubSecrets(msg string, secrets ...string) string {
 	return out
 }
 
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // 本网络 / 未指定
+	netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
+	netip.MustParsePrefix("127.0.0.0/8"),     // 回环
+	netip.MustParsePrefix("169.254.0.0/16"),  // 链路本地 / 云元数据
+	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF 协议分配
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918
+	netip.MustParsePrefix("198.18.0.0/15"),   // 基准测试
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // 组播
+	netip.MustParsePrefix("240.0.0.0/4"),     // 保留地址及受限广播 255.255.255.255
+	netip.MustParsePrefix("::/128"),          // 未指定
+	netip.MustParsePrefix("::1/128"),         // 回环
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // 本地 NAT64 (RFC 8215)
+	netip.MustParsePrefix("100::/64"),        // 丢弃前缀 (RFC 6666)
+	netip.MustParsePrefix("2001::/32"),       // Teredo
+	netip.MustParsePrefix("2001:db8::/32"),   // 文档前缀
+	netip.MustParsePrefix("2002::/16"),       // 6to4
+	netip.MustParsePrefix("fc00::/7"),        // 唯一本地地址 (ULA)
+	netip.MustParsePrefix("fe80::/10"),       // 链路本地
+	netip.MustParsePrefix("ff00::/8"),        // 组播
+}
+
 // IsNonPublicIP reports whether ip is loopback, private, link-local, multicast,
-// unspecified, CGNAT (100.64.0.0/10), or unique-local IPv6.
+// unspecified, CGNAT, reserved/documentation, NAT64/6to4/Teredo, or unique-local IPv6.
 func IsNonPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-		// 100.64.0.0/10 CGNAT & 0.0.0.0/8 & 192.0.0.0/24 & 192.0.2.0/24 & 198.18.0.0/15
-		if ip[0] == 0 ||
-			(ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) ||
-			(ip[0] == 198 && (ip[1] == 18 || ip[1] == 19)) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isNonPublicAddr(addr)
+}
+
+func isNonPublicAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	// 去除 IPv6 Zone 并解映射 ::ffff:a.b.c.d，避免借 IPv4-mapped IPv6 绕过过滤。
+	addr = addr.WithZone("").Unmap()
+	for _, p := range nonPublicPrefixes {
+		if p.Contains(addr) {
 			return true
 		}
 	}
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	return !addr.IsGlobalUnicast() || addr.IsPrivate()
+}
+
+// isAmbiguousNumericHost 识别可能被上游代理 getaddrinfo/inet_aton 解析为内网 IP 的非标准 IPv4 写法
+// （如 127.1、0x7f000001、2130706433、0177.0.0.1）。
+func isAmbiguousNumericHost(h string) bool {
+	if h == "" {
+		return true
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return true
+		}
+		if _, err := strconv.ParseUint(part, 0, 64); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // IsExplicitNonPublicHost reports whether a hostname literal explicitly targets localhost,
-// .local/.internal, or a non-public IP address literal.
+// .local/.internal, an ambiguous numeric IPv4 literal, or a non-public IP address literal.
 func IsExplicitNonPublicHost(host string) bool {
-	h := strings.TrimSpace(strings.TrimSuffix(strings.ToLower(host), "."))
+	h := strings.TrimSpace(strings.TrimRight(strings.ToLower(host), "."))
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return isNonPublicAddr(addr)
+	}
+	if isAmbiguousNumericHost(h) {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {

@@ -3,6 +3,7 @@ package macos
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,9 @@ func TestSingleInstanceSignalsPrimaryAndRecoversStaleSocket(t *testing.T) {
 
 	// Simulate stale socket left behind after abnormal exit (no live flock).
 	staleSock := socketPathForDir(dir)
+	if err := os.MkdirAll(filepath.Dir(staleSock), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(staleSock, []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +38,9 @@ func TestSingleInstanceSignalsPrimaryAndRecoversStaleSocket(t *testing.T) {
 		}
 		t.Fatalf("expected ErrAlreadyRunning, got %v", err)
 	}
+	if err != ErrAlreadyRunning {
+		t.Fatalf("secondary activation returned wrapped error: %v", err)
+	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for activated.Load() == 0 && time.Now().Before(deadline) {
@@ -52,4 +59,25 @@ func TestSingleInstanceSignalsPrimaryAndRecoversStaleSocket(t *testing.T) {
 		t.Fatalf("restarted AcquireSingleInstance failed: %v", err)
 	}
 	_ = restarted.Close()
+}
+
+func TestSingleInstanceSymlinkPathMatches(t *testing.T) {
+	base := t.TempDir()
+	realDir := base + "/real"
+	linkDir := base + "/link"
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if gotA, gotB := socketPathForDir(realDir), socketPathForDir(linkDir); gotA != gotB {
+		t.Fatalf("symlink socket path mismatch: %q vs %q", gotA, gotB)
+	}
+	// 超长 TMPDIR 下回退路径不得突破 macOS sun_path 上限。
+	t.Setenv("TMPDIR", "/var/folders/xx/very_long_sandbox_tmpdir_segment_exceeding_ninety_bytes_limit/T")
+	longDir := realDir + "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if p := socketPathForDir(longDir); len(p) > maxUnixSunPath {
+		t.Fatalf("socketPathForDir exceeded maxUnixSunPath (%d): len=%d path=%q", maxUnixSunPath, len(p), p)
+	}
 }
