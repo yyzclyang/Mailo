@@ -155,3 +155,79 @@ func TestSmartDarkModeAdaptationAndLightPaperBypass(t *testing.T) {
 		t.Errorf("expected author dark-mode stylesheet preserved verbatim\n%s", ndRes.Document)
 	}
 }
+
+func TestSecurityHardeningRegressions(t *testing.T) {
+	// 1. Unicode İ (U+0130) 在 ToLower 后字节膨胀，暗黑模式不得越界 panic。
+	unicodePanic := `<div style="color: İİİİİİİİİİİ!important">ok</div>`
+	res := SanitizeHTML(unicodePanic, SanitizeOptions{DarkMode: true})
+	if !strings.Contains(res.PlainText, "ok") {
+		t.Fatalf("expected safe parse for unicode !important, got %q", res.PlainText)
+	}
+
+	// 2. 大量未闭合 '{' 的样式块必须在 O(N) 内快速返回，不触发 O(N^2) 阻塞。
+	braceBomb := `<style>` + strings.Repeat("{", 100000) + `</style><p>hi</p>`
+	_ = SanitizeHTML(braceBomb, SanitizeOptions{DarkMode: true})
+
+	// 3. CSS 拼装、反斜杠转义、image-set、position:fixed 与 <svg><style> 均须拦截。
+	cssBypass := `<html><head><style>
+		.a { background: uexpression(rl(https://evil.example/1.png)); }
+		.b { background: \75 rl(https://evil.example/2.png); }
+		.c { background: image-set("https://evil.example/3.png" 1x); }
+		.d { position: fixed; top: 0; }
+	</style></head><body>
+		<svg><style>.leak { color: red; }</style></svg>
+		<p style="background: u@import;rl(https://evil.example/4.png); position: fixed">text</p>
+	</body></html>`
+	cssRes := SanitizeHTML(cssBypass, SanitizeOptions{Token: "tok"})
+	for _, bad := range []string{"evil.example/1.png", "evil.example/2.png", "evil.example/3.png", "evil.example/4.png", "position: fixed", ".leak"} {
+		if strings.Contains(cssRes.Document, bad) {
+			t.Errorf("sanitized document leaked %q\n%s", bad, cssRes.Document)
+		}
+	}
+
+	// 4. RTLO 双向控制符与零宽字符必须从附件名移除，超长名需截断且保留扩展名。
+	if got := SanitizeFilename("invoice_\u202egnp.command"); got != "invoice_gnp.command" {
+		t.Fatalf("expected RTLO stripped, got %q", got)
+	}
+	if got := SanitizeFilename("\u200b.."); got != "attachment" {
+		t.Fatalf("expected zero-width dots fallback to attachment, got %q", got)
+	}
+	longName := strings.Repeat("中", 100) + ".pdf"
+	if got := SanitizeFilename(longName); len(got) > maxFilenameBytes || !strings.HasSuffix(got, ".pdf") {
+		t.Fatalf("expected long filename truncated preserving ext, got len=%d name=%q", len(got), got)
+	}
+
+	// 5. 空主机名外链必须被拦截；混合大小写 CID 与 '+' 保留；NormalizeCIDHeader 不二次解码 %xx。
+	if IsAllowedExternalLink("https://:443/path") {
+		t.Fatalf("expected empty hostname URL to be blocked")
+	}
+	if got := NormalizeCID("Cid:<a+b@example.com>"); got != "a+b@example.com" {
+		t.Fatalf("expected mixed-case CID with '+' preserved, got %q", got)
+	}
+	if got := NormalizeCIDHeader("<a%2b@example.com>"); got != "a%2b@example.com" {
+		t.Fatalf("NormalizeCIDHeader must not double-unescape %%xx, got %q", got)
+	}
+
+	// 6. 二审回归：\5c 二次转义复活、\2f 注释构造、未闭合 url(、9 层拼装 @import、-webkit-image-set 均须拦截。
+	nestedImport := strings.Repeat("@imp", 9) + "@import;" + strings.Repeat("ort;", 9) + ` "https://evil.example/9.css";`
+	advCSS := `<html><head><style>
+		.r1 { background: \5c 75 rl(https://evil.example/r1.png); position: \5c 66 ixed; }
+		.r2 { position: \2f *x*\2f fixed; background: -webkit-image-set("https://evil.example/r2.png" 1x); }
+		` + nestedImport + `
+	</style></head><body>
+		<p style="background: url('https://evil.example/unclosed.png'">x</p>
+	</body></html>`
+	advRes := SanitizeHTML(advCSS, SanitizeOptions{Token: "tok"})
+	for _, bad := range []string{"evil.example/r1.png", "evil.example/r2.png", "evil.example/9.css", "evil.example/unclosed.png", "fixed", "-webkit-none"} {
+		if strings.Contains(advRes.Document, bad) {
+			t.Errorf("sanitized document leaked %q\n%s", bad, advRes.Document)
+		}
+	}
+
+	// 7. 超长 HTML 含非法 UTF-8 字节截断必须在 O(1) 完成且保留合法内容。
+	hugeInvalid := "<p>hello</p>" + string([]byte{0xff}) + strings.Repeat("a", maxSanitizeHTMLBytes+100)
+	hugeRes := SanitizeHTML(hugeInvalid, SanitizeOptions{})
+	if !strings.Contains(hugeRes.PlainText, "hello") {
+		t.Fatalf("expected prefix text preserved after truncation, got len=%d", len(hugeRes.PlainText))
+	}
+}

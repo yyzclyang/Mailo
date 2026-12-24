@@ -1,22 +1,37 @@
 package webview
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
+func makeTestPNG(r, g, b uint8) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.NRGBA{R: r, G: g, B: b, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
 func TestRenderSlotPerEmailTokenIsolation(t *testing.T) {
 	slot := NewRenderSlot()
+	pngA := makeTestPNG(10, 20, 30)
+	remoteA := makeTestPNG(40, 50, 60)
 
 	urlA, _ := slot.Activate(RenderInput{
-		RawHTML: `<p>Mail A</p><img src="cid:logo@a">`,
+		RawHTML: `<p>Mail A</p><img src="cid:logo@a"><img src="cid:evil@svg">`,
 		InlineResources: map[string]Resource{
-			"logo@a": {ContentType: "image/png", Data: []byte("PNG-A")},
+			"logo@a":   {ContentType: "image/png", Data: pngA},
+			"evil@svg": {ContentType: "image/svg+xml", Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)},
 		},
 		RemoteResources: map[string]Resource{
-			"https://cdn.example.com/a.png": {ContentType: "image/png", Data: []byte("REMOTE-A")},
+			"https://cdn.example.com/a.png": {ContentType: "image/png", Data: remoteA},
 		},
 	})
 
@@ -34,11 +49,22 @@ func TestRenderSlotPerEmailTokenIsolation(t *testing.T) {
 	}
 
 	tokenA := strings.TrimSuffix(strings.TrimPrefix(urlA, Scheme+"://"), "/body.html")
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "img-src mailo-msg://"+tokenA) {
+		t.Fatalf("expected token-scoped img-src in CSP, got %q", rec.Header().Get("Content-Security-Policy"))
+	}
+
 	cidAURL := Scheme + "://" + tokenA + "/cid/logo@a"
 	recCID := httptest.NewRecorder()
 	slot.ServeHTTP(recCID, httptest.NewRequest(http.MethodGet, cidAURL, nil))
-	if recCID.Code != http.StatusOK || recCID.Body.String() != "PNG-A" {
-		t.Fatalf("expected own CID A to load, got status=%d body=%q", recCID.Code, recCID.Body.String())
+	if recCID.Code != http.StatusOK || !bytes.Equal(recCID.Body.Bytes(), pngA) {
+		t.Fatalf("expected own CID A to load, got status=%d len=%d", recCID.Code, recCID.Body.Len())
+	}
+
+	// 内联 SVG 必须被拒绝加载。
+	recSVG := httptest.NewRecorder()
+	slot.ServeHTTP(recSVG, httptest.NewRequest(http.MethodGet, Scheme+"://"+tokenA+"/cid/evil@svg", nil))
+	if recSVG.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for inline SVG CID, got %d", recSVG.Code)
 	}
 
 	// Switch to email B: email A's token and CID must immediately become 404!

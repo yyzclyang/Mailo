@@ -9,8 +9,8 @@ import (
 )
 
 var (
-	hexColorRe = regexp.MustCompile(`(?i)^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$`)
-	rgbColorRe = regexp.MustCompile(`(?i)^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$`)
+	hexColorRe      = regexp.MustCompile(`(?i)^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$`)
+	rgbColorRe      = regexp.MustCompile(`(?i)^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$`)
 	cssColorTokenRe = regexp.MustCompile(`(?i)(#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|\b(?:white|black|snow|ivory|ghostwhite|whitesmoke|linen|aliceblue|beige|cornsilk|floralwhite|honeydew|lavenderblush|mintcream|oldlace|seashell|gainsboro|lightgray|lightgrey|silver|darkgray|darkgrey|gray|grey|dimgray|dimgrey|darkslategray|darkslategrey|charcoal|navy|midnightblue|darkblue|maroon|darkgreen)\b)`)
 )
 
@@ -288,12 +288,16 @@ func adaptDarkBorderColor(raw string) (string, bool) {
 	return hslToRGB(h, math.Min(s, 0.45), 0.30, c.a, c.hasA).formatCSS(), true
 }
 
+var cssImportantSuffixRe = regexp.MustCompile(`(?i)\s*!\s*important\s*$`)
+
+const maxDarkCSSBytes = 256 * 1024 // 单个 <style> 块暗黑改写上限，避免超大样式阻塞 UI 主线程
+
 func adaptStyleDeclForDark(prop, val string) string {
 	important := ""
 	cleanVal := strings.TrimSpace(val)
-	if idx := strings.LastIndex(strings.ToLower(cleanVal), "!important"); idx >= 0 {
+	if loc := cssImportantSuffixRe.FindStringIndex(cleanVal); loc != nil {
 		important = " !important"
-		cleanVal = strings.TrimSpace(cleanVal[:idx])
+		cleanVal = strings.TrimSpace(cleanVal[:loc[0]])
 	}
 	switch strings.ToLower(strings.TrimSpace(prop)) {
 	case "color":
@@ -334,59 +338,138 @@ func adaptStyleDeclForDark(prop, val string) string {
 }
 
 // adaptInlineStyleForDark rewrites color/background/border declarations inside an inline style attribute.
+// 按词法单遍切分声明，正确跳过引号字符串与注释。
 func adaptInlineStyleForDark(style string) string {
-	parts := strings.Split(style, ";")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		trimmed := strings.TrimSpace(part)
-		if trimmed == "" {
+	var out []string
+	start := 0
+	var quote byte
+	for i := 0; i < len(style); i++ {
+		ch := style[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < len(style) {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
 			continue
 		}
-		colon := strings.IndexByte(trimmed, ':')
-		if colon <= 0 {
-			out = append(out, trimmed)
+		if ch == '\\' && i+1 < len(style) {
+			i++
 			continue
 		}
-		prop := strings.TrimSpace(trimmed[:colon])
-		val := strings.TrimSpace(trimmed[colon+1:])
-		out = append(out, prop+": "+adaptStyleDeclForDark(prop, val))
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '/' && i+1 < len(style) && style[i+1] == '*' {
+			end := strings.Index(style[i+2:], "*/")
+			if end < 0 {
+				i = len(style) - 1
+				break
+			}
+			i += 2 + end + 1
+			continue
+		}
+		if ch == ';' {
+			if decl := adaptSingleDecl(style[start:i]); decl != "" {
+				out = append(out, decl)
+			}
+			start = i + 1
+		}
+	}
+	if start < len(style) {
+		if decl := adaptSingleDecl(style[start:]); decl != "" {
+			out = append(out, decl)
+		}
 	}
 	return strings.Join(out, "; ")
 }
 
+func adaptSingleDecl(part string) string {
+	trimmed := strings.TrimSpace(part)
+	if trimmed == "" {
+		return ""
+	}
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 0 {
+		return trimmed
+	}
+	prop := strings.TrimSpace(trimmed[:colon])
+	val := strings.TrimSpace(trimmed[colon+1:])
+	return prop + ": " + adaptStyleDeclForDark(prop, val)
+}
+
 // adaptCSSBlockForDark adapts hardcoded light colors inside <style> blocks while skipping
 // author-authored @media (prefers-color-scheme: dark) blocks.
+// 使用单遍 O(N) 词法扫描，防止恶意大量 `{` 退化为 O(N^2) 阻塞 UI 主线程。
 func adaptCSSBlockForDark(css string) string {
+	if len(css) == 0 || len(css) > maxDarkCSSBytes {
+		return css
+	}
 	// Skip rewriting if the email already defines its own dark-mode media query rules.
 	if strings.Contains(strings.ToLower(css), "prefers-color-scheme") {
 		return css
 	}
 	var out strings.Builder
 	out.Grow(len(css))
-	i := 0
-	for i < len(css) {
-		open := strings.IndexByte(css[i:], '{')
-		if open < 0 {
-			out.WriteString(css[i:])
-			break
-		}
-		out.WriteString(css[i : i+open+1])
-		i += open + 1
-		// Find matching closing brace (skipping nested @media blocks gently by handling inner blocks).
-		closeIdx := strings.IndexByte(css[i:], '}')
-		nextOpen := strings.IndexByte(css[i:], '{')
-		if nextOpen >= 0 && (closeIdx < 0 || nextOpen < closeIdx) {
-			// Nested at-rule (e.g. @media (max-width: 600px) { .card { ... } }): keep header and continue.
+
+	segStart := 0
+	inDeclCandidate := false
+	var quote byte
+
+	for i := 0; i < len(css); i++ {
+		ch := css[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < len(css) {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
 			continue
 		}
-		if closeIdx < 0 {
-			out.WriteString(adaptInlineStyleForDark(css[i:]))
-			break
+		if ch == '\\' && i+1 < len(css) {
+			i++
+			continue
 		}
-		body := css[i : i+closeIdx]
-		out.WriteString(adaptInlineStyleForDark(body))
-		out.WriteByte('}')
-		i += closeIdx + 1
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '/' && i+1 < len(css) && css[i+1] == '*' {
+			end := strings.Index(css[i+2:], "*/")
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 1
+			continue
+		}
+		switch ch {
+		case '{':
+			// 无论之前是否为候选声明块，遇到嵌套 '{' 都说明前段是选择器或 @media 头部，原样输出。
+			out.WriteString(css[segStart : i+1])
+			segStart = i + 1
+			inDeclCandidate = true
+		case '}':
+			if inDeclCandidate {
+				out.WriteString(adaptInlineStyleForDark(css[segStart:i]))
+			} else {
+				out.WriteString(css[segStart:i])
+			}
+			out.WriteByte('}')
+			segStart = i + 1
+			inDeclCandidate = false
+		}
+	}
+	if segStart < len(css) {
+		if inDeclCandidate {
+			out.WriteString(adaptInlineStyleForDark(css[segStart:]))
+		} else {
+			out.WriteString(css[segStart:])
+		}
 	}
 	return out.String()
 }

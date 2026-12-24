@@ -1,13 +1,15 @@
 package webview
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"mailo/internal/render"
@@ -62,12 +64,17 @@ func (s *RenderSlot) Activate(input RenderInput) (string, render.SanitizeResult)
 	inlineCIDs := make(map[string]bool, len(input.InlineResources))
 	inlineCopy := make(map[string]Resource, len(input.InlineResources))
 	for k, res := range input.InlineResources {
-		norm := render.NormalizeCID(k)
+		norm := render.NormalizeCIDHeader(k)
 		if norm == "" || len(res.Data) == 0 {
 			continue
 		}
+		// 仅放行通过魔数校验的安全光栅图像，阻断内联 SVG/HTML/XML 进入 WebView。
+		safeCT, err := render.VerifySafeRasterImage(res.ContentType, res.Data)
+		if err != nil {
+			continue
+		}
 		inlineCIDs[norm] = true
-		inlineCopy[norm] = res
+		inlineCopy[norm] = Resource{ContentType: safeCT, Data: res.Data}
 	}
 
 	remoteMap := make(map[string]string, len(input.RemoteResources))
@@ -77,10 +84,14 @@ func (s *RenderSlot) Activate(input RenderInput) (string, render.SanitizeResult)
 		if len(res.Data) == 0 {
 			continue
 		}
+		safeCT, err := render.VerifySafeRasterImage(res.ContentType, res.Data)
+		if err != nil {
+			continue
+		}
 		idx++
 		id := fmt.Sprintf("%d", idx)
 		remoteMap[rawURL] = fmt.Sprintf("%s://%s/remote/%s", Scheme, token, id)
-		remoteByID[id] = res
+		remoteByID[id] = Resource{ContentType: safeCT, Data: res.Data}
 	}
 
 	sanitized := render.SanitizeHTML(input.RawHTML, render.SanitizeOptions{
@@ -126,16 +137,6 @@ func (s *RenderSlot) ActiveBodyURL() string {
 
 // ServeHTTP serves mailo-msg:// requests strictly scoped to the active token.
 func (s *RenderSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; img-src mailo-msg:; style-src 'unsafe-inline'; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';")
-
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
 	host := strings.ToLower(r.URL.Host)
 	p := r.URL.Path
 
@@ -146,6 +147,20 @@ func (s *RenderSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	remoteMap := s.remoteByID
 	darkMode := s.darkMode
 	s.mu.RUnlock()
+
+	imgSrc := Scheme + ":"
+	if activeToken != "" {
+		imgSrc = Scheme + "://" + activeToken
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy",
+		fmt.Sprintf("default-src 'none'; img-src %s; style-src 'unsafe-inline'; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';", imgSrc))
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 
 	if host == blankHost && p == "/empty.html" {
 		bg := "#ffffff"
@@ -169,21 +184,20 @@ func (s *RenderSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case strings.HasPrefix(p, "/cid/"):
+		// r.URL.Path 已由 net/url 解码过一次，使用 NormalizeCIDHeader 避免对字面 %xx 二次解码。
 		rawCID := strings.TrimPrefix(p, "/cid/")
-		if unescaped, err := url.PathUnescape(rawCID); err == nil {
-			rawCID = unescaped
-		}
-		cid := render.NormalizeCID(rawCID)
+		cid := render.NormalizeCIDHeader(rawCID)
 		res, ok := inlineMap[cid]
 		if !ok || len(res.Data) == 0 {
 			http.NotFound(w, r)
 			return
 		}
-		ct := res.ContentType
-		if ct == "" {
-			ct = "application/octet-stream"
+		safeCT, err := render.VerifySafeRasterImage(res.ContentType, res.Data)
+		if err != nil {
+			http.NotFound(w, r)
+			return
 		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeCT)
 		_, _ = w.Write(res.Data)
 		return
 
@@ -194,11 +208,12 @@ func (s *RenderSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		ct := res.ContentType
-		if ct == "" {
-			ct = "application/octet-stream"
+		safeCT, err := render.VerifySafeRasterImage(res.ContentType, res.Data)
+		if err != nil {
+			http.NotFound(w, r)
+			return
 		}
-		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Type", safeCT)
 		_, _ = w.Write(res.Data)
 		return
 
@@ -207,13 +222,11 @@ func (s *RenderSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// webKitBlockRemoteRules is a WebKit content blocker list blocking all remote/file
-// network loads inside the email WKWebView as defense-in-depth alongside CSP.
+// webKitBlockRemoteRules 采用默认拒绝并仅放行 mailo-msg:// 与 about:blank 的白名单内容拦截策略。
 const webKitBlockRemoteRules = `[
-  {"trigger": {"url-filter": "^https?://"}, "action": {"type": "block"}},
-  {"trigger": {"url-filter": "^wss?://"}, "action": {"type": "block"}},
-  {"trigger": {"url-filter": "^ftp://"}, "action": {"type": "block"}},
-  {"trigger": {"url-filter": "^file://"}, "action": {"type": "block"}}
+  {"trigger": {"url-filter": ".*"}, "action": {"type": "block"}},
+  {"trigger": {"url-filter": "^mailo-msg://"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^about:blank"}, "action": {"type": "ignore-previous-rules"}}
 ]`
 
 var (
@@ -249,6 +262,9 @@ func NewReader(win *mygo.Window, onLinkOpened func(string), onLinkBlocked func(s
 	var rules []*mygo.ContentRules
 	if compiled, err := mygo.CompileContentRules("mailo-block-remote", webKitBlockRemoteRules); err == nil && compiled != nil {
 		rules = append(rules, compiled)
+	} else {
+		// WebKit 规则存储异常时记录告警并由 Untrusted + 严格 CSP + OnWillNavigate 兜底，避免静默导致整个阅读器不可用。
+		log.Printf("mailo/webview: compile content rules failed (falling back to CSP/navigation isolation): %v", err)
 	}
 
 	wv, err := win.NewWebView(mygo.WebViewOptions{
@@ -258,6 +274,7 @@ func NewReader(win *mygo.Window, onLinkOpened func(string), onLinkBlocked func(s
 			Untrusted:    true,
 			DevTools:     mygo.DevToolsDisabled,
 			ContentRules: rules,
+			Session:      mygo.NewEphemeralSession(),
 		},
 	})
 	if err != nil {
@@ -373,7 +390,9 @@ func (r *Reader) PageDown() {
 		return
 	}
 	go func() {
-		_, _ = r.view.Page().Eval(`window.scrollBy({top: Math.max(120, Math.round(window.innerHeight * 0.85)), behavior: 'smooth'})`)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = r.view.Page().EvalContext(ctx, `window.scrollBy({top: Math.max(120, Math.round(window.innerHeight * 0.85)), behavior: 'smooth'})`)
 	}()
 }
 
@@ -392,7 +411,7 @@ func (r *Reader) Destroy() {
 func randomToken() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "fallbacktoken"
+		panic(fmt.Sprintf("webview: crypto/rand failed: %v", err))
 	}
 	return hex.EncodeToString(b[:])
 }

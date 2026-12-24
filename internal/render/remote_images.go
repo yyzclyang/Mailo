@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	DefaultMaxRemoteImageBytes = 10 * 1024 * 1024 // 10 MiB per image
-	DefaultMaxRemoteRedirects  = 5
-	DefaultRemoteImageTimeout  = 15 * time.Second
+	DefaultMaxRemoteImageBytes      = 10 * 1024 * 1024 // 10 MiB per image
+	DefaultMaxRemoteRedirects       = 5
+	DefaultRemoteImageTimeout       = 15 * time.Second
+	DefaultMaxRemoteImagesPerEmail  = 50
+	DefaultMaxRemoteImagesTotalSize = 32 * 1024 * 1024 // 单封邮件批量远图内存上限 32 MiB
+	DefaultRemoteImagesBatchTimeout = 45 * time.Second // 单封邮件批量远图总超时
 )
 
 // FetchedImage holds a verified raster image downloaded by Go.
@@ -183,7 +186,7 @@ func (f *RemoteImageFetcher) doSingleHop(ctx context.Context, policy netx.Policy
 		dialer = netx.NewDialer()
 	}
 
-	decision, err := dialer.ResolveRoute(policy, addr)
+	decision, err := dialer.ResolveRouteWithScheme(policy, u.Scheme, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +292,12 @@ func isRedirectStatus(code int) bool {
 		code == http.StatusSeeOther ||
 		code == http.StatusTemporaryRedirect ||
 		code == http.StatusPermanentRedirect
+}
+
+// VerifySafeRasterImage enforces strict raster-only content checking (PNG/JPEG/GIF/WebP),
+// explicitly rejecting SVG (even with scripts) and HTML disguised as an image.
+func VerifySafeRasterImage(headerCT string, data []byte) (string, error) {
+	return verifySafeRasterImage(headerCT, data)
 }
 
 // verifySafeRasterImage enforces strict raster-only content checking (PNG/JPEG/GIF/WebP),

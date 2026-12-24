@@ -9,6 +9,7 @@ import (
 	"mime"
 	"mime/quotedprintable"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
@@ -89,7 +90,12 @@ type ParsedMessage struct {
 // MaxAttachmentBytes is the per-part safety limit (25 MiB) enforced on decoded attachments.
 const MaxAttachmentBytes = 25 * 1024 * 1024
 
-const maxMIMEPartBytes = MaxAttachmentBytes // 25 MiB safety cap per part
+const (
+	maxMIMEPartBytes     = MaxAttachmentBytes // 25 MiB safety cap per part
+	maxMIMETextPartBytes = 4 * 1024 * 1024    // 单个纯文本/HTML 正文上限
+	maxMIMETotalBytes    = 50 * 1024 * 1024   // 单封邮件累计解码上限，防止多 part 叠加 OOM
+	maxMIMEParts         = 128                // 单封邮件最多解析 part 数
+)
 
 // ParseMIME parses a raw RFC 5322 email into plain text, HTML, inline cid: resources,
 // attachments (with sanitized filenames), and a clean snippet.
@@ -100,7 +106,11 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 		if message.IsUnknownCharset(err) && mr != nil {
 			// Continue reading with fallback bytes.
 		} else {
-			plain := strings.TrimSpace(string(raw))
+			fallback := raw
+			if len(fallback) > maxMIMETextPartBytes {
+				fallback = fallback[:maxMIMETextPartBytes]
+			}
+			plain := strings.TrimSpace(string(fallback))
 			return &ParsedMessage{
 				PlainText: plain,
 				Snippet:   makeSnippet(plain, 80),
@@ -113,8 +123,10 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 	var plainParts []string
 	var htmlParts []string
 	attIdx := 0
+	partCount := 0
+	var totalBytes int64
 
-	for {
+	for partCount < maxMIMEParts && totalBytes < maxMIMETotalBytes {
 		p, err := mr.NextPart()
 		if err == io.EOF {
 			break
@@ -126,18 +138,31 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				break
 			}
 		}
+		partCount++
+		remaining := maxMIMETotalBytes - totalBytes
+		if remaining <= 0 {
+			break
+		}
 
 		switch h := p.Header.(type) {
 		case *gomail.InlineHeader:
 			ct, params, _ := h.ContentType()
 			ct = strings.ToLower(strings.TrimSpace(ct))
-			cid := NormalizeCID(h.Get("Content-ID"))
+			cid := NormalizeCIDHeader(h.Get("Content-ID"))
 			disp, dispParams, _ := h.ContentDisposition()
 
-			data, exceeded, rErr := readLimited(p.Body, maxMIMEPartBytes)
+			partLimit := min(int64(maxMIMEPartBytes), remaining)
+			isTextPart := cid == "" && disp != "attachment" && (ct == "text/plain" || ct == "" || ct == "text/html")
+			if isTextPart {
+				partLimit = min(int64(maxMIMETextPartBytes), remaining)
+			}
+			data, exceeded, rErr := readLimited(p.Body, partLimit)
 			if rErr != nil && len(data) == 0 {
 				continue
 			}
+			// 无论是否超限都计入累计读取量，防止大量超限 part 反复分配内存。
+			totalBytes += int64(len(data))
+			exceededPartCap := exceeded && partLimit == maxMIMEPartBytes
 
 			// Inline image or CID-referenced asset.
 			if cid != "" && !strings.HasPrefix(ct, "text/") {
@@ -165,14 +190,14 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				}
 				if !exceeded {
 					att.Data = data
-				} else {
+				} else if exceededPartCap {
 					att.Size = maxMIMEPartBytes + 1
 				}
 				out.Attachments = append(out.Attachments, att)
 				continue
 			}
 
-			text := decodeCharsetIfNeeded(data, params["charset"])
+			text := decodeCharsetIfNeeded(data, params["charset"], false)
 			switch ct {
 			case "text/plain", "":
 				plainParts = append(plainParts, text)
@@ -194,7 +219,7 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 				}
 				if !exceeded {
 					att.Data = data
-				} else {
+				} else if exceededPartCap {
 					att.Size = maxMIMEPartBytes + 1
 				}
 				out.Attachments = append(out.Attachments, att)
@@ -206,11 +231,14 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 			if name == "" {
 				name = params["name"]
 			}
-			cid := NormalizeCID(h.Get("Content-ID"))
-			data, exceeded, rErr := readLimited(p.Body, maxMIMEPartBytes)
+			cid := NormalizeCIDHeader(h.Get("Content-ID"))
+			partLimit := min(int64(maxMIMEPartBytes), remaining)
+			data, exceeded, rErr := readLimited(p.Body, partLimit)
 			if rErr != nil && len(data) == 0 {
 				continue
 			}
+			totalBytes += int64(len(data))
+			exceededPartCap := exceeded && partLimit == maxMIMEPartBytes
 			if cid != "" && strings.HasPrefix(strings.ToLower(ct), "image/") && !exceeded {
 				out.Inlines = append(out.Inlines, ParsedInline{
 					CID:         cid,
@@ -228,7 +256,7 @@ func ParseMIME(raw []byte) (*ParsedMessage, error) {
 			}
 			if !exceeded {
 				att.Data = data
-			} else {
+			} else if exceededPartCap {
 				att.Size = maxMIMEPartBytes + 1
 			}
 			out.Attachments = append(out.Attachments, att)
@@ -287,7 +315,7 @@ func DecodeTransferEncoding(raw []byte, encoding string, maxBytes int64) ([]byte
 
 // DecodeTextCharset decodes raw part bytes into UTF-8 using the declared MIME charset.
 func DecodeTextCharset(data []byte, cs string) string {
-	return decodeCharsetIfNeeded(data, cs)
+	return decodeCharsetIfNeeded(data, cs, true)
 }
 
 // MakeSnippet creates a normalized short plain-text preview up to maxRunes runes.
@@ -295,30 +323,43 @@ func MakeSnippet(plain string, maxRunes int) string {
 	return makeSnippet(plain, maxRunes)
 }
 
-func decodeCharsetIfNeeded(data []byte, cs string) string {
-	// go-message/mail already decodes registered charsets in p.Body, so valid UTF-8 is returned as-is.
-	if cs == "" || strings.EqualFold(cs, "utf-8") || strings.EqualFold(cs, "utf8") || strings.EqualFold(cs, "us-ascii") {
+func decodeCharsetIfNeeded(data []byte, cs string, rawStream bool) string {
+	normCS := strings.ToLower(strings.TrimSpace(cs))
+	if normCS == "utf-8" || normCS == "utf8" || normCS == "us-ascii" {
 		return string(data)
 	}
-	if isValidUTF8Bytes(data) {
-		return string(data)
-	}
-	reader, err := charset.Reader(strings.ToLower(strings.TrimSpace(cs)), bytes.NewReader(data))
-	if err != nil {
-		// Last-resort GB18030 attempt for unlabeled Chinese mail.
-		if b, err2 := io.ReadAll(transform.NewReader(bytes.NewReader(data), simplifiedchinese.GB18030.NewDecoder())); err2 == nil {
+	if normCS == "" {
+		if isValidUTF8Bytes(data) {
+			return string(data)
+		}
+		// 无字符集声明且非合法 UTF-8 时兜底尝试 GB18030。
+		if b, err := io.ReadAll(io.LimitReader(transform.NewReader(bytes.NewReader(data), simplifiedchinese.GB18030.NewDecoder()), maxMIMETextPartBytes)); err == nil {
 			return string(b)
 		}
 		return string(data)
 	}
-	if b, err := io.ReadAll(reader); err == nil {
+	// go-message/mail 已对已注册字符集自动解码，仅在非原始流且已是合法 UTF-8 时跳过二次转码；
+	// 原始字节流需兼容 iso-2022-jp / hz-gb-2312 等 7-bit 编码（其字节本身满足 ASCII/UTF-8）。
+	if !rawStream && isValidUTF8Bytes(data) {
+		return string(data)
+	}
+	reader, err := charset.Reader(normCS, bytes.NewReader(data))
+	if err != nil {
+		if !isValidUTF8Bytes(data) {
+			if b, err2 := io.ReadAll(io.LimitReader(transform.NewReader(bytes.NewReader(data), simplifiedchinese.GB18030.NewDecoder()), maxMIMETextPartBytes)); err2 == nil {
+				return string(b)
+			}
+		}
+		return string(data)
+	}
+	if b, err := io.ReadAll(io.LimitReader(reader, maxMIMETextPartBytes)); err == nil {
 		return string(b)
 	}
 	return string(data)
 }
 
 func isValidUTF8Bytes(b []byte) bool {
-	return !bytes.ContainsRune(b, '\uFFFD') && strings.ToValidUTF8(string(b), "\uFFFD") == string(b)
+	return utf8.Valid(b) && !bytes.ContainsRune(b, '\uFFFD')
 }
 
 func makeSnippet(plain string, maxRunes int) string {

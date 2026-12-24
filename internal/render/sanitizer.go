@@ -9,8 +9,15 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	xhtml "golang.org/x/net/html"
+)
+
+const (
+	maxSanitizeHTMLBytes = 4 * 1024 * 1024 // 单封 HTML 净化输入上限，防止超大正文 OOM/卡顿
+	maxSanitizeDOMDepth  = 256             // DOM 最大递归深度，防止恶意深度嵌套导致栈溢出
+	maxFilenameBytes     = 200             // 附件名 UTF-8 字节上限（低于 macOS NAME_MAX=255）
 )
 
 // SanitizeOptions controls HTML email sanitization and resource rewriting.
@@ -98,22 +105,44 @@ var (
 		// Handled specially: href, src, background
 	}
 
-	cssURLRe        = regexp.MustCompile(`(?i)url\s*\([^)]*\)`)
+	cssURLRe        = regexp.MustCompile(`(?i)\burl\s*\([^)]*\)?`)
+	cssImageSetRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])(?:-webkit-)?image-set\s*\([^)]*\)?`)
+	cssSrcFuncRe    = regexp.MustCompile(`(?i)\bsrc\s*\([^)]*\)?`)
 	cssImportRe     = regexp.MustCompile(`(?i)@import\b[^;]*;?`)
+	cssFontFaceRe   = regexp.MustCompile(`(?i)@font-face\s*\{[^}]*\}?`)
 	cssExpressionRe = regexp.MustCompile(`(?i)(expression\s*\(|javascript\s*:|vbscript\s*:|-moz-binding|behavior\s*:)`)
+	cssPosFixedRe   = regexp.MustCompile(`(?i)\bposition\s*:\s*fixed\b`)
+	cssCommentRe    = regexp.MustCompile(`/\*[\s\S]*?(?:\*/|$)`)
 )
 
-// NormalizeCID normalizes a Content-ID header or cid: reference.
+// NormalizeCID normalizes a cid: URL reference (performing single PathUnescape if percent-encoded).
 func NormalizeCID(cid string) string {
 	s := strings.TrimSpace(cid)
-	s = strings.TrimPrefix(s, "cid:")
-	s = strings.TrimPrefix(s, "CID:")
+	if len(s) >= 4 && strings.EqualFold(s[:4], "cid:") {
+		s = s[4:]
+	}
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(s, "<")
 	s = strings.TrimSuffix(s, ">")
-	if unescaped, err := url.QueryUnescape(s); err == nil {
-		s = unescaped
+	// 仅对 HTML 中的 cid: URL 引用做一次 PathUnescape，避免把合法 '+' 误转为空格。
+	if strings.Contains(s, "%") {
+		if unescaped, err := url.PathUnescape(s); err == nil {
+			s = unescaped
+		}
 	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// NormalizeCIDHeader normalizes a MIME Content-ID header or an already URL-decoded path
+// without running URL unescape again (preventing double-decoding of literal %xx sequences).
+func NormalizeCIDHeader(cid string) string {
+	s := strings.TrimSpace(cid)
+	if len(s) >= 4 && strings.EqualFold(s[:4], "cid:") {
+		s = s[4:]
+	}
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "<")
+	s = strings.TrimSuffix(s, ">")
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
@@ -136,7 +165,7 @@ func IsAllowedExternalLink(rawURL string) bool {
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https":
-		return u.Host != ""
+		return u.Hostname() != ""
 	case "mailto":
 		return u.Opaque != "" || u.Path != ""
 	default:
@@ -144,12 +173,13 @@ func IsAllowedExternalLink(rawURL string) bool {
 	}
 }
 
-// SanitizeFilename removes directory traversal and unsafe characters from an attachment filename.
+// SanitizeFilename removes directory traversal, Bidi spoofing controls, and unsafe characters from an attachment filename.
 func SanitizeFilename(name string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(name), `\`, "/")
 	s = path.Base("/" + s)
 	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == '/' || r == ':' {
+		// 过滤路径分隔符、C0/C1 控制字符以及全部 Unicode 格式字符（含 RTLO U+202E 与零宽字符）。
+		if r < 0x20 || r == 0x7f || r == '/' || r == ':' || unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
 			return -1
 		}
 		return r
@@ -158,13 +188,47 @@ func SanitizeFilename(name string) string {
 	if s == "" || s == "." || s == ".." {
 		return "attachment"
 	}
+	if len(s) > maxFilenameBytes {
+		s = truncateFilenameUTF8(s, maxFilenameBytes)
+	}
 	return s
+}
+
+func truncateFilenameUTF8(name string, maxBytes int) string {
+	ext := path.Ext(name)
+	if len(ext) > 32 || len(ext) >= maxBytes {
+		ext = ""
+	}
+	stem := name[:len(name)-len(ext)]
+	budget := maxBytes - len(ext)
+	var b strings.Builder
+	b.Grow(maxBytes)
+	for _, r := range stem {
+		rl := utf8.RuneLen(r)
+		if rl < 0 || b.Len()+rl > budget {
+			break
+		}
+		b.WriteRune(r)
+	}
+	res := strings.TrimRight(b.String(), ". ") + ext
+	if res == "" || res == "." || res == ".." {
+		return "attachment"
+	}
+	return res
 }
 
 // SanitizeHTML cleans untrusted email HTML, removes scripts/forms/iframes/redirects/
 // dangerous links/external resource references, rewrites allowed cid: and pre-fetched
 // remote images to token-scoped mailo-msg:// URLs, and wraps the output with a strict CSP.
 func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
+	if len(rawHTML) > maxSanitizeHTMLBytes {
+		// 仅在截断点最多回退 3 字节以对齐多字节 UTF-8 字符起点，避免非法字节触发 O(N^2) 扫描。
+		cut := maxSanitizeHTMLBytes
+		for cut > 0 && cut > maxSanitizeHTMLBytes-utf8.UTFMax && !utf8.RuneStart(rawHTML[cut]) {
+			cut--
+		}
+		rawHTML = rawHTML[:cut]
+	}
 	doc, err := xhtml.Parse(strings.NewReader(rawHTML))
 	if err != nil {
 		escaped := html.EscapeString(rawHTML)
@@ -189,38 +253,51 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 	applyDark := opts.DarkMode && !opts.LightBackground
 
 	// Collect safe <style> blocks first (stripped of @import/url()/expression),
-	// then sanitize the body subtree.
-	var collectStyles func(*xhtml.Node)
-	collectStyles = func(n *xhtml.Node) {
-		if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, "style") {
-			var sb strings.Builder
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				if c.Type == xhtml.TextNode {
-					sb.WriteString(c.Data)
-				}
-			}
-			if cleaned := sanitizeCSS(sb.String()); cleaned != "" {
-				if applyDark {
-					cleaned = adaptCSSBlockForDark(cleaned)
-				}
-				styles = append(styles, cleaned)
-			}
+	// skipping dropped subtrees (svg/math/template/noscript 等) and enforcing depth cap.
+	var collectStyles func(*xhtml.Node, int)
+	collectStyles = func(n *xhtml.Node, depth int) {
+		if depth > maxSanitizeDOMDepth {
 			return
 		}
+		if n.Type == xhtml.ElementNode {
+			tag := strings.ToLower(n.Data)
+			if tag == "style" {
+				var sb strings.Builder
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					if c.Type == xhtml.TextNode {
+						sb.WriteString(c.Data)
+					}
+				}
+				if cleaned := sanitizeCSS(sb.String()); cleaned != "" {
+					if applyDark {
+						cleaned = adaptCSSBlockForDark(cleaned)
+					}
+					styles = append(styles, cleaned)
+				}
+				return
+			}
+			// head 内的 <style> 允许保留，其余被丢弃子树内的样式块一律剪枝跳过。
+			if tag != "head" && droppedSubtreeTags[tag] {
+				return
+			}
+		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			collectStyles(c)
+			collectStyles(c, depth+1)
 		}
 	}
-	collectStyles(doc)
+	collectStyles(doc, 0)
 
-	body := findElement(doc, "body")
+	body := findElement(doc, "body", 0)
 	if body == nil {
 		body = doc
 	}
 
 	var plainBuf strings.Builder
-	var sanitizeNode func(*xhtml.Node) *xhtml.Node
-	sanitizeNode = func(n *xhtml.Node) *xhtml.Node {
+	var sanitizeNode func(*xhtml.Node, int) *xhtml.Node
+	sanitizeNode = func(n *xhtml.Node, depth int) *xhtml.Node {
+		if depth > maxSanitizeDOMDepth {
+			return nil
+		}
 		switch n.Type {
 		case xhtml.TextNode:
 			if t := n.Data; t != "" {
@@ -242,7 +319,7 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 			if !allowedTags[tag] {
 				frag := &xhtml.Node{Type: xhtml.ElementNode, Data: "span"}
 				for c := n.FirstChild; c != nil; c = c.NextSibling {
-					if child := sanitizeNode(c); child != nil {
+					if child := sanitizeNode(c, depth+1); child != nil {
 						frag.AppendChild(child)
 					}
 				}
@@ -250,81 +327,84 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 			}
 
 			out := &xhtml.Node{Type: xhtml.ElementNode, Data: tag}
-			for _, a := range n.Attr {
-				key := strings.ToLower(strings.TrimSpace(a.Key))
-				val := strings.TrimSpace(a.Val)
-				if strings.HasPrefix(key, "on") || key == "download" || key == "target" || key == "srcset" || key == "ping" || key == "formaction" {
-					continue
-				}
-
-				switch key {
-				case "href":
-					if tag != "a" {
+			// <body> 自身属性不会被渲染到最终 innerHTML，避免把不可渲染的 body 属性计入远图拦截计数。
+			if tag != "body" {
+				for _, a := range n.Attr {
+					key := strings.ToLower(strings.TrimSpace(a.Key))
+					val := strings.TrimSpace(a.Val)
+					if strings.HasPrefix(key, "on") || key == "download" || key == "target" || key == "srcset" || key == "ping" || key == "formaction" {
 						continue
 					}
-					if strings.HasPrefix(val, "#") {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "href", Val: val})
-					} else if IsAllowedExternalLink(val) {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "href", Val: val})
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "rel", Val: "noopener noreferrer"})
-					} else {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "data-blocked-href", Val: "1"})
-					}
 
-				case "src":
-					if tag != "img" {
-						continue
-					}
-					rewritten, isBlocked := rewriteImageURL(val, opts, recordRemote)
-					if rewritten != "" {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "src", Val: rewritten})
-					} else if isBlocked {
-						blockedCount++
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "data-remote-blocked", Val: "1"})
-					}
-
-				case "background":
-					rewritten, isBlocked := rewriteImageURL(val, opts, recordRemote)
-					if rewritten != "" {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "background", Val: rewritten})
-					} else if isBlocked {
-						blockedCount++
-					}
-
-				case "style":
-					cleaned := sanitizeInlineStyle(val, &blockedCount, recordRemote)
-					if applyDark && cleaned != "" {
-						cleaned = adaptInlineStyleForDark(cleaned)
-					}
-					if cleaned != "" {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: "style", Val: cleaned})
-					}
-
-				case "bgcolor":
-					if applyDark {
-						if adapted, ok := adaptDarkBgColor(val); ok {
-							val = adapted
+					switch key {
+					case "href":
+						if tag != "a" {
+							continue
 						}
-					}
-					out.Attr = append(out.Attr, xhtml.Attribute{Key: "bgcolor", Val: val})
-
-				case "color":
-					if applyDark {
-						if adapted, ok := adaptDarkTextColor(val); ok {
-							val = adapted
+						if strings.HasPrefix(val, "#") {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "href", Val: val})
+						} else if IsAllowedExternalLink(val) {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "href", Val: val})
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "rel", Val: "noopener noreferrer"})
+						} else {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "data-blocked-href", Val: "1"})
 						}
-					}
-					out.Attr = append(out.Attr, xhtml.Attribute{Key: "color", Val: val})
 
-				default:
-					if allowedAttrs[key] {
-						out.Attr = append(out.Attr, xhtml.Attribute{Key: key, Val: val})
+					case "src":
+						if tag != "img" {
+							continue
+						}
+						rewritten, isBlocked := rewriteImageURL(val, opts, recordRemote)
+						if rewritten != "" {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "src", Val: rewritten})
+						} else if isBlocked {
+							blockedCount++
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "data-remote-blocked", Val: "1"})
+						}
+
+					case "background":
+						rewritten, isBlocked := rewriteImageURL(val, opts, recordRemote)
+						if rewritten != "" {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "background", Val: rewritten})
+						} else if isBlocked {
+							blockedCount++
+						}
+
+					case "style":
+						cleaned := sanitizeInlineStyle(val, &blockedCount, recordRemote)
+						if applyDark && cleaned != "" {
+							cleaned = adaptInlineStyleForDark(cleaned)
+						}
+						if cleaned != "" {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: "style", Val: cleaned})
+						}
+
+					case "bgcolor":
+						if applyDark {
+							if adapted, ok := adaptDarkBgColor(val); ok {
+								val = adapted
+							}
+						}
+						out.Attr = append(out.Attr, xhtml.Attribute{Key: "bgcolor", Val: val})
+
+					case "color":
+						if applyDark {
+							if adapted, ok := adaptDarkTextColor(val); ok {
+								val = adapted
+							}
+						}
+						out.Attr = append(out.Attr, xhtml.Attribute{Key: "color", Val: val})
+
+					default:
+						if allowedAttrs[key] {
+							out.Attr = append(out.Attr, xhtml.Attribute{Key: key, Val: val})
+						}
 					}
 				}
 			}
 
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				if child := sanitizeNode(c); child != nil {
+				if child := sanitizeNode(c, depth+1); child != nil {
 					out.AppendChild(child)
 				}
 			}
@@ -333,7 +413,7 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 		case xhtml.DocumentNode:
 			out := &xhtml.Node{Type: xhtml.ElementNode, Data: "div"}
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				if child := sanitizeNode(c); child != nil {
+				if child := sanitizeNode(c, depth+1); child != nil {
 					out.AppendChild(child)
 				}
 			}
@@ -344,7 +424,7 @@ func SanitizeHTML(rawHTML string, opts SanitizeOptions) SanitizeResult {
 		}
 	}
 
-	cleanedBody := sanitizeNode(body)
+	cleanedBody := sanitizeNode(body, 0)
 	var bodyHTML bytes.Buffer
 	if cleanedBody != nil {
 		for c := cleanedBody.FirstChild; c != nil; c = c.NextSibling {
@@ -391,30 +471,140 @@ func rewriteImageURL(raw string, opts SanitizeOptions, recordRemote func(string)
 	return "", false
 }
 
+// decodeCSSEscapes 解码 CSS 反斜杠转义（含十六进制转义）并剥离注释（含未闭合尾部注释）。
+// 仅用于剥除潜在的混淆转义；调用方在循环中调用至完全收敛以防 \5c 75 rl(...) 或 \2f *...*\2f 复活绕过。
+func decodeCSSEscapes(raw string) string {
+	s := cssCommentRe.ReplaceAllString(raw, "")
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		if isHexByte(s[i]) {
+			var code rune
+			digits := 0
+			for i < len(s) && digits < 6 && isHexByte(s[i]) {
+				code = code*16 + hexVal(s[i])
+				i++
+				digits++
+			}
+			// CSS 规范：十六进制转义后可选单个空白符作为分隔符。
+			if i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == '\f') {
+				if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+					i++
+				}
+			} else {
+				i--
+			}
+			if code > 0 && code <= unicode.MaxRune && !unicode.IsControl(code) {
+				b.WriteRune(code)
+			}
+			continue
+		}
+		if s[i] == '\n' || s[i] == '\r' {
+			continue
+		}
+		// 保留反斜杠后面的非十六进制普通转义仅在不会构成引号/反斜杠复活时输出原字符；
+		// 对 '\\' 或引号直接丢弃，防止 \5c 复活或 content: "\\" 吃掉后续闭合引号。
+		if s[i] == '\\' || s[i] == '"' || s[i] == '\'' {
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func hexVal(c byte) rune {
+	switch {
+	case c >= '0' && c <= '9':
+		return rune(c - '0')
+	case c >= 'a' && c <= 'f':
+		return rune(c - 'a' + 10)
+	default:
+		return rune(c - 'A' + 10)
+	}
+}
+
+func normalizeCSSForScan(raw string) (string, bool) {
+	s := raw
+	for range 8 {
+		next := decodeCSSEscapes(s)
+		if next == s {
+			return s, true
+		}
+		s = next
+	}
+	return "", false
+}
+
+func stripDangerousCSS(raw string) string {
+	s := raw
+	// 循环清洗注释、反斜杠转义与危险规则直至收敛；若 8 轮仍未收敛（恶意多层拼装），直接整段丢弃。
+	converged := false
+	for range 8 {
+		prev := s
+		s = decodeCSSEscapes(s)
+		s = cssFontFaceRe.ReplaceAllString(s, "")
+		s = cssImportRe.ReplaceAllString(s, "")
+		s = cssURLRe.ReplaceAllString(s, "none")
+		s = cssImageSetRe.ReplaceAllStringFunc(s, func(m string) string {
+			if len(m) > 0 && (m[0] == ' ' || m[0] == ':' || m[0] == ',' || m[0] == ';') {
+				return m[:1] + "none"
+			}
+			return "none"
+		})
+		s = cssSrcFuncRe.ReplaceAllString(s, "none")
+		s = cssExpressionRe.ReplaceAllString(s, "")
+		s = cssPosFixedRe.ReplaceAllString(s, "position: static")
+		if s == prev {
+			converged = true
+			break
+		}
+	}
+	if !converged {
+		return ""
+	}
+	return s
+}
+
 func sanitizeCSS(css string) string {
-	s := cssImportRe.ReplaceAllString(css, "")
-	s = cssURLRe.ReplaceAllString(s, "none")
-	s = cssExpressionRe.ReplaceAllString(s, "")
+	s := stripDangerousCSS(css)
 	// Prevent closing </style> breakout inside style blocks.
 	s = strings.ReplaceAll(s, "</", "<\\/")
 	return strings.TrimSpace(s)
 }
 
 func sanitizeInlineStyle(style string, blockedCount *int, recordRemote func(string)) string {
+	normalized, ok := normalizeCSSForScan(style)
+	if !ok {
+		return ""
+	}
 	// Detect any remote url(http...) inside inline style before stripping.
-	for _, match := range cssURLRe.FindAllString(style, -1) {
-		inner := strings.TrimSpace(match[strings.IndexByte(match, '(')+1 : len(match)-1])
-		inner = strings.Trim(inner, `"' `)
+	for _, match := range cssURLRe.FindAllString(normalized, -1) {
+		openIdx := strings.IndexByte(match, '(')
+		if openIdx < 0 {
+			continue
+		}
+		inner := match[openIdx+1:]
+		inner = strings.TrimSuffix(inner, ")")
+		inner = strings.Trim(strings.TrimSpace(inner), `"' `)
 		lower := strings.ToLower(inner)
 		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 			recordRemote(inner)
 			*blockedCount++
 		}
 	}
-	s := cssURLRe.ReplaceAllString(style, "none")
-	s = cssImportRe.ReplaceAllString(s, "")
-	s = cssExpressionRe.ReplaceAllString(s, "")
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(stripDangerousCSS(normalized))
 }
 
 func wrapDocument(innerHTML string, opts SanitizeOptions) string {
@@ -430,12 +620,16 @@ func wrapDocument(innerHTML string, opts SanitizeOptions) string {
 		quoteBorder = "#323640"
 		scheme = "dark"
 	}
+	imgSrc := "mailo-msg:"
+	if tok := strings.TrimSpace(opts.Token); tok != "" {
+		imgSrc = "mailo-msg://" + tok
+	}
 	return fmt.Sprintf(`<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="%s">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src mailo-msg:; style-src 'unsafe-inline'; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src %s; style-src 'unsafe-inline'; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';">
 <style>
   :root { color-scheme: %s; }
   html, body {
@@ -454,14 +648,6 @@ func wrapDocument(innerHTML string, opts SanitizeOptions) string {
     box-sizing: border-box;
   }
   img { max-width: 100%%; height: auto; }
-  img[data-remote-blocked="1"] {
-    display: inline-block;
-    min-width: 18px;
-    min-height: 18px;
-    border: 1px dashed #9699a3;
-    border-radius: 3px;
-    background: rgba(150, 153, 163, 0.1);
-  }
   pre { white-space: pre-wrap; overflow-x: auto; }
   blockquote {
     margin: 8px 0;
@@ -470,19 +656,35 @@ func wrapDocument(innerHTML string, opts SanitizeOptions) string {
     opacity: 0.85;
   }
   a { color: %s; }
-  a[data-blocked-href="1"] { color: inherit; text-decoration: line-through; cursor: not-allowed; }
 </style>
 </head>
-<body>%s</body>
-</html>`, scheme, scheme, bg, fg, quoteBorder, linkCol, innerHTML)
+<body>%s<style>
+  img[data-remote-blocked="1"] {
+    display: inline-block !important;
+    min-width: 18px !important;
+    min-height: 18px !important;
+    border: 1px dashed #9699a3 !important;
+    border-radius: 3px !important;
+    background: rgba(150, 153, 163, 0.1) !important;
+  }
+  a[data-blocked-href="1"] {
+    color: inherit !important;
+    text-decoration: line-through !important;
+    cursor: not-allowed !important;
+  }
+</style></body>
+</html>`, scheme, imgSrc, scheme, bg, fg, quoteBorder, linkCol, innerHTML)
 }
 
-func findElement(n *xhtml.Node, tag string) *xhtml.Node {
+func findElement(n *xhtml.Node, tag string, depth int) *xhtml.Node {
+	if depth > maxSanitizeDOMDepth {
+		return nil
+	}
 	if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, tag) {
 		return n
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if found := findElement(c, tag); found != nil {
+		if found := findElement(c, tag, depth+1); found != nil {
 			return found
 		}
 	}
