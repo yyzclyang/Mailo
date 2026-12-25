@@ -81,3 +81,54 @@ func TestSingleInstanceSymlinkPathMatches(t *testing.T) {
 		t.Fatalf("socketPathForDir exceeded maxUnixSunPath (%d): len=%d path=%q", maxUnixSunPath, len(p), p)
 	}
 }
+
+func TestSingleInstanceSetOnActivateCloseIdempotentAndSymlinkParentRejected(t *testing.T) {
+	dir := t.TempDir()
+	var secondCalls atomic.Int32
+	primary, err := AcquireSingleInstance(dir, nil)
+	if err != nil {
+		t.Fatalf("AcquireSingleInstance: %v", err)
+	}
+	defer primary.Close()
+	primary.SetOnActivate(func() { secondCalls.Add(1) })
+
+	if secondary, err := AcquireSingleInstance(dir, nil); err != ErrAlreadyRunning {
+		if secondary != nil {
+			_ = secondary.Close()
+		}
+		t.Fatalf("expected exact ErrAlreadyRunning, got %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for secondCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if secondCalls.Load() != 1 {
+		t.Fatalf("expected updated SetOnActivate callback to fire once, got %d", secondCalls.Load())
+	}
+
+	// 重复 Close 和 nil Close 均应安全幂等
+	if err := primary.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := primary.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	var nilSI *SingleInstance
+	if err := nilSI.Close(); err != nil {
+		t.Fatalf("nil Close failed: %v", err)
+	}
+
+	// ensureSocketParentDir 必须拒绝符号链接父目录
+	base := t.TempDir()
+	realParent := filepath.Join(base, "real_parent")
+	linkParent := filepath.Join(base, "link_parent")
+	if err := os.MkdirAll(realParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSocketParentDir(filepath.Join(linkParent, "mailo.sock")); err == nil {
+		t.Fatal("expected ensureSocketParentDir to reject symlink parent dir")
+	}
+}

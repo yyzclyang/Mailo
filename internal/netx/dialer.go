@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -280,7 +281,7 @@ func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targ
 	if _, err := io.WriteString(conn, req.String()); err != nil {
 		stopCancel()
 		_ = conn.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := handshakeContextErr(ctx, err); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, &StageError{Stage: StageProxy, Message: "代理握手发送失败", Err: err}
@@ -291,7 +292,7 @@ func dialHTTPConnect(ctx context.Context, base *net.Dialer, p *ProxyConfig, targ
 	if err != nil {
 		stopCancel()
 		_ = conn.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := handshakeContextErr(ctx, err); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, &StageError{Stage: StageProxy, Message: "代理握手响应无效", Err: err}
@@ -349,7 +350,7 @@ func dialSOCKS5(ctx context.Context, base *net.Dialer, p *ProxyConfig, targetAdd
 	fail := func(msg string, cause error) (net.Conn, error) {
 		stopCancel()
 		_ = conn.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := handshakeContextErr(ctx, cause); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, &StageError{Stage: StageProxy, Message: msg, Err: cause}
@@ -482,6 +483,17 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
+}
+
+// handshakeContextErr 在 conn.SetDeadline 比 ctx 定时器先微秒级触发时，仍准确归一化为 context.DeadlineExceeded。
+func handshakeContextErr(ctx context.Context, cause error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && errors.Is(cause, os.ErrDeadlineExceeded) && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // Helper to ensure errors.Is works cleanly for PAC checks.
