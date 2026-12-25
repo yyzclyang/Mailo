@@ -557,3 +557,84 @@ func TestGmailLoginSwitchPreservesAccount(t *testing.T) {
 	}
 	check(false, "new")
 }
+
+func TestAccountHelpersAndEffectivePolicyModes(t *testing.T) {
+	db, err := OpenDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets := macos.NewMemorySecretStore()
+
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "Helper@QQ.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// FindDuplicateAccount 大小写与空白不敏感
+	dupID, dupFound, err := db.FindDuplicateAccount("QQ", "  helper@qq.com ")
+	if err != nil || !dupFound || dupID != acc.ID {
+		t.Fatalf("FindDuplicateAccount got id=%q found=%v err=%v", dupID, dupFound, err)
+	}
+	if noneID, noneFound, err := db.FindDuplicateAccount("163", "helper@qq.com"); err != nil || noneFound || noneID != "" {
+		t.Fatalf("expected no duplicate for different provider, got id=%q found=%v err=%v", noneID, noneFound, err)
+	}
+
+	// SetAccountNotifyBadge
+	if err := db.SetAccountNotifyBadge(acc.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	gotAcc, _ := db.GetAccount(acc.ID)
+	if gotAcc.NotifyBadge {
+		t.Fatal("expected NotifyBadge=false after SetAccountNotifyBadge")
+	}
+
+	// SetProxyRemoteImages
+	gp, _, err := db.SaveProxy(ProxyRecord{
+		ID: GlobalProxyID, Scope: "global", Name: "全局", URL: "http://127.0.0.1:7890", AllowRemoteImages: false,
+	}, "gpw", true, secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetProxyRemoteImages(gp.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	gpAfter, _ := db.GetGlobalProxy()
+	if !gpAfter.AllowRemoteImages {
+		t.Fatal("expected AllowRemoteImages=true after SetProxyRemoteImages")
+	}
+
+	// EffectivePolicy 覆盖 direct / system / global / custom 与缺失代理报错
+	ctx := context.Background()
+	pDirect, err := db.EffectivePolicy(ctx, AccountRecord{NetworkMode: netx.ModeDirect}, secrets)
+	if err != nil || pDirect.Mode != netx.ModeDirect || pDirect.Proxy != nil {
+		t.Fatalf("unexpected direct policy: %+v err=%v", pDirect, err)
+	}
+	pSys, err := db.EffectivePolicy(ctx, AccountRecord{NetworkMode: netx.ModeSystem}, secrets)
+	if err != nil || pSys.Mode != netx.ModeSystem {
+		t.Fatalf("unexpected system policy: %+v err=%v", pSys, err)
+	}
+	pGlobal, err := db.EffectivePolicy(ctx, AccountRecord{NetworkMode: netx.ModeGlobal}, secrets)
+	if err != nil || pGlobal.Mode != netx.ModeGlobal || pGlobal.Proxy == nil || pGlobal.Proxy.Password != "gpw" || !pGlobal.Proxy.AllowRemoteImages {
+		t.Fatalf("unexpected global policy: %+v err=%v", pGlobal, err)
+	}
+	cp, _, err := db.SaveProxy(ProxyRecord{
+		Scope: "custom", Name: "专属", URL: "socks5://127.0.0.1:1080", Username: "cu", AllowRemoteImages: true,
+	}, "cpw", true, secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pCustom, err := db.EffectivePolicy(ctx, AccountRecord{NetworkMode: netx.ModeCustom, CustomProxyID: cp.ID}, secrets)
+	if err != nil || pCustom.Mode != netx.ModeCustom || pCustom.Proxy == nil || pCustom.Proxy.Password != "cpw" || !pCustom.Proxy.AllowRemoteImages {
+		t.Fatalf("unexpected valid custom policy: %+v err=%v", pCustom, err)
+	}
+	pMissingCustom, err := db.EffectivePolicy(ctx, AccountRecord{NetworkMode: netx.ModeCustom, CustomProxyID: "nonexistent"}, secrets)
+	if err != nil || pMissingCustom.Mode != netx.ModeCustom || pMissingCustom.Proxy != nil {
+		t.Fatalf("expected nil proxy for missing custom proxy, got %+v err=%v", pMissingCustom, err)
+	}
+	if _, err := db.EffectivePolicy(ctx, AccountRecord{NetworkMode: netx.NetworkMode("unknown")}, secrets); err == nil {
+		t.Fatal("expected error for unknown network mode")
+	}
+}

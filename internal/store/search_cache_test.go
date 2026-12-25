@@ -234,3 +234,58 @@ func TestFTSOrphanCleanupAndSpecialPathForeignKeys(t *testing.T) {
 	}
 	_ = relDB.Close()
 }
+
+func TestSearchSpecialCharsFTSHelpersAndClearAllCaches(t *testing.T) {
+	db, err := OpenDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets := macos.NewMemorySecretStore()
+
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "s@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.UpsertFolders(acc.ID, []FolderRecord{{AccountID: acc.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 1}})
+	id := MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 1, UID: 1}
+	_ = db.UpsertMessageHeaders([]MessageRecord{{Identity: id, FromName: "Alice", Subject: `Quoted "Test" (Alpha)`, ReceivedAt: time.Now()}})
+	if err := db.SaveMessageBody(id, "包含关键字 AlphaToken 的正文", "<p>x</p>", "摘要", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// NUL 字节与 FTS 语法符号不能触发 SQLite 错误
+	for _, q := range []string{"Alpha\x00Token", `"Test"`, "(Alpha)", "a*b+c^d", "\x00\x00"} {
+		if _, err := db.SearchFolderMessages(acc.ID, "INBOX", q, 20); err != nil {
+			t.Fatalf("SearchFolderMessages(%q) returned error: %v", q, err)
+		}
+	}
+
+	// UpsertMessageFTS / DeleteFolderFTS 直接操作与验证
+	if err := db.UpsertMessageFTS(id, "额外全文索引词条"); err != nil {
+		t.Fatalf("UpsertMessageFTS failed: %v", err)
+	}
+	if hits, err := db.SearchFolderMessages(acc.ID, "INBOX", "额外全文索引词条", 10); err != nil || len(hits) != 1 {
+		t.Fatalf("expected FTS hit after UpsertMessageFTS, got %+v err=%v", hits, err)
+	}
+	if err := db.DeleteFolderFTS(acc.ID, "INBOX"); err != nil {
+		t.Fatalf("DeleteFolderFTS failed: %v", err)
+	}
+	if hits, err := db.SearchFolderMessages(acc.ID, "INBOX", "额外全文索引词条", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("expected 0 hits after DeleteFolderFTS, got %+v err=%v", hits, err)
+	}
+
+	// GetCacheLimitBytes 与 ClearAllBodyCaches
+	if lim := db.GetCacheLimitBytes(); lim <= 0 {
+		t.Fatalf("expected positive default cache limit, got %d", lim)
+	}
+	if err := db.ClearAllBodyCaches(); err != nil {
+		t.Fatalf("ClearAllBodyCaches failed: %v", err)
+	}
+	msgAfter, _, err := db.LoadMessageBody(id)
+	if err != nil || msgAfter == nil || msgAfter.BodyCached {
+		t.Fatalf("expected body cleared by ClearAllBodyCaches, got %+v err=%v", msgAfter, err)
+	}
+}

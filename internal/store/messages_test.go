@@ -256,3 +256,108 @@ func TestListMessagesUnlimitedWhenLimitZero(t *testing.T) {
 		t.Fatalf("expected ListMessages(limit=10) to return 10 messages, got %d err=%v", len(limited), err)
 	}
 }
+
+func TestUnreadCountsBatchUpdateAndPendingOpRemoval(t *testing.T) {
+	db, err := OpenDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets := macos.NewMemorySecretStore()
+
+	acc, _, err := db.AddAccount(AccountRecord{
+		Provider: "qq", Email: "u@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertFolders(acc.ID, []FolderRecord{
+		{AccountID: acc.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 0},
+		{AccountID: acc.ID, Name: "Archive", DisplayName: "归档", UIDValidity: 50},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL().Exec(`UPDATE folders SET needs_recheck = 1 WHERE account_id = ? AND name = 'Archive'`, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// HandleUIDValidityChange 从 0 初始化时不应触发重建
+	dropped, rebuilt, err := db.HandleUIDValidityChange(acc.ID, "INBOX", 77)
+	if err != nil || rebuilt || len(dropped) != 0 {
+		t.Fatalf("init uidvalidity from 0 should not rebuild: rebuilt=%v dropped=%v err=%v", rebuilt, dropped, err)
+	}
+
+	// UpdateFolderUnreadCount 仅更新正常且代次匹配的目录，跳过 needs_recheck 或不匹配代次
+	if err := db.UpdateFolderUnreadCount(acc.ID, "INBOX", 77, 9); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateFolderUnreadCount(acc.ID, "INBOX", 88, 99); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateFolderUnreadCount(acc.ID, "Archive", 50, 5); err != nil {
+		t.Fatal(err)
+	}
+	inbox, _ := db.GetFolder(acc.ID, "INBOX")
+	archive, _ := db.GetFolder(acc.ID, "Archive")
+	if inbox.UnreadCount != 9 || !inbox.UnreadKnown {
+		t.Fatalf("unexpected INBOX unread state: %+v", inbox)
+	}
+	if archive.UnreadCount != 0 {
+		t.Fatalf("needs_recheck folder unread should not be updated: %+v", archive)
+	}
+
+	id1 := MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 77, UID: 1}
+	id2 := MessageIdentity{AccountID: acc.ID, FolderName: "INBOX", UIDValidity: 77, UID: 2}
+	if err := db.UpsertMessageHeaders([]MessageRecord{
+		{Identity: id1, Subject: "M1", Unread: true, ReceivedAt: time.Now()},
+		{Identity: id2, Subject: "M2", Unread: true, ReceivedAt: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// id1 存在本地 pending_op，批量更新服务端状态时必须保护 id1 只改 id2
+	if _, err := db.QueuePendingFlagOp(id1, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateMessagesUnreadFromServer(map[MessageIdentity]bool{
+		id1: false,
+		id2: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m1, _, _ := db.LoadMessageBody(id1)
+	m2, _, _ := db.LoadMessageBody(id2)
+	if !m1.Unread || m2.Unread {
+		t.Fatalf("expected m1 unread=true (pending protected) and m2 unread=false, got m1=%v m2=%v", m1.Unread, m2.Unread)
+	}
+
+	// ListPendingFlagOpsByFolder & RemovePendingFlagOpVersion & RemovePendingFlagOp
+	byFolder, err := db.ListPendingFlagOpsByFolder(acc.ID, "INBOX")
+	if err != nil || len(byFolder) != 1 || byFolder[0].Identity != id1 {
+		t.Fatalf("ListPendingFlagOpsByFolder got %+v err=%v", byFolder, err)
+	}
+	if removed, err := db.RemovePendingFlagOpVersion(id1, 999); err != nil || removed {
+		t.Fatalf("wrong op_version should not remove pending op: removed=%v err=%v", removed, err)
+	}
+	if removed, err := db.RemovePendingFlagOpVersion(id1, byFolder[0].OpVersion); err != nil || !removed {
+		t.Fatalf("matching op_version should remove pending op: removed=%v err=%v", removed, err)
+	}
+	if _, err := db.QueuePendingFlagOp(id2, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RemovePendingFlagOp(id2); err != nil {
+		t.Fatal(err)
+	}
+	if rem, _ := db.ListPendingFlagOpsByFolder(acc.ID, "INBOX"); len(rem) != 0 {
+		t.Fatalf("expected empty pending_ops after RemovePendingFlagOp, got %+v", rem)
+	}
+
+	// HandleUIDValidityChange 变化后重置 unread_count=0 与 unread_known=false
+	if _, rebuilt, err := db.HandleUIDValidityChange(acc.ID, "INBOX", 78); err != nil || !rebuilt {
+		t.Fatalf("expected rebuild on uidvalidity 77->78, rebuilt=%v err=%v", rebuilt, err)
+	}
+	inboxAfter, _ := db.GetFolder(acc.ID, "INBOX")
+	if inboxAfter.UnreadCount != 0 || inboxAfter.UnreadKnown {
+		t.Fatalf("expected unread reset after UIDValidity change, got %+v", inboxAfter)
+	}
+}
