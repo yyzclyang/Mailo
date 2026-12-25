@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -318,4 +319,208 @@ func TestIMAPIDFixConnChunkedAndEmptyList(t *testing.T) {
 	if _, err := auth.Next([]byte(`{"status":"401"}`)); err == nil {
 		t.Fatalf("second challenge should be rejected")
 	}
+
+	// 验证 rewriteID 切回 false 时，上次残留的未换行 lineBuf 会在下一次 Read 直接刷出且不阻塞。
+	f1, f2 := net.Pipe()
+	defer f1.Close()
+	defer f2.Close()
+	wf := newIMAPIDFixConn(f1)
+	wf.mu.Lock()
+	wf.lineBuf = append(wf.lineBuf, "LEFT"...)
+	wf.mu.Unlock()
+	wf.rewriteID.Store(false)
+	buf := make([]byte, 16)
+	n, err := wf.Read(buf)
+	if err != nil || string(buf[:n]) != "LEFT" {
+		t.Fatalf("expected leftover lineBuf flush, got %q err=%v", string(buf[:n]), err)
+	}
+}
+
+func TestOAuthLoginXOAUTH2AndSessionHelpers(t *testing.T) {
+	// 1. 控制字符直接拒绝（无需建立网络连接）
+	if err := AuthenticateXOAUTH2(nil, "a@gmail.com\r\n", "tok"); err == nil {
+		t.Fatal("expected control char in email to be rejected")
+	}
+	if err := AuthenticateXOAUTH2(nil, "a@gmail.com", "tok\x01evil"); err == nil {
+		t.Fatal("expected control char in token to be rejected")
+	}
+
+	// 2. 启动支持 AUTHENTICATE XOAUTH2 的本地模拟 TLS IMAP 服务
+	srvAddr, rootPool := startMockOAuthTLSIMAPServer(t, "user@gmail.com", "valid-access-tok")
+	host, portStr, _ := net.SplitHostPort(srvAddr)
+	port, _ := strconv.Atoi(portStr)
+	dialer := netx.NewDialer()
+	policy := netx.Policy{Mode: netx.ModeDirect}
+	validTLS := &tls.Config{RootCAs: rootPool, ServerName: "127.0.0.1"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 成功路径
+	res, err := TestOAuthLogin(ctx, dialer, policy, "gmail", "user@gmail.com", "valid-access-tok", &ConnectOptions{
+		HostOverride: host,
+		PortOverride: port,
+		TLSConfig:    validTLS,
+	})
+	if err != nil {
+		t.Fatalf("TestOAuthLogin failed: %v", err)
+	}
+	if res.NumMessages != 7 || res.UIDValidity != 99 {
+		t.Fatalf("unexpected OAuth login mailbox result: %+v", res)
+	}
+
+	// 拒绝令牌路径：返回 401 JSON challenge 且不泄漏令牌原文
+	_, err = TestOAuthLogin(ctx, dialer, policy, "gmail", "user@gmail.com", "secret-bad-token-xyz", &ConnectOptions{
+		HostOverride: host,
+		PortOverride: port,
+		TLSConfig:    validTLS,
+	})
+	var se *netx.StageError
+	if !errors.As(err, &se) || se.Stage != netx.StageAuth {
+		t.Fatalf("expected StageAuth error on bad OAuth token, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-bad-token-xyz") {
+		t.Fatalf("OAuth auth error leaked access token: %v", err)
+	}
+
+	// 空参数与未知服务商必须直接报 StageConfig（无需拨号）
+	if _, err := TestOAuthLogin(ctx, dialer, policy, "unknown", "user@gmail.com", "tok", nil); !errors.As(err, &se) || se.Stage != netx.StageConfig {
+		t.Fatalf("expected StageConfig for unknown provider, got %v", err)
+	}
+	if _, err := TestOAuthLogin(ctx, dialer, policy, "gmail", "", "tok", nil); !errors.As(err, &se) || se.Stage != netx.StageConfig {
+		t.Fatalf("expected StageConfig for empty email, got %v", err)
+	}
+
+	// 3. Session.AddCleanup / SetDeadline / Close 幂等性
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	sess := &Session{conn: newIMAPIDFixConn(c1)}
+	if err := sess.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SetDeadline failed: %v", err)
+	}
+	var cleanups atomic.Int32
+	sess.AddCleanup(func() { cleanups.Add(1) })
+	_ = sess.Close()
+	_ = sess.Close()
+	if cleanups.Load() != 1 {
+		t.Fatalf("expected cleanup once on Close, got %d", cleanups.Load())
+	}
+	// Close 之后再注册 cleanup 应立即执行
+	sess.AddCleanup(func() { cleanups.Add(10) })
+	if cleanups.Load() != 11 {
+		t.Fatalf("expected immediate cleanup after Close, got %d", cleanups.Load())
+	}
+
+	// 4. friendlyAuthError 提示分支
+	if msg := friendlyAuthError(Providers["gmail"], errors.New("Application-specific password required")); !strings.Contains(msg, "应用专用密码") {
+		t.Fatalf("unexpected gmail friendlyAuthError: %q", msg)
+	}
+	if msg := friendlyAuthError(Providers["163"], errors.New("Unsafe Login")); !strings.Contains(msg, "163 邮箱拒绝访问") {
+		t.Fatalf("unexpected 163 friendlyAuthError: %q", msg)
+	}
+}
+
+func startMockOAuthTLSIMAPServer(t *testing.T, wantUser, wantToken string) (string, *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	tlsCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{tlsCert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	wantRaw := fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", wantUser, wantToken)
+	wantB64 := base64.StdEncoding.EncodeToString([]byte(wantRaw))
+	errB64 := base64.StdEncoding.EncodeToString([]byte(`{"status":"401","schemes":"Bearer"}`))
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				w := bufio.NewWriter(conn)
+				r := bufio.NewScanner(conn)
+				send := func(line string) {
+					_, _ = fmt.Fprintf(w, "%s\r\n", line)
+					_ = w.Flush()
+				}
+				send("* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR] Mock OAuth IMAP Ready")
+				authed := false
+				for r.Scan() {
+					line := r.Text()
+					parts := strings.SplitN(line, " ", 4)
+					if len(parts) < 2 {
+						continue
+					}
+					tag := parts[0]
+					cmd := strings.ToUpper(parts[1])
+					switch cmd {
+					case "AUTHENTICATE":
+						var payload string
+						if len(parts) >= 4 {
+							payload = parts[3]
+						} else {
+							send("+ ")
+							if !r.Scan() {
+								return
+							}
+							payload = r.Text()
+						}
+						if payload == wantB64 {
+							authed = true
+							send(tag + " OK AUTHENTICATE completed")
+						} else {
+							send("+ " + errB64)
+							if !r.Scan() {
+								return
+							}
+							send(tag + " NO [AUTHENTICATIONFAILED] Invalid credentials")
+						}
+					case "SELECT", "EXAMINE":
+						if !authed {
+							send(tag + " NO Not authenticated")
+							continue
+						}
+						send("* 7 EXISTS")
+						send("* OK [UIDVALIDITY 99] UIDs valid")
+						send(tag + " OK [READ-ONLY] SELECT completed")
+					case "LOGOUT":
+						send("* BYE Logging out")
+						send(tag + " OK LOGOUT completed")
+						return
+					default:
+						send(tag + " OK")
+					}
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), pool
 }

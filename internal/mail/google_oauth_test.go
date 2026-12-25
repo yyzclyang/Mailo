@@ -341,3 +341,24 @@ func TestReplaceLoginCommittedBeforeCancelSucceedsAndClearsCache(t *testing.T) {
 		t.Fatal("切回密码后旧缓存未清除")
 	}
 }
+
+func TestOAuthTokenManagerRejectAccessToken(t *testing.T) {
+	m := NewOAuthTokenManager(netx.NewDialer(), macos.NewMemorySecretStore(), MicrosoftOAuthConfig{})
+	m.CacheAccessToken("acc-1", OAuthTokenSet{AccessToken: "tok-new", ExpiresAt: time.Now().Add(time.Hour)})
+
+	// 不匹配的旧令牌不得误清已刷新的新令牌
+	m.RejectAccessToken("acc-1", "tok-old")
+	if got := m.cached["acc-1"].AccessToken; got != "tok-new" {
+		t.Fatalf("mismatched RejectAccessToken cleared newer token: %q", got)
+	}
+
+	// 匹配时准确清除该账户缓存，不影响其他账户
+	m.CacheAccessToken("acc-2", OAuthTokenSet{AccessToken: "tok-other", ExpiresAt: time.Now().Add(time.Hour)})
+	m.RejectAccessToken("acc-1", "tok-new")
+	if _, ok := m.cached["acc-1"]; ok {
+		t.Fatal("matching RejectAccessToken should evict cached token")
+	}
+	if m.cached["acc-2"].AccessToken != "tok-other" {
+		t.Fatal("RejectAccessToken affected another account")
+	}
+}
