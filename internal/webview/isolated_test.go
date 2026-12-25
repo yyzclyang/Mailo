@@ -109,3 +109,70 @@ func TestRenderSlotPerEmailTokenIsolation(t *testing.T) {
 		t.Fatalf("expected 200 for blank page, got %d", recBlank.Code)
 	}
 }
+
+func TestRenderSlotRemoteMethodRestrictionsAndFinishLoad(t *testing.T) {
+	slot := NewRenderSlot()
+	if got := slot.ActiveBodyURL(); got != blankURL {
+		t.Fatalf("empty slot ActiveBodyURL = %q, want %q", got, blankURL)
+	}
+
+	remotePNG := makeTestPNG(1, 2, 3)
+	bodyURL, _ := slot.Activate(RenderInput{
+		RawHTML: `<img src="https://cdn.example.com/ok.png"><img src="https://cdn.example.com/bad.svg">`,
+		RemoteResources: map[string]Resource{
+			"https://cdn.example.com/ok.png":  {ContentType: "image/png", Data: remotePNG},
+			"https://cdn.example.com/bad.svg": {ContentType: "image/svg+xml", Data: []byte(`<svg></svg>`)},
+		},
+	})
+	if got := slot.ActiveBodyURL(); got != bodyURL {
+		t.Fatalf("active slot ActiveBodyURL = %q, want %q", got, bodyURL)
+	}
+	token := strings.TrimSuffix(strings.TrimPrefix(bodyURL, Scheme+"://"), "/body.html")
+
+	// 非 GET/HEAD 方法必须返回 405
+	recPost := httptest.NewRecorder()
+	slot.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, bodyURL, nil))
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST, got %d", recPost.Code)
+	}
+
+	// 合法远图通过 /remote/1 访问成功，非光栅远图已被过滤不分配槽位
+	recRem := httptest.NewRecorder()
+	slot.ServeHTTP(recRem, httptest.NewRequest(http.MethodGet, Scheme+"://"+token+"/remote/1", nil))
+	if recRem.Code != http.StatusOK || !bytes.Equal(recRem.Body.Bytes(), remotePNG) {
+		t.Fatalf("expected /remote/1 200 with PNG, got status=%d len=%d", recRem.Code, recRem.Body.Len())
+	}
+	recRem2 := httptest.NewRecorder()
+	slot.ServeHTTP(recRem2, httptest.NewRequest(http.MethodGet, Scheme+"://"+token+"/remote/2", nil))
+	if recRem2.Code != http.StatusNotFound {
+		t.Fatalf("expected /remote/2 (filtered SVG) 404, got %d", recRem2.Code)
+	}
+
+	// 未知子路径返回 404
+	recUnknown := httptest.NewRecorder()
+	slot.ServeHTTP(recUnknown, httptest.NewRequest(http.MethodGet, Scheme+"://"+token+"/other", nil))
+	if recUnknown.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown path, got %d", recUnknown.Code)
+	}
+
+	// Reader.finishLoad 仅响应当前 ActiveBodyURL 且只回调一次
+	calls := 0
+	lastOK := false
+	r := &Reader{
+		slot: slot,
+		onLoaded: func(ok bool) {
+			calls++
+			lastOK = ok
+		},
+	}
+	r.finishLoad(blankURL, true)
+	r.finishLoad(Scheme+"://stale/body.html", true)
+	if calls != 0 {
+		t.Fatalf("stale/blank finishLoad should be ignored, calls=%d", calls)
+	}
+	r.finishLoad(bodyURL, true)
+	r.finishLoad(bodyURL, false)
+	if calls != 1 || !lastOK {
+		t.Fatalf("expected finishLoad once with ok=true, got calls=%d lastOK=%v", calls, lastOK)
+	}
+}

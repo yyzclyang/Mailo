@@ -3,9 +3,13 @@ package render
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
+	"image/gif"
+	"image/jpeg"
 	"image/png"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -151,5 +155,78 @@ func TestRemoteImageFetcherSecurityBoundaries(t *testing.T) {
 	}
 	if _, err := testFetcher.Fetch(context.Background(), directPol, publicSrv.URL+"/huge.png"); err == nil {
 		t.Fatalf("expected oversized image to be blocked")
+	}
+}
+
+func TestVerifySafeRasterImageAndResolvePublicIP(t *testing.T) {
+	// 1. 合法光栅格式（PNG/JPEG/GIF/WebP）放行并返回真实嗅探 MIME
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	var jpgBuf, gifBuf bytes.Buffer
+	_ = jpeg.Encode(&jpgBuf, img, nil)
+	_ = gif.Encode(&gifBuf, img, nil)
+	webpBytes := []byte("RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x30\x01\x00\x9d\x01\x2a\x01\x00\x01\x00\x00\x00")
+
+	for _, tc := range []struct {
+		header string
+		data   []byte
+		want   string
+	}{
+		{"application/octet-stream", makeTinyPNG(), "image/png"},
+		{"image/jpeg", jpgBuf.Bytes(), "image/jpeg"},
+		{"image/gif", gifBuf.Bytes(), "image/gif"},
+		{"image/webp", webpBytes, "image/webp"},
+	} {
+		got, err := VerifySafeRasterImage(tc.header, tc.data)
+		if err != nil || got != tc.want {
+			t.Errorf("VerifySafeRasterImage(%q) = (%q, %v), want %q", tc.header, got, err, tc.want)
+		}
+	}
+
+	// 2. 空内容、危险响应头与伪装负载全部拒绝
+	for _, tc := range []struct {
+		name   string
+		header string
+		data   []byte
+	}{
+		{"empty", "image/png", nil},
+		{"svg header", "image/svg+xml", makeTinyPNG()},
+		{"html header", "text/html", makeTinyPNG()},
+		{"js header", "application/javascript", makeTinyPNG()},
+		{"svg payload", "image/png", []byte("<svg onload=alert(1)></svg>")},
+		{"html payload", "image/png", []byte("<html><body>x</body></html>")},
+		{"plain text", "image/png", []byte("just plain text")},
+	} {
+		if _, err := VerifySafeRasterImage(tc.header, tc.data); err == nil {
+			t.Errorf("case %q should be rejected", tc.name)
+		}
+	}
+
+	// 3. resolveAndVerifyPublicIP：公网 IP 放行、私网 IP 拒绝、DNS 解析含任一私网 IP 即拒绝
+	f := NewRemoteImageFetcher(netx.NewDialer())
+	if addr, err := f.resolveAndVerifyPublicIP(context.Background(), "8.8.8.8", "443"); err != nil || addr != "8.8.8.8:443" {
+		t.Fatalf("public IP literal failed: %q err=%v", addr, err)
+	}
+	if _, err := f.resolveAndVerifyPublicIP(context.Background(), "10.0.0.1", "443"); err == nil {
+		t.Fatal("private IP literal should be rejected")
+	}
+
+	f.LookupIP = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "public.example.com":
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		case "mixed.example.com":
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("127.0.0.1")}}, nil
+		default:
+			return nil, errors.New("nxdomain")
+		}
+	}
+	if addr, err := f.resolveAndVerifyPublicIP(context.Background(), "public.example.com", "443"); err != nil || addr != "93.184.216.34:443" {
+		t.Fatalf("public DNS resolve failed: %q err=%v", addr, err)
+	}
+	if _, err := f.resolveAndVerifyPublicIP(context.Background(), "mixed.example.com", "443"); err == nil {
+		t.Fatal("DNS result containing private IP must be rejected")
+	}
+	if _, err := f.resolveAndVerifyPublicIP(context.Background(), "missing.example.com", "443"); err == nil {
+		t.Fatal("DNS failure must be rejected")
 	}
 }
