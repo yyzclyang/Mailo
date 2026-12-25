@@ -1,12 +1,18 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"mailo/internal/mail"
+	"mailo/internal/netx"
+	"mailo/internal/platform/macos"
 	"mailo/internal/sample"
 	"mailo/internal/store"
+	msync "mailo/internal/sync"
 )
 
 func TestPendingNewEmailsAddFiveRemoveTwoAndFlush(t *testing.T) {
@@ -508,5 +514,268 @@ func TestManualMarkUnreadDoesNotAutoMarkReadOnRefocus(t *testing.T) {
 	app.mu.Unlock()
 	if !stillUnread {
 		t.Fatalf("manually marked unread email must not be auto-marked read on window refocus")
+	}
+}
+
+func TestStateGroupRenameDeleteAndVisibleEmailsIsolation(t *testing.T) {
+	st := NewPrototypeState(store.DefaultLayoutPrefs())
+	if len(st.Accounts) < 2 {
+		t.Fatalf("expected at least 2 sample accounts, got %d", len(st.Accounts))
+	}
+	a2 := &sample.Account{ID: "extra-ungrouped", Provider: "qq", Email: "extra@qq.com", Enabled: true}
+	st.Accounts = append(st.Accounts, a2)
+	a0, a1 := st.Accounts[0], st.Accounts[1]
+	g1, err := st.CreateGroup("g1", "工作")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateGroup("g2", "个人"); err != nil {
+		t.Fatal(err)
+	}
+	st.SetGroupCollapsed("g1", store.GroupCollapseSidebar, true)
+	a0.GroupID = "g1"
+	a1.GroupID = "g1"
+	a2.GroupID = ""
+	st.CanonicalizeAccounts()
+
+	// RenameGroup：名称未变、重名、不存在、正常重命名均符合预期，且保留折叠状态
+	if changed, err := st.RenameGroup("g1", " 工作 "); err != nil || changed {
+		t.Fatalf("same-name RenameGroup got changed=%v err=%v", changed, err)
+	}
+	if _, err := st.RenameGroup("g1", "个人"); !errors.Is(err, store.ErrDuplicateGroupName) {
+		t.Fatalf("expected ErrDuplicateGroupName, got %v", err)
+	}
+	if _, err := st.RenameGroup("missing", "新组"); !errors.Is(err, store.ErrGroupNotFound) {
+		t.Fatalf("expected ErrGroupNotFound, got %v", err)
+	}
+	if changed, err := st.RenameGroup("g1", "研发团队"); err != nil || !changed || g1.Name != "研发团队" || !g1.SidebarCollapsed {
+		t.Fatalf("RenameGroup failed: changed=%v err=%v group=%+v", changed, err, g1)
+	}
+
+	// DeleteGroup：保留所有邮箱，原 g1 内邮箱 (a0, a1) 按原顺序追加到已有未分组邮箱 (a2) 末尾
+	if !st.DeleteGroup("g1") {
+		t.Fatal("DeleteGroup(g1) returned false")
+	}
+	if st.DeleteGroup("g1") {
+		t.Fatal("deleting missing group should return false")
+	}
+	if a0.GroupID != "" || a1.GroupID != "" {
+		t.Fatalf("deleted group accounts must become ungrouped: a0=%q a1=%q", a0.GroupID, a1.GroupID)
+	}
+	var ids []string
+	for _, a := range st.Accounts {
+		ids = append(ids, a.ID)
+	}
+	idxA2, idxA0, idxA1 := -1, -1, -1
+	for i, id := range ids {
+		switch id {
+		case a2.ID:
+			idxA2 = i
+		case a0.ID:
+			idxA0 = i
+		case a1.ID:
+			idxA1 = i
+		}
+	}
+	if !(idxA2 >= 0 && idxA2 < idxA0 && idxA0 < idxA1) {
+		t.Fatalf("expected deleted group accounts appended after existing ungrouped in order: ids=%v", ids)
+	}
+
+	// VisibleEmails 返回副本不污染原切片，并支持本地关键词匹配
+	st.SelectAccount(a0.ID)
+	folder := st.CurrentFolder()
+	origFirst := folder.Emails[0]
+	vis := st.VisibleEmails()
+	vis[0] = nil
+	if folder.Emails[0] != origFirst {
+		t.Fatal("mutating VisibleEmails slice mutated underlying folder.Emails")
+	}
+	st.SearchQuery = origFirst.Subject
+	matched := st.VisibleEmails()
+	if len(matched) == 0 || matched[0].Key != origFirst.Key {
+		t.Fatalf("VisibleEmails keyword match failed for %q: got %d", origFirst.Subject, len(matched))
+	}
+	st.SearchQuery = ""
+
+	// RemoveEmailsByKey 分配新切片，避免原地污染旧切片快照
+	snapshot := folder.Emails
+	firstKey := origFirst.Key
+	st.RemoveEmailsByKey(a0.ID, folder.Name, []sample.MessageKey{firstKey})
+	if snapshot[0] != origFirst {
+		t.Fatal("RemoveEmailsByKey mutated previous slice backing array")
+	}
+}
+
+func TestRefocusRestartsDwellWhenUnreadBodyReady(t *testing.T) {
+	prefs := store.NewPrefsStore(t.TempDir())
+	app := NewPrototypeApp(prefs)
+	app.dwellDuration = 20 * time.Millisecond
+
+	app.mu.Lock()
+	inbox := app.state.CurrentFolder()
+	msg := inbox.Emails[0]
+	msg.Unread = true
+	gen := app.state.BeginSelectEmail(msg)
+	app.state.BodyLoading = false
+	app.state.BodyHTMLMode = false
+	app.state.BodyReadyGen = gen
+	app.windowActive = false
+	app.cancelDwellLocked()
+	// 重新聚焦窗口时应自动重启半秒计时并标记已读
+	app.windowActive = true
+	app.maybeRestartDwellOnFocusLocked()
+	app.mu.Unlock()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		app.mu.Lock()
+		done := !msg.Unread
+		app.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("expected unread email with ready body to auto-mark read after window refocus")
+}
+
+func TestSeenSaveQueueGlobalProxyRestartDeleteAccountAndSavePrefs(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.OpenDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	secrets := macos.NewMemorySecretStore()
+
+	// 配置两个账户：acc1 走全局代理且启用，acc2 走直连且启用
+	if _, _, err := db.SaveProxy(store.ProxyRecord{
+		ID: store.GlobalProxyID, Scope: "global", Name: "全局", URL: "http://127.0.0.1:1",
+	}, "", false, secrets); err != nil {
+		t.Fatal(err)
+	}
+	acc1, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "qq", Email: "g1@qq.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeGlobal,
+	}, "pw1", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2, _, err := db.AddAccount(store.AccountRecord{
+		Provider: "163", Email: "d2@163.com", Enabled: true, NotifyBadge: true, NetworkMode: netx.ModeDirect,
+	}, "pw2", secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.UpsertFolders(acc1.ID, []store.FolderRecord{{AccountID: acc1.ID, Name: "INBOX", DisplayName: "收件箱", UIDValidity: 1}})
+	msgID := store.MessageIdentity{AccountID: acc1.ID, FolderName: "INBOX", UIDValidity: 1, UID: 1}
+	_ = db.UpsertMessageHeaders([]store.MessageRecord{{Identity: msgID, Subject: "S", Unread: true, ReceivedAt: time.Now()}})
+
+	prefs := store.NewPrefsStore(dir)
+	app := NewPrototypeApp(prefs)
+	app.db = db
+	app.secrets = secrets
+	app.useSampleFallback = false
+	app.syncEngine = msync.NewEngine(db, secrets, netx.NewDialer())
+	// 强制拦截直连外网，杜绝测试触碰真实 IMAP 服务器
+	app.syncEngine.ConnectOptionsFunc = func(store.AccountRecord) *mail.ConnectOptions {
+		return &mail.ConnectOptions{HostOverride: "127.0.0.1", PortOverride: 1}
+	}
+	app.scheduler = msync.NewScheduler(app.syncEngine, db, nil)
+	app.scheduler.BaseBackoff = 5 * time.Second
+	// LIFO 保证在 db.Close() 之前彻底屏蔽并排空所有异步协程（含 drainSeenSaveQueue 派生的 SyncPendingOps 与 loadCachedAccountView）
+	t.Cleanup(func() {
+		app.mu.Lock()
+		app.quitting = true
+		app.cancelDwellLocked()
+		app.cancelRemoteImageFetchLocked()
+		app.mu.Unlock()
+		app.syncEngine.MarkAccountBlocked(acc1.ID)
+		app.syncEngine.MarkAccountBlocked(acc2.ID)
+		app.scheduler.Stop()
+		app.syncEngine.CancelAllAccounts()
+		app.waitAccountDeletes()
+		app.waitSeenSaves()
+		app.syncEngine.WaitAccount(acc1.ID)
+		app.syncEngine.WaitAccount(acc2.ID)
+		for {
+			app.mu.Lock()
+			var ch chan struct{}
+			for _, done := range app.accountLoadDone {
+				ch = done
+				break
+			}
+			app.mu.Unlock()
+			if ch == nil {
+				break
+			}
+			<-ch
+		}
+	})
+	app.ReloadAccountsFromDB()
+
+	// 1. enqueueAcceptedSeenLocked 严格按界面顺序串行落库（true -> false 最终落库为 target_seen=false）
+	app.mu.Lock()
+	app.enqueueAcceptedSeenLocked(msgID, true)
+	app.enqueueAcceptedSeenLocked(msgID, false)
+	app.mu.Unlock()
+	app.waitSeenSaves()
+	app.syncEngine.WaitAccount(acc1.ID)
+
+	ops, err := db.ListPendingFlagOps(acc1.ID)
+	if err != nil || len(ops) != 1 || ops[0].TargetSeen {
+		t.Fatalf("expected final queued seen op target_seen=false, got %+v err=%v", ops, err)
+	}
+
+	// 2. cancelAndRestartGlobalProxyAccounts 按中文标签匹配当前全局代理账户，取消远图并仅取消/重启全局代理账户，不打扰直连账户 acc2
+	if err := app.scheduler.Reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	ctxAcc1 := app.syncEngine.AccountContext(acc1.ID)
+	ctxAcc2 := app.syncEngine.AccountContext(acc2.ID)
+	ctxRemote, cancelRemote := context.WithCancel(context.Background())
+	app.mu.Lock()
+	app.state.SelectAccount(acc1.ID)
+	app.remoteImgCancel = cancelRemote
+	app.mu.Unlock()
+	app.cancelAndRestartGlobalProxyAccounts()
+	if ctxRemote.Err() == nil {
+		t.Fatal("expected cancelAndRestartGlobalProxyAccounts to cancel active remote image fetch for ModeGlobal account")
+	}
+	if ctxAcc1.Err() == nil {
+		t.Fatal("expected global-proxy account context to be canceled")
+	}
+	if ctxAcc2.Err() != nil {
+		t.Fatalf("expected direct-mode account acc2 to remain untouched, got %v", ctxAcc2.Err())
+	}
+
+	// 3. savePrefs 回写栏宽并保留当前内存中的 ThemeMode 等非几何字段
+	app.mu.Lock()
+	app.state.Prefs.ThemeMode = "dark"
+	app.sidebarWidth = 260
+	app.listWidth = 360
+	app.mu.Unlock()
+	app.savePrefs()
+	reloadedPrefs, err := prefs.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedPrefs.ThemeMode != "dark" || reloadedPrefs.SidebarWidth != 260 || reloadedPrefs.ListWidth != 360 {
+		t.Fatalf("savePrefs clobbered non-geometry field or dropped widths: %+v", reloadedPrefs)
+	}
+
+	// 4. deleteAccount 清理 acc1 而不影响 acc2（在持锁下校验 DeleteErrors 杜绝与后台 toast 竞态）
+	app.deleteAccount(acc1.ID)
+	app.waitAccountDeletes()
+	if rec, _ := db.GetAccount(acc1.ID); rec != nil {
+		t.Fatalf("expected acc1 deleted from DB, still found %+v", rec)
+	}
+	if rec2, _ := db.GetAccount(acc2.ID); rec2 == nil {
+		t.Fatal("expected acc2 preserved after deleting acc1")
+	}
+	app.mu.Lock()
+	delErrMsg := app.settings.DeleteErrors[acc1.ID]
+	app.mu.Unlock()
+	if delErrMsg != "" {
+		t.Fatalf("unexpected delete error for acc1: %q", delErrMsg)
 	}
 }

@@ -198,7 +198,10 @@ func groupDatabaseApp(t *testing.T) *PrototypeApp {
 			t.Fatal(err)
 		}
 	}
-	return NewApp(store.NewPrefsStore(dir), db, nil, nil)
+	app := NewApp(store.NewPrefsStore(dir), db, nil, nil)
+	// 后注册先执行（LIFO）：确保任意测试提前退出时先等待分组保存队列排空再关库。
+	t.Cleanup(func() { waitGroupWrites(t, app) })
+	return app
 }
 
 func waitGroupWrites(t *testing.T, app *PrototypeApp) {
@@ -309,4 +312,178 @@ func TestGroupDeletedDuringAdd(t *testing.T) {
 	if !app.settings.AddOpen || app.settings.AddGroupID != "" || view.HasText("所属分组") || !view.HasText("未分组") {
 		t.Fatal("最后一个组消失时应清除失效选择，提示再次确认并保留添加表单")
 	}
+}
+
+func TestValidateAccountDropRelativeAndGroupRenameDeletePersistence(t *testing.T) {
+	waitIdle := func(app *PrototypeApp) {
+		t.Helper()
+		app.accountGroupMu.Lock()
+		ch := app.accountGroupIdle
+		app.accountGroupMu.Unlock()
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("等待分组队列空闲超时")
+			}
+		}
+	}
+
+	app := groupDatabaseApp(t)
+	if !app.moveAccountToGroup("a", "work") {
+		t.Fatal("initial move a to work failed")
+	}
+	waitIdle(app)
+
+	// 1. ValidateAccountDropRelative：合法跨组插入 / 同位无变化拒绝 / 拖到自身拒绝 / 目标组不存在拒绝
+	app.mu.Lock()
+	groups := append([]*AccountGroup(nil), app.state.Groups...)
+	accounts := append([]*sample.Account(nil), app.state.Accounts...)
+	app.mu.Unlock()
+	if _, ok := ValidateAccountDropRelative(groups, accounts, "a", "work", "a", true); ok {
+		t.Fatal("dropping account onto itself must be rejected")
+	}
+	if _, ok := ValidateAccountDropRelative(groups, accounts, "b", "missing", "a", false); ok {
+		t.Fatal("dropping into missing group must be rejected")
+	}
+	// b 从未分组拖到 work 组内 a 之前 -> 合法
+	spec, ok := ValidateAccountDropRelative(groups, accounts, "b", "work", "a", false)
+	if !ok || spec.SourceAccountID != "b" || spec.TargetGroupID != "work" || spec.AnchorAccountID != "a" || spec.InsertAfter {
+		t.Fatalf("expected valid cross-group drop before a, got spec=%+v ok=%v", spec, ok)
+	}
+	if !app.moveAccountRelative(spec.SourceAccountID, spec.TargetGroupID, spec.AnchorAccountID, spec.InsertAfter) {
+		t.Fatal("moveAccountRelative before failed")
+	}
+	waitIdle(app)
+	// 现在 work 组内顺序为 [b, a]，把 b 拖到 a 之前应因无变化被拒绝
+	app.mu.Lock()
+	groups = append([]*AccountGroup(nil), app.state.Groups...)
+	accounts = append([]*sample.Account(nil), app.state.Accounts...)
+	app.mu.Unlock()
+	if _, ok := ValidateAccountDropRelative(groups, accounts, "b", "work", "a", false); ok {
+		t.Fatal("no-op relative drop should be rejected")
+	}
+	// 把 b 拖到 a 之后 -> 组内换序为 [a, b]
+	specAfter, ok := ValidateAccountDropRelative(groups, accounts, "b", "work", "a", true)
+	if !ok || !specAfter.InsertAfter {
+		t.Fatalf("expected valid intra-group drop after a, got %+v ok=%v", specAfter, ok)
+	}
+	if !app.moveAccountRelative(specAfter.SourceAccountID, specAfter.TargetGroupID, specAfter.AnchorAccountID, specAfter.InsertAfter) {
+		t.Fatal("moveAccountRelative after failed")
+	}
+	waitIdle(app)
+	app.mu.Lock()
+	id0, id1 := app.state.Accounts[0].ID, app.state.Accounts[1].ID
+	app.mu.Unlock()
+	if id0 != "a" || id1 != "b" {
+		t.Fatalf("unexpected order after intra-group drop: %v %v", id0, id1)
+	}
+
+	// 2. renameAccountGroup 与 deleteAccountGroup 持久化到数据库
+	if err := app.renameAccountGroup("work", "产品组"); err != nil {
+		t.Fatalf("renameAccountGroup failed: %v", err)
+	}
+	waitIdle(app)
+	dbGroups, _, err := app.db.ListGroupsAndAccounts()
+	if err != nil || len(dbGroups) != 1 || dbGroups[0].Name != "产品组" {
+		t.Fatalf("renamed group not persisted: %+v err=%v", dbGroups, err)
+	}
+
+	if !app.deleteAccountGroup("work") {
+		t.Fatal("deleteAccountGroup failed")
+	}
+	waitGroupWrites(t, app)
+	dbGroups, dbAccounts, err := app.db.ListGroupsAndAccounts()
+	if err != nil || len(dbGroups) != 0 || len(dbAccounts) != 2 {
+		t.Fatalf("deleted group state mismatch: groups=%+v accounts=%+v err=%v", dbGroups, dbAccounts, err)
+	}
+	if dbAccounts[0].ID != "a" || dbAccounts[1].ID != "b" || dbAccounts[0].GroupID != "" || dbAccounts[1].GroupID != "" {
+		t.Fatalf("expected accounts preserved in original order as ungrouped: %+v", dbAccounts)
+	}
+
+	// 3. EnsureValidSelectedFolder 与 stopFolderOrderSaves（停止后拒绝新排序任务入队）
+	app.mu.Lock()
+	app.state.SelectedFolder = "NonExistent"
+	reset := app.state.EnsureValidSelectedFolder(app.state.SelectedAccountID)
+	app.mu.Unlock()
+	if !reset {
+		t.Fatal("expected EnsureValidSelectedFolder to reset invalid selected folder")
+	}
+	app.stopFolderOrderSaves()
+	app.enqueueFolderOrderSave(folderOrderSaveJob{accountID: "a", parentKey: "", orderedNames: []string{"INBOX"}})
+	app.folderOrderMu.Lock()
+	qLen := len(app.folderOrderQueue)
+	saving := app.folderOrderSaving
+	app.folderOrderMu.Unlock()
+	if qLen != 0 || saving {
+		t.Fatalf("stopFolderOrderSaves should reject subsequent saves, got qLen=%d saving=%v", qLen, saving)
+	}
+}
+
+func TestSidebarInlineEditCommitAndValidation(t *testing.T) {
+	waitIdle := func(app *PrototypeApp) {
+		t.Helper()
+		app.accountGroupMu.Lock()
+		ch := app.accountGroupIdle
+		app.accountGroupMu.Unlock()
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("等待分组写入超时")
+			}
+		}
+	}
+
+	app := groupDatabaseApp(t)
+
+	// 1. 侧栏重命名分组：非法空白名保留编辑态并显示错误；合法名提交并落盘
+	app.beginRenameGroup("work", "工作")
+	app.mu.Lock()
+	app.sidebarEdit.draft = "   "
+	app.mu.Unlock()
+	app.commitSidebarEdit()
+	app.mu.Lock()
+	edSnap := app.sidebarEdit
+	app.sidebarEdit.draft = "核心团队"
+	app.mu.Unlock()
+	if edSnap.kind != sidebarEditRenameGroup || edSnap.errMsg == "" {
+		t.Fatalf("expected validation error on blank group name, got %+v", edSnap)
+	}
+	app.commitSidebarEdit()
+	waitIdle(app)
+	app.mu.Lock()
+	edAfter := app.sidebarEdit
+	app.mu.Unlock()
+	if edAfter.kind != sidebarEditNone {
+		t.Fatalf("expected sidebarEdit cleared after valid group rename, got %+v", edAfter)
+	}
+	groups, _, err := app.db.ListGroupsAndAccounts()
+	if err != nil || len(groups) != 1 || groups[0].Name != "核心团队" {
+		t.Fatalf("group rename via sidebarEdit not persisted: %+v err=%v", groups, err)
+	}
+
+	// 2. 侧栏重命名账户：提交并落盘；账户移除中禁止开启行内编辑
+	app.beginRenameSidebarAccount("a", "")
+	app.mu.Lock()
+	app.sidebarEdit.draft = "甲账号"
+	app.mu.Unlock()
+	app.commitSidebarEdit()
+	recA, err := app.db.GetAccount("a")
+	if err != nil || recA == nil || recA.DisplayName != "甲账号" {
+		t.Fatalf("account rename via sidebarEdit not persisted: %+v err=%v", recA, err)
+	}
+
+	app.mu.Lock()
+	app.deletingAccounts = map[string]bool{"b": true}
+	app.mu.Unlock()
+	app.beginRenameSidebarAccount("b", "")
+	app.mu.Lock()
+	blockedKind := app.sidebarEdit.kind
+	delete(app.deletingAccounts, "b")
+	app.mu.Unlock()
+	if blockedKind != sidebarEditNone {
+		t.Fatalf("should not start sidebar rename for account being deleted, got kind=%v", blockedKind)
+	}
+	waitGroupWrites(t, app)
 }
