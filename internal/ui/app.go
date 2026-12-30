@@ -112,10 +112,11 @@ type PrototypeApp struct {
 	olderWaitScrollGrow bool
 	olderSettledMaxY    float32
 
-	// Pane widths & collapse (bound to ui.Split).
-	sidebarWidth float32
-	listWidth    float32
-	autoCompact  bool
+	// Pane widths & collapse.
+	sidebarWidth         float32
+	sidebarDragOvershoot float32
+	listWidth            float32
+	autoCompact          bool
 
 	// List & scroll handles.
 	sidebarScroll          ui.ScrollState

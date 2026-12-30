@@ -779,3 +779,198 @@ func TestSeenSaveQueueGlobalProxyRestartDeleteAccountAndSavePrefs(t *testing.T) 
 		t.Fatalf("unexpected delete error for acc1: %q", delErrMsg)
 	}
 }
+
+func TestSidebarToggleAnimation(t *testing.T) {
+	app := NewPrototypeApp(store.NewPrefsStore(t.TempDir()))
+	var listFocused bool
+	view := mygoui.NewTester(func(c *mygoui.Context) {
+		app.view(c)
+		listFocused = app.listState.FocusWithin(c)
+	}, 1280, 800)
+
+	findListAnchor := func() (mygoui.Rect, bool) {
+		return view.Find("全部")
+	}
+
+	// 1. 初始展开静止：侧栏可见，列表锚点位于侧栏右侧（x >= 256）。
+	if !view.HasText("邮箱") {
+		t.Fatal("初始展开状态应显示侧栏")
+	}
+	openRect, ok := findListAnchor()
+	if !ok || openRect.X < float32(store.DefaultSidebarWidth) {
+		t.Fatalf("展开状态列表锚点位置异常: rect=%+v ok=%v", openRect, ok)
+	}
+
+	// 给邮件列表聚焦，验证整个收起/展开动画过程中父节点链稳定、焦点不丢失。
+	if ems := app.state.VisibleEmails(); len(ems) > 0 {
+		if err := view.Click(ems[0].Subject); err != nil {
+			t.Fatalf("点击邮件以聚焦列表失败: %v", err)
+		}
+	}
+	if !listFocused {
+		t.Fatal("点击邮件后列表应获得键盘焦点")
+	}
+
+	// 2. 启动侧栏行内编辑后触发收起：行内编辑应自动取消，60ms 处于平滑过渡帧，且列表焦点保留。
+	app.beginCreateGroup()
+	app.mu.Lock()
+	app.state.Prefs.SidebarCollapsed = true
+	app.mu.Unlock()
+	view.Frame()
+	if app.sidebarEdit.kind != sidebarEditNone {
+		t.Fatalf("收起侧栏时应取消行内编辑，实际 kind=%v", app.sidebarEdit.kind)
+	}
+	view.Advance(60 * time.Millisecond)
+
+	midRect, ok := findListAnchor()
+	if !ok {
+		t.Fatal("收起动画中途应仍显示邮件列表")
+	}
+	if midRect.X >= openRect.X || midRect.X <= sidebarCollapsedCardPad+20 {
+		t.Fatalf("收起动画中途列表应位于展开与收起之间: openX=%v midX=%v", openRect.X, midRect.X)
+	}
+	if midRect.Y != openRect.Y {
+		t.Fatalf("收起动画中途垂直位置不应抖动: openY=%v midY=%v", openRect.Y, midRect.Y)
+	}
+	if !view.FramePending() {
+		t.Fatal("收起动画中途应继续调度动画帧")
+	}
+	if !listFocused {
+		t.Fatal("收起动画过渡帧不应丢失邮件列表焦点")
+	}
+
+	// 3. 中途快速反向切回展开：不跳变，最终平滑回到初始展开位置且保留焦点。
+	app.mu.Lock()
+	app.state.Prefs.SidebarCollapsed = false
+	app.mu.Unlock()
+	view.Frame()
+	view.Advance(50 * time.Millisecond)
+	reverseMidRect, ok := findListAnchor()
+	if !ok || reverseMidRect.X >= openRect.X {
+		t.Fatalf("中途反向展开应平滑过渡: openX=%v reverseMidX=%v ok=%v", openRect.X, reverseMidRect.X, ok)
+	}
+	view.Advance(600 * time.Millisecond)
+	if !listFocused {
+		t.Fatal("中途反向展开收敛后不应丢失邮件列表焦点")
+	}
+
+	// 4. 完整收起收敛：侧栏隐藏，列表焦点仍保留。
+	app.mu.Lock()
+	app.state.Prefs.SidebarCollapsed = true
+	app.mu.Unlock()
+	view.Frame()
+	view.Advance(600 * time.Millisecond)
+	if view.HasText("邮箱") {
+		t.Fatal("收起动画结束后应隐藏侧栏")
+	}
+	closedRect, ok := findListAnchor()
+	if !ok || closedRect.X >= midRect.X {
+		t.Fatalf("收起静止状态列表位置异常: midX=%v closedX=%v ok=%v", midRect.X, closedRect.X, ok)
+	}
+	if !listFocused {
+		t.Fatal("完全收起后不应丢失邮件列表焦点")
+	}
+
+	// 5. 触发展开并推进 60ms，应位于中间过渡宽度；收敛后精确回到初始展开位置。
+	app.mu.Lock()
+	app.state.Prefs.SidebarCollapsed = false
+	app.mu.Unlock()
+	view.Frame()
+	view.Advance(60 * time.Millisecond)
+	expandMidRect, ok := findListAnchor()
+	if !ok || expandMidRect.X <= closedRect.X || expandMidRect.X >= openRect.X {
+		t.Fatalf("展开动画中途位置异常: closedX=%v midX=%v openX=%v ok=%v", closedRect.X, expandMidRect.X, openRect.X, ok)
+	}
+	view.Advance(600 * time.Millisecond)
+	reopenRect, ok := findListAnchor()
+	if !ok || reopenRect.X != openRect.X {
+		t.Fatalf("展开动画收敛后位置应与初始一致: openX=%v reopenX=%v ok=%v", openRect.X, reopenRect.X, ok)
+	}
+	if !listFocused {
+		t.Fatal("重新展开收敛后不应丢失邮件列表焦点")
+	}
+
+	// 6. 窄窗 autoCompact 自动收起时，点击顶部左侧切换侧栏按钮一次即可展开。
+	app.mu.Lock()
+	app.autoCompact = true
+	app.state.Prefs.SidebarCollapsed = false
+	app.mu.Unlock()
+	view.Frame()
+	view.Advance(600 * time.Millisecond)
+	if view.HasText("邮箱") {
+		t.Fatal("autoCompact 收起后应隐藏侧栏")
+	}
+	view.ClickAt(28, 20)
+	view.Advance(600 * time.Millisecond)
+	if !view.HasText("邮箱") {
+		t.Fatal("autoCompact 下点击一次切换侧栏应直接展开")
+	}
+
+	// 7. 系统开启 ReduceMotion 后切换应立即到位，不产生过渡帧。
+	view.SetPreferences(mygoui.Preferences{ReduceMotion: true})
+	app.mu.Lock()
+	app.state.Prefs.SidebarCollapsed = true
+	app.mu.Unlock()
+	view.Frame()
+	if view.HasText("邮箱") {
+		t.Fatal("ReduceMotion 开启时收起应立即隐藏侧栏")
+	}
+	if view.FramePending() {
+		t.Fatal("ReduceMotion 开启时不应调度额外动画帧")
+	}
+
+	// 8. 限幅与配置回退分离校验：拖拽到 <= 0 必须停在 MinSidebarWidth，不能反弹回默认值。
+	if got := configuredSidebarWidth(0, 1280); got != float32(store.DefaultSidebarWidth) {
+		t.Fatalf("未配置零宽应回退默认宽度: got=%v", got)
+	}
+	if got := clampSidebarWidth(0, 1280); got != float32(store.MinSidebarWidth) {
+		t.Fatalf("拖拽到 0 应钳制到 MinSidebarWidth: got=%v", got)
+	}
+	if got := clampSidebarWidth(-120, 1280); got != float32(store.MinSidebarWidth) {
+		t.Fatalf("拖拽到负值应钳制到 MinSidebarWidth: got=%v", got)
+	}
+	if got := clampSidebarWidth(900, 1280); got != float32(store.MaxSidebarWidth) {
+		t.Fatalf("过宽应钳制到 MaxSidebarWidth: got=%v", got)
+	}
+	if got := clampSidebarWidth(400, 800); got != 240 {
+		t.Fatalf("800px 窗口应为右侧留足 560px，预期 240，实际 %v", got)
+	}
+	if got := clampSidebarWidth(400, 700); got != float32(store.MinSidebarWidth) {
+		t.Fatalf("极窄窗口应不低于 MinSidebarWidth: got=%v", got)
+	}
+
+	// 9. 分隔条无障碍角色/范围、首帧窄窗当前宽度计算及键盘左右微调。
+	narrowApp := NewPrototypeApp(store.NewPrefsStore(t.TempDir()))
+	narrowApp.sidebarWidth = 400
+	narrowView := mygoui.NewTester(narrowApp.view, 800, 600)
+	sp, ok := narrowView.Access("侧栏分隔条")
+	if !ok || sp.Role != mygoui.RoleSplitter {
+		t.Fatalf("应暴露侧栏分隔条无障碍节点: ok=%v info=%+v", ok, sp)
+	}
+	if sp.Min != float64(store.MinSidebarWidth) || sp.Max != 240 || sp.Now != 240 {
+		t.Fatalf("800px 首帧分隔条范围应基于当前窗口宽限幅为 [200,240]@240，实际 %+v", sp)
+	}
+	// 窄窗下双击分隔条应将偏好直接重置为默认宽 256（当前仍按 240 展示），放大窗口后自动恢复为 256。
+	cx, cy := sp.Bounds.X+sp.Bounds.W/2, sp.Bounds.Y+sp.Bounds.H/2
+	narrowView.ClickAt(cx, cy)
+	narrowView.ClickAt(cx, cy)
+	if narrowApp.sidebarWidth != float32(store.DefaultSidebarWidth) {
+		t.Fatalf("窄窗双击重置应保存默认宽 %d，实际 %v", store.DefaultSidebarWidth, narrowApp.sidebarWidth)
+	}
+	narrowView.SetSize(1280, 800)
+	narrowView.Frame()
+	sp, ok = narrowView.Access("侧栏分隔条")
+	if !ok || sp.Max != float64(store.MaxSidebarWidth) || sp.Now != float64(store.DefaultSidebarWidth) {
+		t.Fatalf("窄窗双击重置后放大至 1280px 应恢复默认宽 256，实际 %+v", sp)
+	}
+	narrowView.ClickAt(sp.Bounds.X+sp.Bounds.W/2, sp.Bounds.Y+sp.Bounds.H/2)
+	narrowView.Key(0, mygoui.KeyLeft)
+	if narrowApp.sidebarWidth >= float32(store.DefaultSidebarWidth) {
+		t.Fatalf("聚焦分隔条按左方向键应缩窄侧栏，实际 width=%v", narrowApp.sidebarWidth)
+	}
+	afterLeft := narrowApp.sidebarWidth
+	narrowView.Key(0, mygoui.KeyRight)
+	if narrowApp.sidebarWidth <= afterLeft {
+		t.Fatalf("聚焦分隔条按右方向键应加宽侧栏，实际 width=%v", narrowApp.sidebarWidth)
+	}
+}

@@ -103,8 +103,9 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 		Children(func() {
 			if iconAction(c, "tb-sidebar", svgSidebar, "切换侧栏", false, p) {
 				a.mu.Lock()
+				wasCollapsed := a.state.Prefs.SidebarCollapsed || a.autoCompact
 				a.autoCompact = false
-				a.state.Prefs.SidebarCollapsed = !a.state.Prefs.SidebarCollapsed
+				a.state.Prefs.SidebarCollapsed = !wasCollapsed
 				a.mu.Unlock()
 				a.savePrefs()
 			}
@@ -176,10 +177,118 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 		})
 }
 
+const (
+	workspaceSecondMinWidth = float32(560)
+	sidebarCollapsedCardPad = float32(10)
+)
+
+var sidebarToggleAnimation = ui.Animation{
+	Spring: ui.SpringOptions{
+		Duration: 220 * time.Millisecond,
+		Bounce:   0,
+	},
+}
+
+// 计算当前窗口宽度下侧栏允许的最小与最大宽度。
+func sidebarWidthBounds(workspaceW float32) (minW, maxW float32) {
+	minW = float32(store.MinSidebarWidth)
+	maxW = float32(store.MaxSidebarWidth)
+	if workspaceW > 0 {
+		if room := workspaceW - workspaceSecondMinWidth; room < maxW {
+			maxW = max(minW, room)
+		}
+	}
+	return minW, maxW
+}
+
+// 严格限幅拖拽或键盘调整后的侧栏宽度，不因 <= 0 回退默认值。
+func clampSidebarWidth(w, workspaceW float32) float32 {
+	minW, maxW := sidebarWidthBounds(workspaceW)
+	return min(max(w, minW), maxW)
+}
+
+// 解析已配置侧栏宽度（未配置时回退默认宽度），再按当前窗口宽度限幅。
+func configuredSidebarWidth(raw, workspaceW float32) float32 {
+	if raw <= 0 {
+		raw = float32(store.DefaultSidebarWidth)
+	}
+	return clampSidebarWidth(raw, workspaceW)
+}
+
+// 仅在侧栏完全展开静止时提供拖拽调宽、双击重置与键盘/无障碍分隔条支持。
+func (a *PrototypeApp) sidebarResizeHandle(c *ui.Context, fullW, workspaceW float32) {
+	const handleW = float32(6)
+	step := c.Theme().Space(2.5)
+	lo, hi := sidebarWidthBounds(workspaceW)
+
+	handle := ui.Box(c.Key("sidebar-resize-handle")).
+		Absolute().
+		Top(0).
+		Bottom(0).
+		Left(fullW - handleW/2).
+		Width(handleW).
+		Focusable().
+		Role(ui.RoleSplitter).
+		Label("侧栏分隔条").
+		Step(float64(step)).
+		Cursor(ui.CursorResizeEW)
+
+	setWidth := func(target float32) {
+		clamped := clampSidebarWidth(target, workspaceW)
+		if a.sidebarWidth != clamped {
+			a.sidebarWidth = clamped
+			a.savePrefs()
+		}
+	}
+
+	dx, _, held := handle.Dragged()
+	if handle.DoubleClicked() {
+		handle.Focus()
+		a.sidebarDragOvershoot = 0
+		defW := float32(store.DefaultSidebarWidth)
+		if a.sidebarWidth != defW {
+			a.sidebarWidth = defW
+			a.savePrefs()
+		}
+	} else if !held {
+		a.sidebarDragOvershoot = 0
+	} else {
+		handle.Focus()
+		if dx != 0 {
+			want := fullW + dx + a.sidebarDragOvershoot
+			clamped := clampSidebarWidth(want, workspaceW)
+			a.sidebarDragOvershoot = want - clamped
+			if a.sidebarWidth != clamped {
+				a.sidebarWidth = clamped
+				a.savePrefs()
+			}
+		}
+	}
+	if handle.Shortcut(0, ui.KeyLeft) {
+		setWidth(fullW - step)
+	}
+	if handle.Shortcut(0, ui.KeyRight) {
+		setWidth(fullW + step)
+	}
+
+	curW := configuredSidebarWidth(a.sidebarWidth, workspaceW)
+	handle.Range(float64(lo), float64(hi), float64(curW))
+
+	accent := c.Theme().Accent
+	handle.Draw(func(p *ui.Painter, r ui.Rect) {
+		if held || handle.Hovered() || handle.FocusVisible() {
+			p.Fill(ui.Rect{X: r.X + (r.W-1)/2, Y: r.Y, W: 1, H: r.H}, accent, 0)
+		}
+	})
+}
+
 func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 	a.mu.Lock()
 	collapsed := a.state.Prefs.SidebarCollapsed || a.autoCompact
 	a.mu.Unlock()
+	if collapsed && a.sidebarEdit.kind != sidebarEditNone {
+		a.cancelSidebarEdit()
+	}
 
 	contentCard := func(leftPadding float32) {
 		shadowCol := ui.RGBA(0, 0, 0, 0.06)
@@ -210,24 +319,64 @@ func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 		})
 	}
 
+	target := float32(1)
 	if collapsed {
-		ui.Row(c).Grow(1).Children(func() {
-			contentCard(10)
-		})
-		return
+		target = 0
+	}
+	// 固定工作区父节点链与裁剪边界，使内容区在展开、过渡与收起全过程中零重建、不丢焦点与选区。
+	workspaceW, _ := c.Size()
+	root := ui.Row(c.Key("workspace-root")).Grow(1).AlignItems(ui.Stretch)
+	progress := min(max(root.AnimateTo("sidebar-open", target, sidebarToggleAnimation), 0), 1)
+	settledOpen := !collapsed && progress >= 1
+	settledClosed := collapsed && progress <= 0
+	fullW := configuredSidebarWidth(a.sidebarWidth, workspaceW)
+	visibleW := fullW * progress
+	if settledClosed {
+		visibleW = 0
+	}
+	if !settledOpen {
+		a.sidebarDragOvershoot = 0
 	}
 
-	outer := ui.Split(c.Key("split-outer"), &a.sidebarWidth,
-		func() { a.sidebarView(c, p) },
-		func() { contentCard(0) },
-	).Grow(1).SplitGap(0).SplitReset(float32(store.DefaultSidebarWidth)).SplitLimits(ui.SplitLimits{
-		FirstMin:  float32(store.MinSidebarWidth),
-		FirstMax:  float32(store.MaxSidebarWidth),
-		SecondMin: 560,
+	root.Children(func() {
+		sidebarSlot := ui.Row(c.Key("sidebar-slot")).
+			Fill().
+			Width(visibleW).
+			Shrink(0).
+			Clip()
+		if !settledOpen && !settledClosed {
+			sidebarSlot.Disabled(true).DimDisabled(false)
+		}
+		sidebarSlot.Children(func() {
+			if settledClosed {
+				return
+			}
+			inner := ui.Row(c.Key("sidebar-inner")).
+				Fill().
+				Width(fullW).
+				Shrink(0)
+			if !settledOpen {
+				inner.Translate(visibleW-fullW, 0).Opacity(0.25 + 0.75*progress)
+			}
+			inner.Children(func() {
+				a.sidebarView(c, p)
+			})
+		})
+
+		ui.Row(c.Key("content-slot")).
+			Fill().
+			Width(0).
+			Grow(1).
+			MinWidth(0).
+			Clip().
+			Children(func() {
+				contentCard(sidebarCollapsedCardPad * (1 - progress))
+			})
+
+		if settledOpen {
+			a.sidebarResizeHandle(c, fullW, workspaceW)
+		}
 	})
-	if outer.Changed() {
-		a.savePrefs()
-	}
 }
 
 type sidebarFolderSnap struct {
