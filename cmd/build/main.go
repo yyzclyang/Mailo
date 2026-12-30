@@ -24,7 +24,7 @@ const (
 	appName         = "Mailo"
 	bundleID        = "io.github.yyzclyang.mailo"
 	binDir          = "dist"
-	defaultVersion  = "0.2.1"
+	defaultVersion  = "0.2.2"
 	defaultMinMacOS = "13.0"
 	iconSourcePath  = "assets/images/mailo.png"
 )
