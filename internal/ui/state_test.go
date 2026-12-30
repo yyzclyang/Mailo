@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -972,5 +973,149 @@ func TestSidebarToggleAnimation(t *testing.T) {
 	narrowView.Key(0, mygoui.KeyRight)
 	if narrowApp.sidebarWidth <= afterLeft {
 		t.Fatalf("聚焦分隔条按右方向键应加宽侧栏，实际 width=%v", narrowApp.sidebarWidth)
+	}
+}
+
+func TestScrollEdgeMaskAndSidebarSettingsButton(t *testing.T) {
+	// 1. scrollEdgeMask 行为：不可滚动或容器过矮不启用；离开顶/底边界时分别淡出。
+	if _, ok := scrollEdgeMask(0, 0, 400, 20, 30); ok {
+		t.Fatal("不可滚动列表不应生成边缘遮罩")
+	}
+	if _, ok := scrollEdgeMask(10, 100, 30, 20, 30); ok {
+		t.Fatal("容器高度不足时不应生成边缘遮罩")
+	}
+	topOnly, ok := scrollEdgeMask(100, 100, 400, 20, 30)
+	if !ok || topOnly.Stops[0].Color.A != 0 || topOnly.Stops[3].Color.A != 255 {
+		t.Fatalf("滚到底部应仅淡出顶部，实际 stops=%+v ok=%v", topOnly.Stops, ok)
+	}
+	botOnly, ok := scrollEdgeMask(0, 100, 400, 20, 30)
+	if !ok || botOnly.Stops[0].Color.A != 255 || botOnly.Stops[3].Color.A != 0 {
+		t.Fatalf("停在顶部应仅淡出底部，实际 stops=%+v ok=%v", botOnly.Stops, ok)
+	}
+	both, ok := scrollEdgeMask(50, 100, 400, 20, 30)
+	if !ok || both.Stops[0].Color.A != 0 || both.Stops[3].Color.A != 0 {
+		t.Fatalf("滚在中间应同时淡出顶底，实际 stops=%+v ok=%v", both.Stops, ok)
+	}
+
+	// 2. 侧边栏底部固定「设置」按钮暴露无障碍按钮角色，支持键盘聚焦与激活（有账户和空账户均存在）。
+	app := NewPrototypeApp(store.NewPrefsStore(t.TempDir()))
+	view := mygoui.NewTester(app.view, 1280, 800)
+	btnInfo, ok := view.Access("设置")
+	if !ok || btnInfo.Role != mygoui.RoleButton {
+		t.Fatalf("侧边栏底部应暴露 RoleButton「设置」节点，实际 ok=%v info=%+v", ok, btnInfo)
+	}
+	if err := view.Click("设置"); err != nil {
+		t.Fatalf("点击侧边栏「设置」失败: %v", err)
+	}
+	app.mu.Lock()
+	opened := app.state.SettingsOpen
+	app.state.SettingsOpen = false
+	app.mu.Unlock()
+	if !opened {
+		t.Fatal("点击侧边栏「设置」后应打开设置窗口")
+	}
+	// 点击后按钮保持焦点，按回车应可再次激活打开设置。
+	view.Key(0, mygoui.KeyEnter)
+	app.mu.Lock()
+	openedByKey := app.state.SettingsOpen
+	app.state.SettingsOpen = false
+	app.mu.Unlock()
+	if !openedByKey {
+		t.Fatal("聚焦侧边栏「设置」后按回车应可打开设置窗口")
+	}
+
+	// 空账户状态下侧栏底部同样应保留「设置」入口并可激活。
+	emptyApp := NewPrototypeApp(store.NewPrefsStore(t.TempDir()))
+	emptyApp.mu.Lock()
+	emptyApp.state.Accounts = nil
+	emptyApp.state.Groups = nil
+	emptyApp.state.SelectedAccountID = ""
+	emptyApp.state.SelectedFolder = ""
+	emptyApp.mu.Unlock()
+	emptyView := mygoui.NewTester(emptyApp.view, 1280, 800)
+	if info, ok := emptyView.Access("设置"); !ok || info.Role != mygoui.RoleButton {
+		t.Fatalf("空账户状态侧栏底部也应显示「设置」按钮，实际 ok=%v info=%+v", ok, info)
+	}
+	if err := emptyView.Click("设置"); err != nil {
+		t.Fatalf("空账户状态点击侧栏「设置」失败: %v", err)
+	}
+	emptyApp.mu.Lock()
+	emptyOpened := emptyApp.state.SettingsOpen
+	emptyApp.mu.Unlock()
+	if !emptyOpened {
+		t.Fatal("空账户状态点击侧栏「设置」后应打开设置窗口")
+	}
+
+	// 3. 选中长纯文本邮件并实际滚动到中间位置：正常模式下触发边缘模糊融边；
+	//    开启 ReduceTransparency 后跳过实色遮挡，正文顶部与底部内容保持可读。
+	var longLines strings.Builder
+	for i := range 80 {
+		longLines.WriteString("长正文段落测试行内容用于验证滚动边缘模糊与降低透明度行为第")
+		longLines.WriteString(string(rune('A' + i%26)))
+		longLines.WriteString("行。\n\n")
+	}
+	ems := app.state.VisibleEmails()
+	if len(ems) == 0 {
+		t.Fatal("示例邮件列表不应为空")
+	}
+	targetEmail := ems[0]
+	app.mu.Lock()
+	targetEmail.HTML = ""
+	targetEmail.PlainText = longLines.String()
+	targetEmail.BodyCached = true
+	app.mu.Unlock()
+	app.selectEmail(targetEmail)
+	view.Frame()
+	if app.plainScroll.MaxY <= 80 {
+		t.Fatalf("长纯文本正文应可滚动，实际 MaxY=%v", app.plainScroll.MaxY)
+	}
+	app.plainScroll.Y = app.plainScroll.MaxY / 2
+	view.Frame()
+	lightImg := view.Image()
+	if lightImg == nil {
+		t.Fatal("浅色模式渲染失败")
+	}
+	if lightImg.RGBAAt(8, 8) == lightImg.RGBAAt(1272, 792) {
+		t.Fatalf("浅色外壳背景应呈现柔和多角渐变而非纯色: tl=%v br=%v", lightImg.RGBAAt(8, 8), lightImg.RGBAAt(1272, 792))
+	}
+	// 内容卡片内部空白区域必须保持纯白，绝不能被外壳背景盖住发灰或变糊。
+	if cardPx := lightImg.RGBAAt(1240, 120); cardPx.R != 255 || cardPx.G != 255 || cardPx.B != 255 {
+		t.Fatalf("外壳背景不应覆盖在内容卡片上方，浅色卡片底色=%v", cardPx)
+	}
+
+	// 开启 ReduceTransparency 时跳过纯文本边缘 Blur/ScrollEdge，验证正文底部 32px 区域仍有非纯白文字像素而非实色遮罩。
+	view.SetPreferences(mygoui.Preferences{ReduceTransparency: true})
+	view.Frame()
+	rtImg := view.Image()
+	if rtImg == nil {
+		t.Fatal("ReduceTransparency 模式渲染失败")
+	}
+	plainBottomHasInk := false
+	for y := 756; y <= 782 && !plainBottomHasInk; y++ {
+		for x := 640; x <= 1160; x++ {
+			px := rtImg.RGBAAt(x, y)
+			if px.R < 220 || px.G < 220 || px.B < 220 {
+				plainBottomHasInk = true
+				break
+			}
+		}
+	}
+	if !plainBottomHasInk {
+		t.Fatal("ReduceTransparency 开启时纯文本正文底部 32px 不应被实色遮罩盖住")
+	}
+
+	view.SetPreferences(mygoui.Preferences{})
+	view.SetDark(true)
+	view.SetVibrancy(true)
+	view.Frame()
+	darkImg := view.Image()
+	if darkImg == nil {
+		t.Fatal("深色 Vibrancy 模式渲染失败")
+	}
+	if darkImg.RGBAAt(8, 8) == darkImg.RGBAAt(1272, 792) {
+		t.Fatalf("深色外壳背景应呈现柔和多角渐变而非纯色: tl=%v br=%v", darkImg.RGBAAt(8, 8), darkImg.RGBAAt(1272, 792))
+	}
+	if cardPx := darkImg.RGBAAt(1240, 120); cardPx.R != DarkPalette.Content.R || cardPx.G != DarkPalette.Content.G || cardPx.B != DarkPalette.Content.B {
+		t.Fatalf("外壳背景不应覆盖在内容卡片上方，深色卡片底色=%v 预期=%v", cardPx, DarkPalette.Content)
 	}
 }

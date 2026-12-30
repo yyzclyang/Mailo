@@ -346,7 +346,7 @@ func (a *PrototypeApp) onReady() {
 		MinHeight:            store.MinWindowHeight,
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TrafficLightPosition: &mygo.Point{X: 16, Y: 15},
-		Vibrancy:             mygo.VibrancySidebar,
+		Vibrancy:             mygo.VibrancyUnderWindow,
 		Transparent:          true,
 		BackgroundColor:      "light-dark(#ecf1f4, #211e21)",
 		Content:              ui.View(a.view),
@@ -413,6 +413,22 @@ func (a *PrototypeApp) onReady() {
 	a.win.Invalidate()
 }
 
+// showMainWindowOnMain 在主线程同步恢复主窗口与 Dock 图标，避免异步排队覆盖后续弹出的设置窗口。
+func (a *PrototypeApp) showMainWindowOnMain() {
+	a.mu.Lock()
+	w := a.win
+	q := a.quitting
+	a.mu.Unlock()
+	if w == nil || q {
+		return
+	}
+	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
+	w.Show()
+	w.Focus()
+	mygo.App.Focus()
+	w.Invalidate()
+}
+
 // ShowMainWindow restores the Dock icon and brings the main window to the foreground.
 // Safe to call from any goroutine (including the single-instance activation socket).
 func (a *PrototypeApp) ShowMainWindow() {
@@ -423,21 +439,7 @@ func (a *PrototypeApp) ShowMainWindow() {
 	if win == nil || quitting {
 		return
 	}
-	show := func() {
-		a.mu.Lock()
-		w := a.win
-		q := a.quitting
-		a.mu.Unlock()
-		if w == nil || q {
-			return
-		}
-		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
-		w.Show()
-		w.Focus()
-		mygo.App.Focus()
-		w.Invalidate()
-	}
-	a.postMainAsync(show)
+	a.postMainAsync(a.showMainWindowOnMain)
 }
 
 // HideToMenuBar hides the main window and Dock icon while keeping the menu bar tray active.
@@ -525,7 +527,6 @@ func (a *PrototypeApp) buildAppMenuItems() []*mygo.MenuItem {
 					Label:       "设置…",
 					Accelerator: "CmdOrCtrl+,",
 					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.ShowMainWindow()
 						a.openSettings()
 					},
 				},
@@ -860,7 +861,7 @@ func (a *PrototypeApp) applyTrayRefresh() {
 		&mygo.MenuItem{
 			Label: "设置…",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				a.ShowMainWindow()
+				a.showMainWindowOnMain()
 				a.openSettings()
 			},
 		},
@@ -1057,6 +1058,7 @@ func (a *PrototypeApp) openSettings() {
 		mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 		existing.Show()
 		existing.Focus()
+		mygo.App.Focus()
 		existing.Invalidate()
 		return
 	}
@@ -1097,6 +1099,7 @@ func (a *PrototypeApp) openSettings() {
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	sw.Show()
 	sw.Focus()
+	mygo.App.Focus()
 }
 
 func (a *PrototypeApp) isSettingsWindow(w *mygo.Window) bool {

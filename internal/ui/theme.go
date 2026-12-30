@@ -2,7 +2,11 @@ package ui
 
 import (
 	"hash/fnv"
+	"image"
+	"image/color"
+	"math"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/egoist/mygo/ui"
@@ -50,7 +54,7 @@ var (
 		Dark:              false,
 		Shell:             ui.RGB(0xEC, 0xF1, 0xF4), // Cool translucent frost fallback
 		Content:           ui.RGB(0xFF, 0xFF, 0xFF), // Crisp floating white card
-		CardBorder:        ui.RGBA(0x18, 0x20, 0x2C, 0.08),
+		CardBorder:        ui.RGBA(0x18, 0x20, 0x2C, 0.09),
 		Surface:           ui.RGB(0xF3, 0xF5, 0xF8),
 		SurfaceStrong:     ui.RGB(0xE8, 0xEC, 0xF2),
 		Hover:             ui.RGBA(0x18, 0x20, 0x2C, 0.05),
@@ -72,7 +76,7 @@ var (
 		Dark:              true,
 		Shell:             ui.RGB(0x21, 0x1E, 0x21), // Warm dark glass fallback
 		Content:           ui.RGB(0x13, 0x14, 0x17), // Deep obsidian floating card
-		CardBorder:        ui.RGBA(0xFF, 0xFF, 0xFF, 0.09),
+		CardBorder:        ui.RGBA(0xFF, 0xFF, 0xFF, 0.10),
 		Surface:           ui.RGB(0x1D, 0x1F, 0x24),
 		SurfaceStrong:     ui.RGB(0x27, 0x2A, 0x31),
 		Hover:             ui.RGBA(0xFF, 0xFF, 0xFF, 0.06),
@@ -133,4 +137,94 @@ func SenderAvatar(name, addr string) (string, ui.Color) {
 		}
 	}
 	return "@", col
+}
+
+type shellBackdropSet struct {
+	lightOpaque, lightGlass *ui.Bitmap
+	darkOpaque, darkGlass   *ui.Bitmap
+}
+
+var (
+	shellBackdropOnce sync.Once
+	shellBackdrops    shellBackdropSet
+)
+
+// ShellBackdropBitmap 返回预渲染的多角柔和氛围渐变位图，单次生成全局复用，兼顾毛玻璃通透感与 120Hz 渲染性能。
+func ShellBackdropBitmap(dark, translucent bool) *ui.Bitmap {
+	shellBackdropOnce.Do(func() {
+		shellBackdrops = shellBackdropSet{
+			lightOpaque: buildShellBackdropBitmap(false, 1.0),
+			lightGlass:  buildShellBackdropBitmap(false, 0.62),
+			darkOpaque:  buildShellBackdropBitmap(true, 1.0),
+			darkGlass:   buildShellBackdropBitmap(true, 0.68),
+		}
+	})
+	if dark {
+		if translucent {
+			return shellBackdrops.darkGlass
+		}
+		return shellBackdrops.darkOpaque
+	}
+	if translucent {
+		return shellBackdrops.lightGlass
+	}
+	return shellBackdrops.lightOpaque
+}
+
+type ambientOrb struct {
+	x, y, radius float64
+	r, g, b      float64
+	strength     float64
+}
+
+func buildShellBackdropBitmap(dark bool, alpha float64) *ui.Bitmap {
+	const w, h = 96, 64
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+
+	var base0, base1 [3]float64
+	var orbs []ambientOrb
+	if dark {
+		base0 = [3]float64{0x3A, 0x30, 0x2B}
+		base1 = [3]float64{0x21, 0x1E, 0x2D}
+		orbs = []ambientOrb{
+			{x: 0.06, y: 0.14, radius: 0.65, r: 0x72, g: 0x56, b: 0x43, strength: 0.42},
+			{x: 0.10, y: 0.90, radius: 0.72, r: 0x73, g: 0x42, b: 0x5F, strength: 0.45},
+			{x: 0.94, y: 0.84, radius: 0.66, r: 0x4F, g: 0x56, b: 0x8E, strength: 0.40},
+		}
+	} else {
+		base0 = [3]float64{0xD2, 0xEB, 0xEE}
+		base1 = [3]float64{0xF1, 0xEA, 0xE4}
+		orbs = []ambientOrb{
+			{x: 0.08, y: 0.76, radius: 0.75, r: 0x8F, g: 0xCF, b: 0xDC, strength: 0.40},
+			{x: 0.95, y: 0.85, radius: 0.68, r: 0xA0, g: 0xAA, b: 0xF2, strength: 0.42},
+			{x: 0.90, y: 0.08, radius: 0.56, r: 0xF5, g: 0xE1, b: 0xCC, strength: 0.30},
+		}
+	}
+
+	aByte := uint8(math.Round(min(max(alpha, 0), 1) * 255))
+	for y := range h {
+		ny := float64(y) / float64(h-1)
+		for x := range w {
+			nx := float64(x) / float64(w-1)
+			t := min(max(0.65*nx+0.35*ny, 0), 1)
+			r := base0[0] + (base1[0]-base0[0])*t
+			g := base0[1] + (base1[1]-base0[1])*t
+			b := base0[2] + (base1[2]-base0[2])*t
+			for _, o := range orbs {
+				dx, dy := nx-o.x, ny-o.y
+				d2 := (dx*dx + dy*dy) / (o.radius * o.radius)
+				wOrb := o.strength * math.Exp(-2.2*d2)
+				r += (o.r - r) * wOrb
+				g += (o.g - g) * wOrb
+				b += (o.b - b) * wOrb
+			}
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(min(max(math.Round(r), 0), 255)),
+				G: uint8(min(max(math.Round(g), 0), 255)),
+				B: uint8(min(max(math.Round(b), 0), 255)),
+				A: aByte,
+			})
+		}
+	}
+	return ui.NewBitmap(img)
 }

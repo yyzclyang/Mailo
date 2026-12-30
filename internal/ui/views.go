@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"mailo/internal/render"
 	"mailo/internal/sample"
@@ -50,11 +51,12 @@ func (a *PrototypeApp) view(c *ui.Context) {
 		}
 	}
 
-	// Root shell: transparent over macOS VibrancySidebar when active, cool frost/warm dark fallback otherwise.
-	root := ui.Column(c).Fill()
-	if !c.Vibrancy() {
-		root.Background(p.Shell)
-	}
+	// Root shell: macOS VibrancyUnderWindow + 全窗口多角柔和氛围渐变底层（通过 root.Draw 保证在所有子视图之下绘制）。
+	translucent := c.Vibrancy() && !c.Preferences().ReduceTransparency
+	backdrop := ShellBackdropBitmap(p.Dark, translucent)
+	root := ui.Column(c).Fill().Draw(func(painter *ui.Painter, r ui.Rect) {
+		painter.Image(backdrop, r, ui.FillBox)
+	})
 	root.Children(func() {
 		a.toolbarView(c, p)
 		a.workspaceView(c, p)
@@ -89,9 +91,18 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 		searchPlaceholder = fmt.Sprintf("在「%s」中搜索…", folder.DisplayName)
 	}
 
-	pillBg := ui.RGBA(0xFF, 0xFF, 0xFF, 0.72)
+	searchFocused := a.searchHandle.FocusWithin(c)
+	pillBg := ui.RGBA(0xFF, 0xFF, 0xFF, 0.56)
+	pillBorder := p.CardBorder
 	if p.Dark {
-		pillBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.08)
+		pillBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.07)
+		if searchFocused {
+			pillBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.12)
+			pillBorder = ui.RGBA(0xFF, 0xFF, 0xFF, 0.18)
+		}
+	} else if searchFocused {
+		pillBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.84)
+		pillBorder = ui.RGBA(0x18, 0x20, 0x2C, 0.15)
 	}
 
 	ui.Row(c).
@@ -121,9 +132,9 @@ func (a *PrototypeApp) toolbarView(c *ui.Context, p Palette) {
 				Height(28).
 				Padding(0, 10).
 				Gap(7).
-				Radius(8).
+				Radius(9).
 				Background(pillBg).
-				Border(1, p.CardBorder).
+				Border(1, pillBorder).
 				AlignItems(ui.Center).
 				Children(func() {
 					ui.Icon(c, svgSearch).FontSize(13).TextColor(p.TextSub).Shrink(0)
@@ -282,6 +293,73 @@ func (a *PrototypeApp) sidebarResizeHandle(c *ui.Context, fullW, workspaceW floa
 	})
 }
 
+// 根据滚动偏移与容器高度生成上下边缘透明淡出遮罩，适配毛玻璃底透明透色。
+func scrollEdgeMask(scrollY, maxY, height, topFade, bottomFade float32) (ui.LinearGradient, bool) {
+	if height <= 40 || maxY <= 0 {
+		return ui.LinearGradient{}, false
+	}
+	topStrength := min(max(scrollY/18, 0), 1)
+	botStrength := min(max((maxY-scrollY)/24, 0), 1)
+	if topStrength <= 0 && botStrength <= 0 {
+		return ui.LinearGradient{}, false
+	}
+	opaque := ui.RGB(0, 0, 0)
+	topStop := min(topFade/height, 0.14)
+	botStop := max(1-bottomFade/height, 0.82)
+	return ui.LinearGradient{
+		Angle: 180,
+		Stops: []ui.GradientStop{
+			{Color: opaque.Alpha(1 - topStrength), At: 0},
+			{Color: opaque, At: topStop},
+			{Color: opaque, At: botStop},
+			{Color: opaque.Alpha(1 - botStrength), At: 1},
+		},
+	}, true
+}
+
+// 在实底滚动区边缘叠加渐进模糊与柔和融边，滚动离开边界时平滑出现且不拦截点击；
+// 系统开启「降低透明度」时跳过装饰，避免 Blur/ScrollEdge 回退为实色块遮挡正文。
+func paintScrollEdgeFrost(c *ui.Context, keyPrefix string, bg ui.Color, scrollY, maxY float32, bottom bool) {
+	if maxY <= 0 || c.Preferences().ReduceTransparency {
+		return
+	}
+	const (
+		topH    = float32(26)
+		bottomH = float32(32)
+		maxBlur = float32(4.5)
+	)
+	if topStrength := min(max(scrollY/18, 0), 1); topStrength > 0 {
+		ui.Box(c.Key(keyPrefix + "-blur-top")).
+			Absolute().Top(0).Left(0).Right(0).Height(topH).
+			PassThrough().
+			Material(glass.Blur{
+				Radius: maxBlur * topStrength,
+				Mask:   &ui.LinearGradient{From: ui.RGB(0, 0, 0), To: ui.Transparent, Angle: 180},
+			})
+		ui.Box(c.Key(keyPrefix + "-fade-top")).
+			Absolute().Top(0).Left(0).Right(0).Height(topH).
+			PassThrough().
+			Opacity(topStrength).
+			Material(glass.ScrollEdge{Background: bg})
+	}
+	if bottom {
+		if botStrength := min(max((maxY-scrollY)/24, 0), 1); botStrength > 0 {
+			ui.Box(c.Key(keyPrefix + "-blur-bot")).
+				Absolute().Bottom(0).Left(0).Right(0).Height(bottomH).
+				PassThrough().
+				Material(glass.Blur{
+					Radius: maxBlur * botStrength,
+					Mask:   &ui.LinearGradient{From: ui.Transparent, To: ui.RGB(0, 0, 0), Angle: 180},
+				})
+			ui.Box(c.Key(keyPrefix + "-fade-bot")).
+				Absolute().Bottom(0).Left(0).Right(0).Height(bottomH).
+				PassThrough().
+				Opacity(botStrength).
+				Material(glass.ScrollEdge{Bottom: true, Background: bg})
+		}
+	}
+}
+
 func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 	a.mu.Lock()
 	collapsed := a.state.Prefs.SidebarCollapsed || a.autoCompact
@@ -291,9 +369,11 @@ func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 	}
 
 	contentCard := func(leftPadding float32) {
-		shadowCol := ui.RGBA(0, 0, 0, 0.06)
+		shadowCol := ui.RGBA(0, 0, 0, 0.08)
+		shadowBlur := float32(16)
 		if p.Dark {
-			shadowCol = ui.RGBA(0, 0, 0, 0.24)
+			shadowCol = ui.RGBA(0, 0, 0, 0.36)
+			shadowBlur = 20
 		}
 		ui.Row(c.Key("content-card-wrap")).Fill().Padding(0, 10, 10, leftPadding).Children(func() {
 			ui.Row(c.Key("content-card")).
@@ -302,7 +382,7 @@ func (a *PrototypeApp) workspaceView(c *ui.Context, p Palette) {
 				Clip().
 				Background(p.Content).
 				Border(1, p.CardBorder).
-				Shadow(0, 2, 12, 0, shadowCol).
+				Shadow(0, 3, shadowBlur, 0, shadowCol).
 				Children(func() {
 					inner := ui.Split(c.Key("split-inner"), &a.listWidth,
 						func() { a.listPaneView(c, p) },
@@ -1274,7 +1354,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 		}
 	}
 
-	ui.Column(c).Fill().Padding(4, 0, 10, 0).Gap(2).Children(func() {
+	ui.Column(c).Fill().Padding(4, 0, 8, 0).Gap(2).Children(func() {
 		headerRow := ui.Row(c.Key("sb-header")).Padding(4, 12, 4, 16).AlignItems(ui.Center)
 		headerRow.ContextMenu(blankContextMenu)
 		headerRow.Children(func() {
@@ -1310,7 +1390,7 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 		} else {
 			scrollEl := ui.Scroll(c.Key("sidebar-scroll")).
 				TrackScroll(&a.sidebarScroll).
-				Padding(0, 8, 0, 8).
+				Padding(0, 8, 12, 8).
 				ScrollbarInsets(2, 1, 2, 0).
 				ScrollbarStyle(ui.ScrollbarStyle{
 					TrackWidth: 6,
@@ -1321,6 +1401,11 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 					Active:     p.TextSub.Alpha(0.62),
 				}).
 				Grow(1)
+			if !c.Preferences().ReduceTransparency {
+				if mask, ok := scrollEdgeMask(a.sidebarScroll.Y, a.sidebarScroll.MaxY, scrollEl.Bounds().H, 20, 30); ok {
+					scrollEl.MaskLinearGradient(mask)
+				}
+			}
 			scrollEl.ContextMenu(blankContextMenu)
 			scrollEl.Children(func() {
 				ui.Column(c).MinHeightPercent(100).Gap(2).Children(func() {
@@ -1555,7 +1640,40 @@ func (a *PrototypeApp) sidebarView(c *ui.Context, p Palette) {
 			}
 		}
 
-		// Sidebar ends cleanly without bottom Settings button (Settings is accessible via Mailo menu & ⌘,).
+		// 侧栏底部固定「设置」入口，与上方滚动区淡出遮罩自然衔接，支持键盘聚焦与回车/空格激活。
+		a.mu.Lock()
+		settingsOpen := a.state.SettingsOpen
+		a.mu.Unlock()
+		ui.Row(c.Key("sb-footer")).Padding(4, 8, 0, 8).Shrink(0).Children(func() {
+			settingsBtn := ui.ButtonBase(c.Key("sb-settings")).
+				Grow(1).
+				Height(30).
+				Padding(0, 10).
+				Gap(8).
+				Radius(7).
+				Justify(ui.Start).
+				AlignItems(ui.Center).
+				Role(ui.RoleButton).
+				Label("设置").
+				Cursor(ui.CursorPointer).
+				Tooltip("设置 (⌘,)")
+			fg := p.TextMuted
+			if settingsOpen {
+				settingsBtn.Background(p.SidebarSubActive)
+				fg = p.Text
+			}
+			if settingsBtn.Hovered() {
+				settingsBtn.Background(p.Hover)
+				fg = p.Text
+			}
+			if settingsBtn.Clicked() {
+				a.openSettings()
+			}
+			settingsBtn.Children(func() {
+				ui.Icon(c, svgSettings).FontSize(14).TextColor(fg).Shrink(0)
+				ui.Text(c, "设置").FontSize(12.5).TextColor(fg).SingleLine()
+			})
+		})
 	})
 
 	a.wasDraggingGroupedAcc = draggingGroupedAcc && !a.folderDragCanceled
@@ -1735,14 +1853,18 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 			}
 
 			// Segmented All / Unread pill
-			segShadow := ui.RGBA(0, 0, 0, 0.06)
+			segBg := ui.RGBA(0x18, 0x20, 0x2C, 0.045)
+			segActiveBg := p.Content
+			segShadow := ui.RGBA(0, 0, 0, 0.07)
 			if p.Dark {
-				segShadow = ui.RGBA(0, 0, 0, 0.22)
+				segBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.06)
+				segActiveBg = ui.RGBA(0xFF, 0xFF, 0xFF, 0.13)
+				segShadow = ui.RGBA(0, 0, 0, 0.24)
 			}
-			ui.Row(c.Key("filter-pill")).Padding(2).Radius(8).Background(p.Surface).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-				allBtn := ui.Row(c.Key("flt-all")).Padding(3, 9).Radius(6).Cursor(ui.CursorPointer)
+			ui.Row(c.Key("filter-pill")).Padding(2).Radius(9).Background(segBg).Border(1, p.CardBorder).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+				allBtn := ui.Row(c.Key("flt-all")).Padding(3, 9).Radius(7).Cursor(ui.CursorPointer)
 				if !unreadOnly {
-					allBtn.Background(p.Content).Shadow(0, 1, 2, 0, segShadow)
+					allBtn.Background(segActiveBg).Shadow(0, 1, 2, 0, segShadow)
 				}
 				if allBtn.Clicked() {
 					a.mu.Lock()
@@ -1760,9 +1882,9 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 					}
 				})
 
-				unrBtn := ui.Row(c.Key("flt-unr")).Padding(3, 9).Radius(6).Cursor(ui.CursorPointer)
+				unrBtn := ui.Row(c.Key("flt-unr")).Padding(3, 9).Radius(7).Cursor(ui.CursorPointer)
 				if unreadOnly {
-					unrBtn.Background(p.Content).Shadow(0, 1, 2, 0, segShadow)
+					unrBtn.Background(segActiveBg).Shadow(0, 1, 2, 0, segShadow)
 				}
 				if unrBtn.Clicked() {
 					a.mu.Lock()
@@ -2103,7 +2225,7 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 				a.selectEmail(nil)
 			}
 		})
-		ui.Box(c).Height(1).Background(p.Divider)
+		ui.Box(c).Height(1).Background(p.CardBorder)
 
 		// Spacious reading header: full-width subject + sender avatar row.
 		initial, avColor := SenderAvatar(mFromName, mFromAddr)
@@ -2204,8 +2326,11 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 			return
 		}
 
-		ui.Scroll(c.Key("plain-body")).Focusable().TrackScroll(&a.plainScroll).Grow(1).Padding(12, 26, 28, 26).Children(func() {
-			ui.Text(c, plainText).FontSize(14).TextColor(p.Text).Selectable()
+		ui.Box(c.Key("plain-body-host")).Grow(1).MinHeight(0).Clip().Children(func() {
+			ui.Scroll(c.Key("plain-body")).Focusable().TrackScroll(&a.plainScroll).Fill().Padding(12, 26, 28, 26).Children(func() {
+				ui.Text(c, plainText).FontSize(14).TextColor(p.Text).Selectable()
+			})
+			paintScrollEdgeFrost(c, "plain-edge", p.Content, a.plainScroll.Y, a.plainScroll.MaxY, true)
 		})
 	})
 }
