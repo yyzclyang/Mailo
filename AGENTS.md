@@ -28,8 +28,10 @@ Mailo 是基于 Go 和 MyGo 的 macOS 邮件客户端。各邮箱独立连接和
 | `make build` | 生成可执行文件 `dist/mailo` |
 | `make test` | 运行全部 Go 测试并检测数据竞争 |
 | `make app` | 生成并签名 `dist/Mailo.app` |
-| `make verify-bundle` | 重新打包，检查包结构、签名、最低系统版本及敏感文件残留 |
+| `make verify-bundle` | 重新打包，检查包结构、签名、`Info.plist` 格式、应用版本、最低系统版本及敏感文件残留 |
 | `make dmg` | 校验应用包，生成并验证 `dist/Mailo-<提交哈希前六位>.dmg` |
+
+默认版本只在 `internal/version/version.go` 的 `Current` 中维护。本地可用 `make verify-bundle APP_VERSION=0.2.3` 临时指定版本。发布时请核对[版本标签和更新日志](docs/designs/0006-构建发布与官网部署.md#版本发布)。
 
 本地打包自动选择签名身份，找不到时使用临时签名。可用 `make dmg SIGN_IDENTITY=-` 复现持续集成的临时签名方式。
 

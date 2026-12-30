@@ -64,12 +64,31 @@ jobs:
             echo "请填写有效的版本标签，如 v1.2.3 或 v1.2.3-beta.1。"
             exit 1
           fi
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          tag_version="${BASH_REMATCH[1]}"
           git rev-parse --verify "refs/tags/$tag^{commit}" >/dev/null
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            default_version=$(awk '
+              /^[[:space:]]*var[[:space:]]+Current([[:space:]]+string)?[[:space:]]*=[[:space:]]*"[^"]+"([[:space:]]*(\/\/.*)?)?$/ {
+                split($0, a, "\"")
+                v = a[2]
+                count++
+              }
+              END {
+                if (count == 1) print v
+              }
+            ' internal/version/version.go)
+            if [[ -z "$default_version" ]]; then
+              echo "无法从 internal/version/version.go 读取源码默认版本。" >&2
+              exit 1
+            fi
+            if [[ "$tag_version" != "$default_version" ]]; then
+              echo "标签 $tag 的数字版本 ($tag_version) 与源码默认版本 ($default_version) 不一致。" >&2
+              exit 1
+            fi
             echo "suffix=${tag#v}" >> "$GITHUB_OUTPUT"
           fi
+          echo "version=$tag_version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: 提取并校验更新日志
         id: notes
         if: steps.package.outputs.tag != ''

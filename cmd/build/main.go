@@ -18,19 +18,21 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mailo/internal/version"
 )
 
 const (
 	appName         = "Mailo"
 	bundleID        = "io.github.yyzclyang.mailo"
 	binDir          = "dist"
-	defaultVersion  = "0.2.2"
 	defaultMinMacOS = "13.0"
 	iconSourcePath  = "assets/images/mailo.png"
 )
 
 var (
 	googleCredRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	versionRe        = regexp.MustCompile(`^[0-9]+(\.[0-9]+){0,2}$`)
 	signIdentityHint = []string{"Mailo Local Dev", "Apple Development", "Developer ID Application"}
 )
 
@@ -56,7 +58,10 @@ func run(ctx context.Context, args []string) error {
 	if len(args) != 1 {
 		return errors.New("用法：go run ./cmd/build <build|app|verify-bundle|dmg>")
 	}
-	cfg := loadConfig()
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
 	switch args[0] {
 	case "build":
 		return runBuild(ctx, cfg)
@@ -71,10 +76,13 @@ func run(ctx context.Context, args []string) error {
 	}
 }
 
-func loadConfig() config {
+func loadConfig() (config, error) {
 	ver := strings.TrimSpace(os.Getenv("APP_VERSION"))
 	if ver == "" {
-		ver = defaultVersion
+		ver = version.Current
+	}
+	if err := validateVersion(ver); err != nil {
+		return config{}, err
 	}
 	minOS := strings.TrimSpace(os.Getenv("MIN_MACOS_VERSION"))
 	if minOS == "" {
@@ -85,7 +93,14 @@ func loadConfig() config {
 		minMacOS:     minOS,
 		signIdentity: strings.TrimSpace(os.Getenv("SIGN_IDENTITY")),
 		dmgSuffix:    strings.TrimSpace(os.Getenv("DMG_SUFFIX")),
+	}, nil
+}
+
+func validateVersion(v string) error {
+	if !versionRe.MatchString(v) {
+		return fmt.Errorf("无效的应用版本 %q：必须为一至三段数字（如 0.2.2）", v)
 	}
+	return nil
 }
 
 func appBundlePath() string {
@@ -132,7 +147,7 @@ func runBuild(ctx context.Context, cfg config) error {
 	}
 
 	args = append(args,
-		"-ldflags", fmt.Sprintf("-X mailo/internal/mail.clientVersion=%s", cfg.version),
+		"-ldflags", fmt.Sprintf("-X mailo/internal/version.Current=%s", cfg.version),
 		"-o", filepath.Join(binDir, "mailo"),
 		"./cmd/mailo",
 	)
@@ -366,13 +381,26 @@ func runVerifyBundle(ctx context.Context, cfg config) error {
 	if err := runCmd(ctx, nil, "codesign", "--verify", "--deep", "--strict", bundle); err != nil {
 		return err
 	}
-
-	plistMin, err := cmdOutput(ctx, "plutil", "-extract", "LSMinimumSystemVersion", "raw", "-o", "-", plistPath)
-	if err != nil {
+	if err := runCmd(ctx, nil, "plutil", "-lint", plistPath); err != nil {
 		return err
 	}
-	if plistMin != cfg.minMacOS {
-		return fmt.Errorf("Info.plist LSMinimumSystemVersion (%s) 与预期 (%s) 不一致", plistMin, cfg.minMacOS)
+
+	plistChecks := []struct {
+		key  string
+		want string
+	}{
+		{"CFBundleVersion", cfg.version},
+		{"CFBundleShortVersionString", cfg.version},
+		{"LSMinimumSystemVersion", cfg.minMacOS},
+	}
+	for _, check := range plistChecks {
+		got, err := cmdOutput(ctx, "plutil", "-extract", check.key, "raw", "-o", "-", plistPath)
+		if err != nil {
+			return err
+		}
+		if got != check.want {
+			return fmt.Errorf("Info.plist %s (%s) 与预期 (%s) 不一致", check.key, got, check.want)
+		}
 	}
 
 	loadCmds, err := cmdOutput(ctx, "otool", "-l", binPath)

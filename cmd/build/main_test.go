@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"mailo/internal/version"
 )
 
 func TestResolveGoogleCreds(t *testing.T) {
@@ -202,4 +204,70 @@ func TestGenerateICNS(t *testing.T) {
 	if len(icns) < 8 || string(icns[:4]) != "icns" {
 		t.Fatalf("生成的 icns 文件头异常: len=%d", len(icns))
 	}
+}
+
+func TestValidateVersion(t *testing.T) {
+	valid := []string{"1", "0.2", "0.2.2", "10.20.30"}
+	for _, v := range valid {
+		if err := validateVersion(v); err != nil {
+			t.Errorf("合法版本 %q 不应报错: %v", v, err)
+		}
+	}
+
+	invalid := []string{"", "v0.2.2", "0.2.2-beta.1", "0.2.2+build.1", "1.2.3.4", "0.2.", ".2.2", "0.a.2", "0.2.2 "}
+	for _, v := range invalid {
+		if err := validateVersion(v); err == nil {
+			t.Errorf("非法版本 %q 应返回错误", v)
+		}
+	}
+}
+
+func TestLoadConfigVersion(t *testing.T) {
+	t.Setenv("MIN_MACOS_VERSION", "")
+	t.Setenv("SIGN_IDENTITY", "")
+	t.Setenv("DMG_SUFFIX", "")
+
+	t.Run("空白回退默认版本", func(t *testing.T) {
+		for _, raw := range []string{"", "  \t "} {
+			t.Setenv("APP_VERSION", raw)
+			cfg, err := loadConfig()
+			if err != nil {
+				t.Fatalf("APP_VERSION=%q 不应报错: %v", raw, err)
+			}
+			if cfg.version != version.Current {
+				t.Fatalf("APP_VERSION=%q 时，实际版本为 %q，预期为 %q", raw, cfg.version, version.Current)
+			}
+		}
+	})
+
+	t.Run("显式覆盖", func(t *testing.T) {
+		t.Setenv("APP_VERSION", "1.2.3")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("显式覆盖不应报错: %v", err)
+		}
+		if cfg.version != "1.2.3" {
+			t.Fatalf("覆盖后的版本为 %q，预期为 %q", cfg.version, "1.2.3")
+		}
+	})
+
+	t.Run("去除首尾空白", func(t *testing.T) {
+		t.Setenv("APP_VERSION", " \t 2.3.4 \n ")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("带首尾空白的合法版本不应报错: %v", err)
+		}
+		if cfg.version != "2.3.4" {
+			t.Fatalf("去除首尾空白后的版本为 %q，预期为 %q", cfg.version, "2.3.4")
+		}
+	})
+
+	t.Run("非法覆盖返回错误", func(t *testing.T) {
+		for _, raw := range []string{"v1.2.3", "1.2.3-beta.1", "1.2.3.4"} {
+			t.Setenv("APP_VERSION", raw)
+			if _, err := loadConfig(); err == nil {
+				t.Fatalf("非法 APP_VERSION=%q 应返回错误", raw)
+			}
+		}
+	})
 }
