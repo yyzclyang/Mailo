@@ -1706,6 +1706,7 @@ func (a *PrototypeApp) deleteAccount(id string) {
 				a.listDataGen++
 				needClearReader = true
 			}
+			a.clearAccountVerificationCodeStateLocked(id)
 			dark := a.darkMode
 			a.mu.Unlock()
 

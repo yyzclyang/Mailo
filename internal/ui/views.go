@@ -1977,6 +1977,7 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 					m := emails[r.Index]
 					// 在单次锁内拷贝全部可变邮件展示字段，避免与后台正文加载产生 Data Race。
 					a.mu.Lock()
+					mKey := m.Key
 					isUnread := m.Unread
 					fromName := m.FromName
 					fromAddr := m.FromAddr
@@ -1984,7 +1985,9 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 					snippet := m.Snippet
 					hasAtt := m.HasAttachments
 					receivedAt := m.ReceivedAt
+					listCopied := a.isCodeCopiedLocked(codeCopyList, mKey)
 					a.mu.Unlock()
+					listCode, hasListCode := a.listVerificationCode(m, mKey, subject)
 					initial, avColor := SenderAvatar(fromName, fromAddr)
 
 					ui.Row(r.Context).WidthPercent(100).Padding(2, 8).Children(func() {
@@ -2034,6 +2037,33 @@ func (a *PrototypeApp) listPaneView(c *ui.Context, p Palette) {
 									}
 									if hasAtt {
 										ui.Icon(r.Context, svgPaperclip).FontSize(12).TextColor(p.TextSub).Shrink(0)
+									}
+									if hasListCode {
+										copyTip := fmt.Sprintf("复制验证码 %s", listCode)
+										btn := ui.Row(r.Context.Key("list-copy-code-" + mKey.String())).
+											Width(20).Height(18).Radius(5).
+											AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+											Cursor(ui.CursorPointer).
+											Role(ui.RoleButton).
+											Label(copyTip).
+											Tooltip(copyTip)
+										if btn.Hovered() {
+											btn.Background(p.SurfaceStrong)
+										}
+										if btn.Clicked() {
+											a.copyVerificationCode(codeCopyList, mKey, listCode)
+										}
+										btn.Children(func() {
+											ic := svgCopy
+											col := p.TextSub
+											if listCopied {
+												ic = svgCheck
+												col = p.Accent
+											} else if btn.Hovered() {
+												col = p.Text
+											}
+											ui.Icon(r.Context, ic).FontSize(12).TextColor(col)
+										})
 									}
 								})
 
@@ -2160,13 +2190,17 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 	deleting := acc != nil && a.deletingAccounts[acc.ID]
 	remoteImgLoading := a.remoteImgLoading
 	var (
-		mSubject     string
-		mFromName    string
-		mFromAddr    string
-		mTo          string
-		mReceivedAt  = time.Time{}
-		mBodyCached  bool
-		mAttachments []sample.Attachment
+		mSubject       string
+		mFromName      string
+		mFromAddr      string
+		mTo            string
+		mReceivedAt    = time.Time{}
+		mBodyCached    bool
+		mAttachments   []sample.Attachment
+		readerCodeKey  sample.MessageKey
+		readerCode     string
+		hasReaderCode  bool
+		readerCodeCopy bool
 	)
 	if m != nil {
 		mSubject = m.Subject
@@ -2177,6 +2211,10 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 		mBodyCached = m.BodyCached
 		if len(m.Attachments) > 0 {
 			mAttachments = append([]sample.Attachment(nil), m.Attachments...)
+		}
+		readerCodeKey, readerCode, hasReaderCode = a.readerVerificationCodeLocked()
+		if hasReaderCode {
+			readerCodeCopy = a.isCodeCopiedLocked(codeCopyReader, readerCodeKey)
 		}
 	}
 	a.mu.Unlock()
@@ -2251,6 +2289,42 @@ func (a *PrototypeApp) readerPaneView(c *ui.Context, p Palette) {
 
 				ui.Text(c, formatFullChineseTime(mReceivedAt)).FontSize(12).TextColor(p.TextSub).Shrink(0)
 			})
+
+			// 验证码一键复制胶囊：仅在正文展示成功且识别结果唯一时显示，不占多余空位。
+			if hasReaderCode {
+				copyLabel := fmt.Sprintf("复制验证码 %s", readerCode)
+				ui.Row(c).AlignItems(ui.Center).Children(func() {
+					pill := ui.Row(c.Key("rd-copy-code-"+readerCodeKey.String())).
+						Padding(6, 12).
+						Gap(8).
+						Radius(8).
+						Background(p.BannerBg).
+						Border(1, p.SelectedBorder).
+						AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).
+						Role(ui.RoleButton).
+						Label(copyLabel).
+						Tooltip(copyLabel)
+					if pill.Hovered() {
+						pill.Background(p.Selected)
+					}
+					if pill.Clicked() {
+						a.copyVerificationCode(codeCopyReader, readerCodeKey, "")
+					}
+					pill.Children(func() {
+						ui.Text(c, "验证码").FontSize(12).TextColor(p.TextMuted)
+						ui.Text(c, readerCode).FontSize(13.5).Bold().TextColor(p.Text)
+						ui.Box(c).Width(1).Height(12).Background(p.SelectedBorder)
+						if readerCodeCopy {
+							ui.Icon(c, svgCheck).FontSize(13).TextColor(p.Accent)
+							ui.Text(c, "已复制").FontSize(12).TextColor(p.Accent)
+						} else {
+							ui.Icon(c, svgCopy).FontSize(12.5).TextColor(p.Accent)
+							ui.Text(c, "复制").FontSize(12).TextColor(p.Accent)
+						}
+					})
+				})
+			}
 
 			// Remote image blocked pill banner
 			if htmlMode && blockedRemote > 0 {

@@ -51,6 +51,9 @@ type Email struct {
 	InlineResources  map[string]webview.Resource
 	BodyCached       bool
 	SimulatedDelayMs int // non-zero in prototype to test async out-of-order body return
+	SubjCodeSource   string
+	SubjCode         string
+	SubjCodeParsed   bool
 }
 
 // Folder represents a mailbox folder under an account.

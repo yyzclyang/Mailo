@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"mailo/internal/render"
 	"mailo/internal/sample"
 	"mailo/internal/store"
 	"mailo/internal/webview"
@@ -52,6 +53,9 @@ type State struct {
 	BodyBlockedRemote   int
 	BodyRemoteURLs      []string
 	BodyRemoteNotice    string
+	BodyCodeReadyGen    uint64
+	BodyCodeResult      render.VerificationCodeResult
+	BodyCodeConflict    bool
 	LightPaperBg        bool
 	StatusBanner        string
 
@@ -252,6 +256,9 @@ func (s *State) clearSelectedEmailOnly() {
 	s.BodyBlockedRemote = 0
 	s.BodyRemoteURLs = nil
 	s.BodyRemoteNotice = ""
+	s.BodyCodeReadyGen = 0
+	s.BodyCodeResult = render.VerificationCodeResult{}
+	s.BodyCodeConflict = false
 }
 
 // BeginSelectEmail sets the selected email and returns a fresh generation token so
@@ -263,6 +270,9 @@ func (s *State) BeginSelectEmail(m *sample.Email) uint64 {
 	s.BodyBlockedRemote = 0
 	s.BodyRemoteURLs = nil
 	s.BodyRemoteNotice = ""
+	s.BodyCodeReadyGen = 0
+	s.BodyCodeResult = render.VerificationCodeResult{}
+	s.BodyCodeConflict = false
 	s.BodyHTMLMode = false
 	s.BodyPlainText = ""
 	s.BodyHTML = ""

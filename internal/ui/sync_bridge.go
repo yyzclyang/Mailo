@@ -294,6 +294,7 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		}
 		if len(keys) > 0 {
 			a.state.RemoveEmailsByKey(ev.AccountID, ev.FolderName, keys)
+			a.clearVerificationCodeKeysLocked(keys)
 		}
 	}
 	if len(incoming) > 0 {
@@ -540,6 +541,7 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 				}
 			}
 		}
+		a.pruneInvalidAccountVerificationCodeStateLocked(accountID)
 		folderReset, emailReset := a.state.EnsureValidSelection(accountID)
 		if folderReset {
 			a.pendingListScrollReset = true
@@ -865,6 +867,9 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 	a.mu.Unlock()
 
 	key := m.Key
+	a.mu.Lock()
+	fallbackSubject := m.Subject
+	a.mu.Unlock()
 	id := store.MessageIdentity{
 		AccountID:   key.AccountID,
 		FolderName:  key.FolderName,
@@ -881,6 +886,9 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 			if a.state.CanCommitBody(gen, key) {
 				a.state.BodyLoading = false
 				a.state.BodyHTMLMode = false
+				a.state.BodyCodeReadyGen = 0
+				a.state.BodyCodeResult = render.VerificationCodeResult{}
+				a.state.BodyCodeConflict = false
 				if err != nil && !a.deletingAccounts[key.AccountID] {
 					a.state.BodyPlainText = "读取账户信息失败：" + err.Error()
 				}
@@ -894,14 +902,17 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		defer cancel()
 
 		bodyRec, inlines, err := a.syncEngine.FetchBody(ctx, rec, id)
-		a.mu.Lock()
-		if !a.state.CanCommitBody(gen, key) {
-			a.mu.Unlock()
-			return
-		}
 		if err != nil {
+			a.mu.Lock()
+			if !a.state.CanCommitBody(gen, key) {
+				a.mu.Unlock()
+				return
+			}
 			a.state.BodyLoading = false
 			a.state.BodyHTMLMode = false
+			a.state.BodyCodeReadyGen = 0
+			a.state.BodyCodeResult = render.VerificationCodeResult{}
+			a.state.BodyCodeConflict = false
 			// 移除期间被取消的未缓存正文不写入报错文本，登记原邮件身份与代次供失败后精确恢复。
 			canceledByDelete := a.deletingAccounts[rec.ID] &&
 				(parent.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, msync.ErrAccountUnavailable))
@@ -913,6 +924,20 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 			}
 			a.mu.Unlock()
 			a.invalidate()
+			return
+		}
+
+		// 在锁外基于实际展示内容识别验证码（HTML 走实际 HTML，纯文本走纯文本）。
+		useHTML := strings.TrimSpace(bodyRec.BodyHTML) != ""
+		subjForCode := bodyRec.Subject
+		if subjForCode == "" {
+			subjForCode = fallbackSubject
+		}
+		codeRes, codeConflict := computeEmailBodyVerificationCode(subjForCode, useHTML, bodyRec.BodyHTML, bodyRec.BodyPlain)
+
+		a.mu.Lock()
+		if !a.state.CanCommitBody(gen, key) {
+			a.mu.Unlock()
 			return
 		}
 
@@ -951,9 +976,10 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 			applyBodyToEmail(m)
 		}
 
-		useHTML := strings.TrimSpace(target.HTML) != ""
 		a.state.BodyLoading = false
 		a.state.BodyHTMLMode = useHTML
+		a.state.BodyCodeResult = codeRes
+		a.state.BodyCodeConflict = codeConflict
 		active := a.windowActive && !a.settings.AddOpen
 		enabled := rec.Enabled && !a.deletingAccounts[rec.ID]
 		isUnread := target.Unread
@@ -975,6 +1001,10 @@ func (a *PrototypeApp) loadRealBodyAsync(m *sample.Email, gen uint64) {
 		} else {
 			a.state.BodyPlainText = target.PlainText
 			a.state.BodyReadyGen = gen
+			a.state.BodyCodeReadyGen = gen
+			if codeConflict {
+				a.markVerificationCodeConflictLocked(key)
+			}
 			if enabled && active && isUnread {
 				recCopy := rec
 				a.startDwellMarkReadLocked(&recCopy, target, gen)

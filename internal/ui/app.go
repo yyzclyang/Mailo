@@ -203,6 +203,13 @@ type PrototypeApp struct {
 
 	// Pending toast message from non-view callbacks.
 	pendingToast string
+
+	// 验证码内存冲突记录（不存号码）与最近一次复制成功的单槽位对勾反馈。
+	codeConflictKeys   map[sample.MessageKey]bool
+	copiedCodeTarget   codeFeedbackTarget
+	copiedCodeSeq      uint64
+	copiedCodeDuration time.Duration
+	writeClipboardFn   func(code string) error
 }
 
 // NewPrototypeApp builds a PrototypeApp backed by prefsStore (without account DB, for prototype tests).
@@ -287,6 +294,7 @@ func (a *PrototypeApp) Setup() error {
 		a.cancelDwellLocked()
 		a.cancelRemoteImageFetchLocked()
 		a.cancelSearchLocked()
+		a.clearAllVerificationCodeStateLocked()
 		sw := a.settingsWin
 		a.settingsWin = nil
 		a.mu.Unlock()
@@ -1253,6 +1261,7 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 	a.mu.Lock()
 	a.cancelDwellLocked()
 	a.cancelRemoteImageFetchLocked()
+	a.clearReaderCodeFeedbackLocked()
 	gen := a.state.BeginSelectEmail(m)
 	acc := a.state.CurrentAccount()
 	deleting := acc != nil && a.deletingAccounts[acc.ID]
@@ -1294,6 +1303,15 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 			time.Sleep(time.Duration(m.SimulatedDelayMs) * time.Millisecond)
 		}
 
+		// 在持有界面锁之外读取样例内容并识别验证码，避免扫描占用锁。
+		a.mu.Lock()
+		subjSnap := m.Subject
+		htmlSnap := m.HTML
+		plainSnap := m.PlainText
+		a.mu.Unlock()
+		useHTML := strings.TrimSpace(htmlSnap) != ""
+		codeRes, codeConflict := computeEmailBodyVerificationCode(subjSnap, useHTML, htmlSnap, plainSnap)
+
 		a.mu.Lock()
 		if !a.state.CanCommitBody(gen, m.Key) {
 			// Stale response after user switched account/folder/email: discard!
@@ -1302,27 +1320,32 @@ func (a *PrototypeApp) selectEmail(m *sample.Email) {
 		}
 		m.BodyCached = true
 		a.state.BodyLoading = false
-		useHTML := strings.TrimSpace(m.HTML) != ""
 		a.state.BodyHTMLMode = useHTML
+		a.state.BodyCodeResult = codeRes
+		a.state.BodyCodeConflict = codeConflict
 		enabled := acc != nil && acc.Enabled && !a.deletingAccounts[acc.ID]
 		active := a.windowActive && !a.settings.AddOpen
 		if useHTML {
-			a.state.BodyPlainText = m.PlainText
-			a.state.BodyHTML = m.HTML
+			a.state.BodyPlainText = plainSnap
+			a.state.BodyHTML = htmlSnap
 			a.state.BodyInlines = m.InlineResources
 			a.queueReaderShowLocked(pendingReaderAction{
 				kind:          readerActionShow,
 				gen:           gen,
 				key:           m.Key,
-				rawHTML:       m.HTML,
+				rawHTML:       htmlSnap,
 				inlines:       m.InlineResources,
 				updateRemote:  true,
 				updateSnippet: true,
 				startDwell:    enabled && m.Unread,
 			})
 		} else {
-			a.state.BodyPlainText = m.PlainText
+			a.state.BodyPlainText = plainSnap
 			a.state.BodyReadyGen = gen
+			a.state.BodyCodeReadyGen = gen
+			if codeConflict {
+				a.markVerificationCodeConflictLocked(m.Key)
+			}
 			if enabled && active && m.Unread {
 				a.startDwellMarkReadLocked(nil, m, gen)
 			}
@@ -1487,6 +1510,9 @@ func (a *PrototypeApp) finishHTMLLoad(gen uint64, key sample.MessageKey, ok bool
 		a.state.BodyHTMLMode = false
 		a.state.BodyRemoteURLs = nil
 		a.state.BodyBlockedRemote = 0
+		a.state.BodyCodeReadyGen = 0
+		a.state.BodyCodeResult = render.VerificationCodeResult{}
+		a.state.BodyCodeConflict = false
 		needFallbackPlain := strings.TrimSpace(a.state.BodyPlainText) == ""
 		rawHTML := a.state.BodyHTML
 		a.queueReaderClearLocked(gen)
@@ -1507,9 +1533,15 @@ func (a *PrototypeApp) finishHTMLLoad(gen uint64, key sample.MessageKey, ok bool
 		a.invalidate()
 		return
 	}
+	shouldInvalidate := false
 	if a.state.BodyShownGen != gen {
 		a.state.BodyShownGen = gen
 		a.state.BodyReadyGen = gen
+		a.state.BodyCodeReadyGen = gen
+		if a.state.BodyCodeConflict {
+			a.markVerificationCodeConflictLocked(key)
+		}
+		shouldInvalidate = true
 		if m := a.state.SelectedEmail(); m != nil && m.Unread && a.windowActive && !a.settings.AddOpen && a.htmlDwellGen == gen {
 			a.startDwellMarkReadLocked(a.htmlDwellAcc, m, gen)
 		}
@@ -1517,6 +1549,9 @@ func (a *PrototypeApp) finishHTMLLoad(gen uint64, key sample.MessageKey, ok bool
 		a.htmlDwellAcc = nil
 	}
 	a.mu.Unlock()
+	if shouldInvalidate {
+		a.invalidate()
+	}
 }
 
 // maybeRestartDwellOnFocusLocked 窗口重新获得焦点且未被弹窗遮挡时，仅在当前正文已成功展示的前提下重启半秒已读计时。
