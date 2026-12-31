@@ -731,6 +731,18 @@ func (a *PrototypeApp) applyTrayRefresh() {
 		return
 	}
 	total := a.state.MenuBarUnreadTotal()
+	groups, ungrouped := a.snapshotTrayAccountsLocked()
+	a.mu.Unlock()
+
+	if total > 0 {
+		a.tray.SetTitle(fmt.Sprintf("%d", total))
+	} else {
+		a.tray.SetTitle("")
+	}
+	a.tray.SetMenu(mygo.NewMenu(a.buildTrayMenuItems(groups, ungrouped)))
+}
+
+func (a *PrototypeApp) snapshotTrayAccountsLocked() ([]trayGroupSnap, []trayAccountSnap) {
 	groupIndex := make(map[string]int, len(a.state.Groups))
 	groupSnaps := make([]trayGroupSnap, 0, len(a.state.Groups))
 	for _, g := range a.state.Groups {
@@ -768,14 +780,10 @@ func (a *PrototypeApp) applyTrayRefresh() {
 			ungrouped = append(ungrouped, snap)
 		}
 	}
-	a.mu.Unlock()
+	return groupSnaps, ungrouped
+}
 
-	if total > 0 {
-		a.tray.SetTitle(fmt.Sprintf("%d", total))
-	} else {
-		a.tray.SetTitle("")
-	}
-
+func (a *PrototypeApp) buildTrayMenuItems(groupSnaps []trayGroupSnap, ungrouped []trayAccountSnap) []*mygo.MenuItem {
 	items := []*mygo.MenuItem{
 		{
 			Label: "打开 Mailo",
@@ -785,7 +793,7 @@ func (a *PrototypeApp) applyTrayRefresh() {
 		},
 	}
 
-	appendAccountItem := func(acc trayAccountSnap) {
+	buildAccountItem := func(acc trayAccountSnap) *mygo.MenuItem {
 		accID := acc.ID
 		label := acc.Label
 		if !acc.Enabled {
@@ -793,7 +801,7 @@ func (a *PrototypeApp) applyTrayRefresh() {
 		} else if acc.InboxUnreadKnown && acc.InboxUnread > 0 {
 			label = fmt.Sprintf("%s  (%d)", label, acc.InboxUnread)
 		}
-		items = append(items, &mygo.MenuItem{
+		return &mygo.MenuItem{
 			Label: label,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.mu.Lock()
@@ -810,10 +818,10 @@ func (a *PrototypeApp) applyTrayRefresh() {
 				}
 				a.ShowMainWindow()
 			},
-		})
+		}
 	}
 
-	// 跳过空分组；可见分组用不可点击标题展示，组与组之间以及可见分组与未分组之间加一条分隔线。
+	// 跳过空分组；非空分组按侧栏顺序连续列为原生二级菜单，未分组始终平铺在下方。
 	visibleGroups := make([]trayGroupSnap, 0, len(groupSnaps))
 	for _, g := range groupSnaps {
 		if len(g.Accounts) > 0 {
@@ -822,24 +830,30 @@ func (a *PrototypeApp) applyTrayRefresh() {
 	}
 	if len(visibleGroups) > 0 || len(ungrouped) > 0 {
 		items = append(items, mygo.Separator())
-		for gi, vg := range visibleGroups {
-			if gi > 0 {
-				items = append(items, mygo.Separator())
+		for _, vg := range visibleGroups {
+			unread := 0
+			sub := make([]*mygo.MenuItem, 0, len(vg.Accounts))
+			for _, acc := range vg.Accounts {
+				if acc.Enabled && acc.InboxUnreadKnown && acc.InboxUnread > 0 {
+					unread += acc.InboxUnread
+				}
+				sub = append(sub, buildAccountItem(acc))
+			}
+			label := vg.Name
+			if unread > 0 {
+				label = fmt.Sprintf("%s  (%d)", label, unread)
 			}
 			items = append(items, &mygo.MenuItem{
-				Label:    vg.Name,
-				Disabled: true,
+				Label:   label,
+				Submenu: sub,
 			})
-			for _, acc := range vg.Accounts {
-				appendAccountItem(acc)
-			}
 		}
 		if len(ungrouped) > 0 {
 			if len(visibleGroups) > 0 {
 				items = append(items, mygo.Separator())
 			}
 			for _, acc := range ungrouped {
-				appendAccountItem(acc)
+				items = append(items, buildAccountItem(acc))
 			}
 		}
 	}
@@ -874,7 +888,7 @@ func (a *PrototypeApp) applyTrayRefresh() {
 		},
 	)
 
-	a.tray.SetMenu(mygo.NewMenu(items))
+	return items
 }
 
 func (a *PrototypeApp) savePrefs() {

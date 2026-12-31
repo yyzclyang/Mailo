@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"mailo/internal/netx"
 	"mailo/internal/sample"
@@ -44,6 +45,68 @@ func TestGroupUnreadAndCollapsedSelection(t *testing.T) {
 	if got := s.GroupSidebarUnread("work"); got != 0 {
 		t.Fatalf("未取得统计时不应计入本地邮件数，实际 %d", got)
 	}
+}
+
+func TestTrayGroupUnread(t *testing.T) {
+	app := groupedTestApp(t)
+	a, b := app.state.Accounts[0], app.state.Accounts[1]
+	a.Inbox().UnreadKnown, a.Inbox().UnreadCount = true, 3
+	b.Inbox().UnreadKnown, b.Inbox().UnreadCount = true, 5
+	b.NotifyBadge = false
+	check := func(group, first, second string) {
+		t.Helper()
+		items := app.buildTrayMenuItems(app.snapshotTrayAccountsLocked())
+		if len(items) < 4 || items[2].Label != group || len(items[2].Submenu) != 2 || items[2].Disabled {
+			t.Fatalf("应显示可展开的分组 %q，包含两个邮箱", group)
+		}
+		for i, want := range []string{first, second} {
+			item := items[2].Submenu[i]
+			if item.Label != want || item.Click == nil {
+				t.Fatalf("第 %d 项应为可点击的 %q，实际为 %q", i+1, want, item.Label)
+			}
+		}
+	}
+	check("工作  (8)", "甲邮箱  (3)", "乙邮箱  (5)")
+	b.Enabled = false
+	check("工作  (3)", "甲邮箱  (3)", "乙邮箱（已暂停）")
+	a.Inbox().UnreadKnown = false
+	check("工作", "甲邮箱", "乙邮箱（已暂停）")
+}
+
+func TestTrayAccountLayout(t *testing.T) {
+	app := groupedTestApp(t)
+	a, b := app.state.Accounts[0], app.state.Accounts[1]
+	a.Inbox().UnreadKnown, b.Inbox().UnreadKnown = false, false
+	check := func(want ...string) {
+		t.Helper()
+		var got []string
+		for _, item := range app.buildTrayMenuItems(app.snapshotTrayAccountsLocked()) {
+			if item.Label == "同步所有已启用账户" {
+				break
+			}
+			switch {
+			case item.Type == mygo.MenuItemSeparator:
+				got = append(got, "|")
+			case item.Submenu != nil:
+				got = append(got, item.Label+"▶")
+			default:
+				got = append(got, item.Label)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("菜单排列为 %v，预期 %v", got, want)
+		}
+	}
+	b.GroupID = "home"
+	check("打开 Mailo", "|", "工作▶", "个人▶", "|")
+	b.GroupID = ""
+	check("打开 Mailo", "|", "工作▶", "|", "乙邮箱", "|")
+	a.GroupID = ""
+	check("打开 Mailo", "|", "甲邮箱", "乙邮箱", "|")
+	app.state.Groups = nil
+	check("打开 Mailo", "|", "甲邮箱", "乙邮箱", "|")
+	app.state.Accounts = nil
+	check("打开 Mailo", "|")
 }
 
 func TestGroupSidebarCreateAndAddAccount(t *testing.T) {
