@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -82,7 +83,7 @@ func (a *PrototypeApp) handleBackgroundSyncEvent(ev msync.SyncEvent) {
 		a.refreshTray()
 		return
 	}
-	a.setAccountConnError(ev.AccountID, "")
+	hadConnErr := a.setAccountConnError(ev.AccountID, "")
 
 	if ev.UIDValidityRebuilt && ev.DroppedPendingOps > 0 {
 		a.setToast(fmt.Sprintf("文件夹标识变更，已重建索引（%d 条旧已读操作未回放）", ev.DroppedPendingOps))
@@ -96,13 +97,62 @@ func (a *PrototypeApp) handleBackgroundSyncEvent(ev msync.SyncEvent) {
 	if ev.UIDValidityRebuilt && isCurrent {
 		a.state.PendingNew = nil
 	}
+	skipNoChangeReload := a.canSkipNoChangeAccountReloadLocked(ev, isCurrent, atTop)
 	a.mu.Unlock()
 
-	if !ev.UIDValidityRebuilt && isCurrent && !atTop && (len(ev.NewUIDs) > 0 || len(ev.RemovedUIDs) > 0) {
+	if skipNoChangeReload {
+		if hadConnErr {
+			a.refreshTray()
+		}
+		return
+	}
+	if !ev.UIDValidityRebuilt && isCurrent && !atTop && (len(ev.NewUIDs) > 0 || len(ev.RemovedUIDs) > 0 || ev.FlagsChanged) {
 		a.applyHistorySafeFolderUpdate(ev)
 		return
 	}
 	a.loadCachedAccountView(ev.AccountID)
+}
+
+// canSkipNoChangeAccountReloadLocked 仅当后台增量同步确认目录、增删、旗标、未读数与分页状态均无任何变化，
+// 且不存在挂起排序/重载或待合并新邮件时，才允许跳过整账户全目录 SQLite 重载。
+func (a *PrototypeApp) canSkipNoChangeAccountReloadLocked(ev msync.SyncEvent, isCurrent, atTop bool) bool {
+	if ev.Offline || ev.FoldersSynced || ev.UIDValidityRebuilt || ev.FlagsChanged || len(ev.NewUIDs) > 0 || len(ev.RemovedUIDs) > 0 {
+		return false
+	}
+	if ev.FolderName == "" || a.accountLoadActive[ev.AccountID] || a.folderReloadPending[ev.AccountID] {
+		return false
+	}
+	if a.folderOrderInFlight[ev.AccountID] > 0 || a.folderOrderGen[ev.AccountID] != a.folderOrderPersistedGen[ev.AccountID] {
+		return false
+	}
+	if isCurrent && atTop && len(a.state.PendingNew) > 0 {
+		return false
+	}
+	for _, acc := range a.state.Accounts {
+		if acc == nil || acc.ID != ev.AccountID {
+			continue
+		}
+		for _, f := range acc.Folders {
+			if f == nil || f.Name != ev.FolderName {
+				continue
+			}
+			if f.NeedsRecheck {
+				return false
+			}
+			if ev.UIDValidity > 0 && f.UIDValidity != ev.UIDValidity {
+				return false
+			}
+			if f.HasMore != ev.HasMore {
+				return false
+			}
+			if ev.UnreadKnown && (!f.UnreadKnown || f.UnreadCount != ev.UnreadCount) {
+				return false
+			}
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
@@ -146,22 +196,32 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 		}
 	}
 
-	msgs, err := a.db.ListMessages(ev.AccountID, ev.FolderName, 0)
-	if err != nil {
-		return
+	var incoming []*sample.Email
+	if len(ev.NewUIDs) > 0 {
+		msgs, err := a.db.ListMessagesByUIDs(ev.AccountID, ev.FolderName, ev.UIDValidity, ev.NewUIDs)
+		if err != nil {
+			return
+		}
+		for _, m := range msgs {
+			if !newSet[m.Identity.UID] {
+				continue
+			}
+			if ev.UIDValidity > 0 && m.Identity.UIDValidity != ev.UIDValidity {
+				continue
+			}
+			incoming = append(incoming, storeMessageToUI(m))
+		}
+	}
+	var unreadByUID map[uint32]bool
+	if ev.FlagsChanged {
+		var uErr error
+		unreadByUID, uErr = a.db.ListMessageUnreadStates(ev.AccountID, ev.FolderName, ev.UIDValidity)
+		if uErr != nil {
+			return
+		}
 	}
 	if hook := a.onAfterHistoryDB; hook != nil {
 		hook(ev.AccountID)
-	}
-	var incoming []*sample.Email
-	for _, m := range msgs {
-		if !newSet[m.Identity.UID] {
-			continue
-		}
-		if ev.UIDValidity > 0 && m.Identity.UIDValidity != ev.UIDValidity {
-			continue
-		}
-		incoming = append(incoming, storeMessageToUI(m))
 	}
 
 	needAsyncFolderReload := false
@@ -300,9 +360,33 @@ func (a *PrototypeApp) applyHistorySafeFolderUpdate(ev msync.SyncEvent) {
 	if len(incoming) > 0 {
 		a.state.ReceiveNewEmails(ev.AccountID, ev.FolderName, incoming, false)
 	}
-	if targetFolder != nil && ev.UnreadKnown {
-		targetFolder.UnreadCount = ev.UnreadCount
-		targetFolder.UnreadKnown = true
+	if len(unreadByUID) > 0 && targetFolder != nil {
+		matchUIDVal := ev.UIDValidity
+		if matchUIDVal == 0 {
+			matchUIDVal = targetFolder.UIDValidity
+		}
+		for _, m := range targetFolder.Emails {
+			if m != nil && (matchUIDVal == 0 || m.Key.UIDValidity == matchUIDVal) {
+				if u, ok := unreadByUID[m.Key.UID]; ok {
+					m.Unread = u
+				}
+			}
+		}
+		for _, m := range a.state.PendingNew {
+			if m != nil && m.Key.AccountID == ev.AccountID && m.Key.FolderName == ev.FolderName &&
+				(matchUIDVal == 0 || m.Key.UIDValidity == matchUIDVal) {
+				if u, ok := unreadByUID[m.Key.UID]; ok {
+					m.Unread = u
+				}
+			}
+		}
+	}
+	if targetFolder != nil {
+		targetFolder.HasMore = ev.HasMore
+		if ev.UnreadKnown {
+			targetFolder.UnreadCount = ev.UnreadCount
+			targetFolder.UnreadKnown = true
+		}
 	}
 	folderReset, emailReset := a.state.EnsureValidSelection(ev.AccountID)
 	if folderReset {
@@ -575,7 +659,12 @@ func (a *PrototypeApp) loadCachedAccountView(accountID string) {
 }
 
 // syncAccountManual runs SyncFolders + SyncFolder on the currently selected (or INBOX) folder.
+// 供切换文件夹等普通浏览路径复用，不主动解除后台认证等待。
 func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
+	a.syncAccountManualWithOptions(accountID, folderName, false)
+}
+
+func (a *PrototypeApp) syncAccountManualWithOptions(accountID, folderName string, resumeWaitingScheduler bool) {
 	if a.db == nil || a.useSampleFallback || a.syncEngine == nil {
 		return
 	}
@@ -588,22 +677,39 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 	if a.manualFolderSyncing == nil {
 		a.manualFolderSyncing = make(map[string]bool)
 	}
+	if a.manualFolderResume == nil {
+		a.manualFolderResume = make(map[string]bool)
+	}
 	if a.manualFolderSyncing[syncKey] {
+		// 复用正在执行的同目录同步，记住明确手动刷新过的意图，避免重叠点击丢失恢复后台请求。
+		if resumeWaitingScheduler {
+			a.manualFolderResume[syncKey] = true
+		}
 		a.mu.Unlock()
 		return
 	}
 	a.manualFolderSyncing[syncKey] = true
+	a.manualFolderResume[syncKey] = resumeWaitingScheduler
 	a.mu.Unlock()
 
-	releaseKey := func() {
-		a.mu.Lock()
-		delete(a.manualFolderSyncing, syncKey)
-		a.mu.Unlock()
+	var finishOnce sync.Once
+	finishSync := func(succeeded bool) {
+		finishOnce.Do(func() {
+			a.mu.Lock()
+			shouldResume := a.manualFolderResume[syncKey]
+			delete(a.manualFolderSyncing, syncKey)
+			delete(a.manualFolderResume, syncKey)
+			canResume := succeeded && shouldResume && !a.quitting && !a.deletingAccounts[accountID] && a.scheduler != nil
+			a.mu.Unlock()
+			if canResume {
+				a.scheduler.ResumeWaitingAccount(accountID)
+			}
+		})
 	}
 
 	recs, err := a.db.ListAccounts()
 	if err != nil {
-		releaseKey()
+		finishSync(false)
 		return
 	}
 	var accRec *store.AccountRecord
@@ -614,13 +720,13 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 		}
 	}
 	if accRec == nil || !accRec.Enabled {
-		releaseKey()
+		finishSync(false)
 		return
 	}
 
 	parent := a.accountContext(accountID)
 	go func(rec store.AccountRecord, folder string) {
-		defer releaseKey()
+		defer finishSync(false)
 		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 
@@ -637,6 +743,7 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 		if targetFolder == "" {
 			a.setAccountConnError(rec.ID, "")
 			a.loadCachedAccountView(rec.ID)
+			finishSync(true)
 			return
 		}
 		res, err := a.syncEngine.SyncFolder(ctx, rec, targetFolder, msync.DefaultPageSize)
@@ -651,6 +758,7 @@ func (a *PrototypeApp) syncAccountManual(accountID, folderName string) {
 			return
 		}
 		a.handleBackgroundSyncEvent(res.SyncEvent(rec.ID, targetFolder))
+		finishSync(true)
 	}(*accRec, folderName)
 }
 
@@ -1364,16 +1472,23 @@ func (a *PrototypeApp) saveRealAttachment(m *sample.Email, att sample.Attachment
 	}(*accRec)
 }
 
-func (a *PrototypeApp) setAccountConnError(accountID, msg string) {
+func (a *PrototypeApp) setAccountConnError(accountID, msg string) bool {
+	changed := false
 	a.mu.Lock()
 	for _, acc := range a.state.Accounts {
 		if acc.ID == accountID {
-			acc.ConnError = msg
+			if acc.ConnError != msg {
+				acc.ConnError = msg
+				changed = true
+			}
 			break
 		}
 	}
 	a.mu.Unlock()
-	a.invalidate()
+	if changed {
+		a.invalidate()
+	}
+	return changed
 }
 
 func storeMessageToUI(m store.MessageRecord) *sample.Email {

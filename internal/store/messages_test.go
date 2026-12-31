@@ -315,15 +315,39 @@ func TestUnreadCountsBatchUpdateAndPendingOpRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// id1 存在本地 pending_op，批量更新服务端状态时必须保护 id1 只改 id2
+	// id1 存在本地 pending_op，批量更新服务端状态时必须保护 id1 只改 id2，且精确返回实际变更条数
 	if _, err := db.QueuePendingFlagOp(id1, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpdateMessagesUnreadFromServer(map[MessageIdentity]bool{
+	changed, err := db.UpdateMessagesUnreadFromServer(map[MessageIdentity]bool{
 		id1: false,
 		id2: false,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if changed != 1 {
+		t.Fatalf("expected 1 actually changed row, got %d", changed)
+	}
+	// 再次写入相同状态应返回 0 条变更
+	changedAgain, err := db.UpdateMessagesUnreadFromServer(map[MessageIdentity]bool{
+		id1: false,
+		id2: false,
+	})
+	if err != nil || changedAgain != 0 {
+		t.Fatalf("expected 0 changed rows on repeat update, got %d err=%v", changedAgain, err)
+	}
+	// 校验 ListMessageUIDs 与 ListMessagesByUIDs 仅返回同 UIDVALIDITY 的目标记录
+	uidSet, err := db.ListMessageUIDs(acc.ID, "INBOX", 77)
+	if err != nil || len(uidSet) != 2 {
+		t.Fatalf("ListMessageUIDs got %+v err=%v", uidSet, err)
+	}
+	if otherSet, err := db.ListMessageUIDs(acc.ID, "INBOX", 99); err != nil || len(otherSet) != 0 {
+		t.Fatalf("ListMessageUIDs mismatched uid_validity got %+v err=%v", otherSet, err)
+	}
+	byUIDs, err := db.ListMessagesByUIDs(acc.ID, "INBOX", 77, []uint32{2})
+	if err != nil || len(byUIDs) != 1 || byUIDs[0].Identity.UID != 2 {
+		t.Fatalf("ListMessagesByUIDs got %+v err=%v", byUIDs, err)
 	}
 	m1, _, _ := db.LoadMessageBody(id1)
 	m2, _, _ := db.LoadMessageBody(id2)

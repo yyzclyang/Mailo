@@ -33,6 +33,7 @@ type FolderSyncResult struct {
 	UnreadCount        int
 	UnreadKnown        bool
 	HasMore            bool
+	FlagsChanged       bool
 }
 
 type accountCancelEntry struct {
@@ -51,6 +52,22 @@ var ErrAccountUnavailable = errors.New("账户已暂停或移除")
 
 // ErrAccountRemoved 表示账户已从本地数据库移除，不再写入或重建记录。
 var ErrAccountRemoved = errors.New("账户已移除")
+
+// ErrFolderInvalid 表示本地记录的目标目录已失效或不可打开，需重新核对目录树。
+var ErrFolderInvalid = errors.New("文件夹状态异常")
+
+type folderSelectError struct {
+	folder string
+	err    error
+}
+
+func (e *folderSelectError) Error() string {
+	return fmt.Sprintf("SELECT %s: %v", e.folder, e.err)
+}
+
+func (e *folderSelectError) Unwrap() error {
+	return e.err
+}
 
 // ctxLock 是可响应上下文取消的互斥信号量，避免退出或超时仍卡在阻塞锁上。
 type ctxLock chan struct{}
@@ -279,10 +296,10 @@ func (e *Engine) guardSelectableFolder(accountID, folderName string) error {
 		return nil
 	}
 	if rec.Missing {
-		return fmt.Errorf("文件夹「%s」已在服务器移除", rec.DisplayName)
+		return fmt.Errorf("%w: 文件夹「%s」已在服务器移除", ErrFolderInvalid, rec.DisplayName)
 	}
 	if rec.NoSelect {
-		return fmt.Errorf("文件夹「%s」不可打开", rec.DisplayName)
+		return fmt.Errorf("%w: 文件夹「%s」不可打开", ErrFolderInvalid, rec.DisplayName)
 	}
 	return nil
 }
@@ -298,10 +315,10 @@ func (e *Engine) guardFolderVerified(accountID, folderName string) error {
 		return nil
 	}
 	if rec.Missing {
-		return fmt.Errorf("文件夹「%s」已在服务器移除", rec.DisplayName)
+		return fmt.Errorf("%w: 文件夹「%s」已在服务器移除", ErrFolderInvalid, rec.DisplayName)
 	}
 	if rec.NoSelect {
-		return fmt.Errorf("文件夹「%s」不可打开", rec.DisplayName)
+		return fmt.Errorf("%w: 文件夹「%s」不可打开", ErrFolderInvalid, rec.DisplayName)
 	}
 	if rec.NeedsRecheck {
 		return fmt.Errorf("文件夹「%s」正在等待重新核对，请先刷新", rec.DisplayName)
@@ -694,7 +711,7 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		CondStore: hasCondStore,
 	}).Wait()
 	if err != nil {
-		return nil, fmt.Errorf("SELECT %s: %w", folderName, err)
+		return nil, &folderSelectError{folder: folderName, err: err}
 	}
 
 	res := &FolderSyncResult{
@@ -814,15 +831,9 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 		}
 	}
 
-	existingMsgs, err := e.db.ListMessages(acc.ID, folderName, 0)
+	existingByUID, err := e.db.ListMessageUIDs(acc.ID, folderName, mbox.UIDValidity)
 	if err != nil {
 		return nil, err
-	}
-	existingByUID := make(map[uint32]store.MessageRecord, len(existingMsgs))
-	for _, m := range existingMsgs {
-		if m.Identity.UIDValidity == mbox.UIDValidity {
-			existingByUID[m.Identity.UID] = m
-		}
 	}
 
 	if len(windowUIDs) == 0 {
@@ -912,8 +923,12 @@ func (e *Engine) SyncFolder(ctx context.Context, acc store.AccountRecord, folder
 			const chunkSize = 200
 			for i := 0; i < len(existingWindowUIDs); i += chunkSize {
 				end := min(len(existingWindowUIDs), i+chunkSize)
-				if err := e.reconcileWindowFlags(sess, acc.ID, folderName, mbox.UIDValidity, existingWindowUIDs[i:end], changedSince); err != nil {
+				nChanged, err := e.reconcileWindowFlags(sess, acc.ID, folderName, mbox.UIDValidity, existingWindowUIDs[i:end], changedSince)
+				if err != nil {
 					return nil, err
+				}
+				if nChanged > 0 {
+					res.FlagsChanged = true
 				}
 			}
 		}
@@ -1806,13 +1821,13 @@ func fetchHeaders(sess *mail.Session, accountID, folderName string, uidValidity 
 	return out, nil
 }
 
-func (e *Engine) reconcileWindowFlags(sess *mail.Session, accountID, folderName string, uidValidity uint32, uids []imap.UID, changedSince uint64) error {
+func (e *Engine) reconcileWindowFlags(sess *mail.Session, accountID, folderName string, uidValidity uint32, uids []imap.UID, changedSince uint64) (int, error) {
 	if len(uids) == 0 {
-		return nil
+		return 0, nil
 	}
 	pendingOps, err := e.db.ListPendingFlagOpsByFolder(accountID, folderName)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	pendingSet := make(map[uint32]bool, len(pendingOps))
 	for _, op := range pendingOps {
@@ -1834,7 +1849,7 @@ func (e *Engine) reconcileWindowFlags(sess *mail.Session, accountID, folderName 
 	}
 	msgs, err := sess.Client.Fetch(uidSet, fetchOpts).Collect()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	updates := make(map[store.MessageIdentity]bool, len(msgs))
 	for _, m := range msgs {

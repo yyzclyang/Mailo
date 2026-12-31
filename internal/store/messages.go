@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -542,6 +544,155 @@ func (d *DB) LoadMessageBody(id MessageIdentity) (*MessageRecord, []InlineResour
 	return &m, inlines, nil
 }
 
+// ListMessageUIDs 仅查询指定目录与 UIDVALIDITY 下本地已缓存的 UID 集合，避免同步比对读取全字段。
+func (d *DB) ListMessageUIDs(accountID, folderName string, uidValidity uint32) (map[uint32]struct{}, error) {
+	rows, err := d.sql.Query(`
+		SELECT uid FROM messages
+		WHERE account_id = ? AND folder_name = ? AND uid_validity = ?
+	`, accountID, folderName, uidValidity)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[uint32]struct{})
+	for rows.Next() {
+		var uid uint32
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		out[uid] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// ListMessageUnreadStates 仅查询指定目录与 UIDVALIDITY 的邮件未读标志，供历史滚动增量同步轻量更新已读状态。
+func (d *DB) ListMessageUnreadStates(accountID, folderName string, uidValidity uint32) (map[uint32]bool, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if uidValidity > 0 {
+		rows, err = d.sql.Query(`
+			SELECT uid, unread FROM messages
+			WHERE account_id = ? AND folder_name = ? AND uid_validity = ?
+		`, accountID, folderName, uidValidity)
+	} else {
+		rows, err = d.sql.Query(`
+			SELECT uid, unread FROM messages
+			WHERE account_id = ? AND folder_name = ?
+		`, accountID, folderName)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[uint32]bool)
+	for rows.Next() {
+		var uid uint32
+		var unread int
+		if err := rows.Scan(&uid, &unread); err != nil {
+			return nil, err
+		}
+		out[uid] = unread != 0
+	}
+	return out, rows.Err()
+}
+
+// ListMessagesByUIDs 按 UID 列表精确读取指定目录的已缓存邮件头（保持按收到时间与 UID 倒序）。
+func (d *DB) ListMessagesByUIDs(accountID, folderName string, uidValidity uint32, uids []uint32) ([]MessageRecord, error) {
+	if len(uids) == 0 {
+		return nil, nil
+	}
+	uniq := make([]uint32, 0, len(uids))
+	seen := make(map[uint32]struct{}, len(uids))
+	for _, u := range uids {
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
+		uniq = append(uniq, u)
+	}
+
+	const batchSize = 200
+	var out []MessageRecord
+	for start := 0; start < len(uniq); start += batchSize {
+		end := min(len(uniq), start+batchSize)
+		chunk := uniq[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		var (
+			query string
+			args  []any
+		)
+		if uidValidity > 0 {
+			query = `
+				SELECT account_id, folder_name, uid_validity, uid,
+				       from_name, from_addr, to_addr, subject, snippet,
+				       received_at, unread, has_attachments, body_cached, attachments_json
+				FROM messages
+				WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid IN (` + placeholders + `)
+				ORDER BY received_at DESC, uid DESC
+			`
+			args = make([]any, 0, 3+len(chunk))
+			args = append(args, accountID, folderName, uidValidity)
+		} else {
+			query = `
+				SELECT account_id, folder_name, uid_validity, uid,
+				       from_name, from_addr, to_addr, subject, snippet,
+				       received_at, unread, has_attachments, body_cached, attachments_json
+				FROM messages
+				WHERE account_id = ? AND folder_name = ? AND uid IN (` + placeholders + `)
+				ORDER BY received_at DESC, uid DESC
+			`
+			args = make([]any, 0, 2+len(chunk))
+			args = append(args, accountID, folderName)
+		}
+		for _, u := range chunk {
+			args = append(args, u)
+		}
+
+		rows, err := d.sql.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var m MessageRecord
+			var recv int64
+			var unread, hasAtt, cached int
+			var attJSON string
+			if err := rows.Scan(
+				&m.Identity.AccountID, &m.Identity.FolderName, &m.Identity.UIDValidity, &m.Identity.UID,
+				&m.FromName, &m.FromAddr, &m.ToAddr, &m.Subject, &m.Snippet,
+				&recv, &unread, &hasAtt, &cached, &attJSON,
+			); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			m.ReceivedAt = time.Unix(recv, 0)
+			m.Unread = unread != 0
+			m.HasAttachments = hasAtt != 0
+			m.BodyCached = cached != 0
+			_ = json.Unmarshal([]byte(attJSON), &m.Attachments)
+			out = append(out, m)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	if len(uniq) > batchSize && len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].ReceivedAt.Equal(out[j].ReceivedAt) {
+				return out[i].ReceivedAt.After(out[j].ReceivedAt)
+			}
+			return out[i].Identity.UID > out[j].Identity.UID
+		})
+	}
+	return out, nil
+}
+
 // ListMessages returns cached message headers in folder ordered newest-first.
 // When limit <= 0, all cached messages in the folder are returned without an artificial ceiling.
 func (d *DB) ListMessages(accountID, folderName string, limit int) ([]MessageRecord, error) {
@@ -842,35 +993,45 @@ func (d *DB) ConfirmPendingFlagOp(id MessageIdentity, opVersion int64, targetSee
 	return true, nil
 }
 
-// UpdateMessagesUnreadFromServer 事务批量应用服务端已读状态，跳过仍存在本地 pending_ops 的邮件。
-func (d *DB) UpdateMessagesUnreadFromServer(updates map[MessageIdentity]bool) error {
+// UpdateMessagesUnreadFromServer 事务批量应用服务端已读状态，跳过仍存在本地 pending_ops 的邮件，
+// 并返回实际发生未读状态变化的邮件条数。
+func (d *DB) UpdateMessagesUnreadFromServer(updates map[MessageIdentity]bool) (int, error) {
 	if len(updates) == 0 {
-		return nil
+		return 0, nil
 	}
 	tx, err := d.sql.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	changed := 0
 	for id, unread := range updates {
 		u := 0
 		if unread {
 			u = 1
 		}
-		if _, err := tx.Exec(`
+		res, err := tx.Exec(`
 			UPDATE messages SET unread = ?
 			WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
+			  AND unread != ?
 			  AND NOT EXISTS (
 				SELECT 1 FROM pending_ops
 				WHERE account_id = ? AND folder_name = ? AND uid_validity = ? AND uid = ?
 			  )
 		`, u,
-			id.AccountID, id.FolderName, id.UIDValidity, id.UID,
-			id.AccountID, id.FolderName, id.UIDValidity, id.UID); err != nil {
-			return err
+			id.AccountID, id.FolderName, id.UIDValidity, id.UID, u,
+			id.AccountID, id.FolderName, id.UIDValidity, id.UID)
+		if err != nil {
+			return 0, err
+		}
+		if n, rErr := res.RowsAffected(); rErr == nil && n > 0 {
+			changed += int(n)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return changed, nil
 }
 
 // UpdateMessageUnreadFromServer applies server's authoritative unread state only when no pending op exists.

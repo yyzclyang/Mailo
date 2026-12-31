@@ -98,6 +98,8 @@ type PrototypeApp struct {
 	darkMode          bool
 	windowActive      bool
 	menuInstalled     bool
+	stopWakeMonitor   func()
+	stopNetMonitor    func()
 
 	// Remote image fetch cancellation (revoked on email switch / pause / proxy change).
 	remoteImgCancel  context.CancelFunc
@@ -160,6 +162,7 @@ type PrototypeApp struct {
 	folderOrderInFlight         map[string]int
 	folderReloadPending         map[string]bool
 	manualFolderSyncing         map[string]bool
+	manualFolderResume          map[string]bool
 	pendingListScrollReset      bool
 	folderOrderMu               sync.Mutex
 	folderOrderQueue            []folderOrderSaveJob
@@ -239,6 +242,7 @@ func NewApp(prefsStore *store.PrefsStore, db *store.DB, secrets macos.SecretStor
 		folderOrderInFlight:     make(map[string]int),
 		folderReloadPending:     make(map[string]bool),
 		manualFolderSyncing:     make(map[string]bool),
+		manualFolderResume:      make(map[string]bool),
 		accountLoadActive:       make(map[string]bool),
 		accountLoadDirty:        make(map[string]bool),
 		accountLoadDone:         make(map[string]chan struct{}),
@@ -280,10 +284,18 @@ func (a *PrototypeApp) Setup() error {
 	applyMyGoThemeSource(a.state.Prefs.ThemeMode)
 	if a.scheduler != nil {
 		stopWake := mygo.Power.OnResume(a.scheduler.NotifyWakeOrNetworkRecovery)
-		mygo.App.OnWillQuit(func(*mygo.QuitEvent) { stopWake() })
+		stopNet := macos.StartNetworkMonitor(2*time.Second, a.scheduler.NotifyWakeOrNetworkRecovery)
+		a.mu.Lock()
+		a.stopWakeMonitor = stopWake
+		a.stopNetMonitor = stopNet
+		a.mu.Unlock()
+		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+			a.stopPowerAndNetworkMonitors()
+		})
 	}
 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		a.stopPowerAndNetworkMonitors()
 		a.mu.Lock()
 		a.quitting = true
 		a.cancelAddTestLocked()
@@ -899,6 +911,21 @@ func (a *PrototypeApp) buildTrayMenuItems(groupSnaps []trayGroupSnap, ungrouped 
 	return items
 }
 
+func (a *PrototypeApp) stopPowerAndNetworkMonitors() {
+	a.mu.Lock()
+	stopNet := a.stopNetMonitor
+	stopWake := a.stopWakeMonitor
+	a.stopNetMonitor = nil
+	a.stopWakeMonitor = nil
+	a.mu.Unlock()
+	if stopNet != nil {
+		stopNet()
+	}
+	if stopWake != nil {
+		stopWake()
+	}
+}
+
 func (a *PrototypeApp) savePrefs() {
 	if a.prefsStore == nil {
 		return
@@ -999,7 +1026,7 @@ func (a *PrototypeApp) triggerRefreshCurrent() {
 	a.mu.Unlock()
 	if !useSample && a.syncEngine != nil {
 		a.db.RetryCredentialUnlock()
-		a.syncAccountManual(accID, folderName)
+		a.syncAccountManualWithOptions(accID, folderName, true)
 		a.setToast(fmt.Sprintf("正在刷新 %s…", accLabel))
 		return
 	}
